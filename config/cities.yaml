@@ -1,0 +1,55 @@
+# City configurations for weather market monitoring
+# Each city needs coordinates and the NOAA station used for settlement
+
+# Format:
+#   city_key:
+#     name: "Human-readable name"
+#     lat: latitude
+#     lon: longitude
+#     station:
+#       icao: "ICAO code for NOAA station"
+#       name: "Station name"
+#       id: "NOAA ISD station ID"
+#     active: true/false
+
+cities:
+  london:
+    name: "London"
+    lat: 51.5074
+    lon: -0.1278
+    station:
+      icao: "EGLL"
+      name: "London Heathrow"
+      id: "037720099999"
+    active: true
+
+  new_york:
+    name: "New York"
+    lat: 40.7128
+    lon: -74.0060
+    station:
+      icao: "KJFK"
+      name: "John F. Kennedy International"
+      id: "74486094789"
+    active: true
+
+  tokyo:
+    name: "Tokyo"
+    lat: 35.6762
+    lon: 139.6503
+    station:
+      icao: "RJTT"
+      name: "Tokyo Haneda"
+      id: "47671099999"
+    active: true
+
+  # Add more cities as needed:
+  # paris:
+  #   name: "Paris"
+  #   lat: 48.8566
+  #   lon: 2.3522
+  #   station:
+  #     icao: "LFPG"
+  #     name: "Paris Charles de Gaulle"
+  #     id: "07157099999"
+  #   active: false

@@ -1,0 +1,325 @@
+"""Unit tests for the Polymarket CLOB client wrapper."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+
+from weather_forecast.config import Settings
+from weather_forecast.models.trade import OrderResult, TradeSignal
+from weather_forecast.trader.clob import (
+    ClobClientWrapper,
+    OrderValidationError,
+)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mock_settings() -> Settings:
+    """Return a Settings instance with a fake private key for testing."""
+    return Settings(
+        polymarket_private_key="0x" + "ab" * 32,
+        dry_run=True,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+
+
+@pytest.fixture
+def live_settings() -> Settings:
+    """Return a Settings instance with dry_run disabled."""
+    return Settings(
+        polymarket_private_key="0x" + "ab" * 32,
+        dry_run=False,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+
+
+@pytest.fixture
+def wrapper(mock_settings: Settings) -> ClobClientWrapper:
+    """Return a ClobClientWrapper initialised with dry-run settings."""
+    with patch("weather_forecast.trader.clob.ClobClient"):
+        return ClobClientWrapper(mock_settings)
+
+
+# ---------------------------------------------------------------------------
+# Initialisation
+# ---------------------------------------------------------------------------
+
+
+def test_init_creates_clob_client(mock_settings: Settings) -> None:
+    """ClobClientWrapper should instantiate py_clob_client.ClobClient."""
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        wrapper = ClobClientWrapper(mock_settings)
+        MockClob.assert_called_once()
+        assert wrapper._dry_run is True
+
+
+def test_init_never_logs_private_key(mock_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
+    """The private key must never appear in logs."""
+    with patch("weather_forecast.trader.clob.ClobClient"):
+        with caplog.at_level("DEBUG"):
+            ClobClientWrapper(mock_settings)
+    logs = caplog.text
+    assert mock_settings.polymarket_private_key not in logs
+
+
+# ---------------------------------------------------------------------------
+# get_midpoint_price
+# ---------------------------------------------------------------------------
+
+
+def test_get_midpoint_price_returns_expected_value(wrapper: ClobClientWrapper) -> None:
+    """Midpoint price should be extracted from the CLOB API response."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"mid": "0.42"}
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        price = wrapper.get_midpoint_price("token-123")
+
+    assert price == pytest.approx(0.42)
+
+
+def test_get_midpoint_price_raises_on_http_error(wrapper: ClobClientWrapper) -> None:
+    """HTTP errors should propagate as httpx.HTTPStatusError."""
+    mock_response = MagicMock()
+    mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        "500", request=MagicMock(), response=MagicMock(status_code=500)
+    )
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        with pytest.raises(httpx.HTTPStatusError):
+            wrapper.get_midpoint_price("token-123")
+
+
+def test_get_midpoint_price_raises_on_timeout(wrapper: ClobClientWrapper) -> None:
+    """Network timeouts should propagate as httpx.RequestError."""
+    with patch("httpx.Client.get", side_effect=httpx.ConnectTimeout("timeout")):
+        with pytest.raises(httpx.RequestError):
+            wrapper.get_midpoint_price("token-123")
+
+
+# ---------------------------------------------------------------------------
+# get_order_book_depth
+# ---------------------------------------------------------------------------
+
+
+def test_get_order_book_depth_returns_liquidity(wrapper: ClobClientWrapper) -> None:
+    """Liquidity should be the sum of best bid + best ask sizes."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "bids": [["0.40", "150.0"]],
+        "asks": [["0.44", "200.0"]],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        depth = wrapper.get_order_book_depth("token-123")
+
+    assert depth == pytest.approx(350.0)
+
+
+def test_get_order_book_depth_empty_book(wrapper: ClobClientWrapper) -> None:
+    """An empty order book should report zero liquidity."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"bids": [], "asks": []}
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        depth = wrapper.get_order_book_depth("token-123")
+
+    assert depth == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Order validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("token_id", "price", "size", "side", "order_type", "expected_msg"),
+    [
+        ("", 0.50, 1.0, "BUY_YES", "GTC", "token_id"),
+        ("tk", 0.005, 1.0, "BUY_YES", "GTC", "price"),
+        ("tk", 0.99, 1.0, "BUY_YES", "GTC", None),  # boundary: valid
+        ("tk", 1.00, 1.0, "BUY_YES", "GTC", "price"),
+        ("tk", 0.50, 0.0, "BUY_YES", "GTC", "size"),
+        ("tk", 0.50, -1.0, "BUY_YES", "GTC", "size"),
+        ("tk", 0.50, 1.0, "BUY_MAYBE", "GTC", "side"),
+        ("tk", 0.50, 1.0, "BUY_YES", "INVALID", "order_type"),
+    ],
+)
+def test_place_limit_order_validation_errors(
+    wrapper: ClobClientWrapper,
+    token_id: str,
+    price: float,
+    size: float,
+    side: str,
+    order_type: str,
+    expected_msg: str | None,
+) -> None:
+    """Invalid parameters should raise OrderValidationError with clear messages."""
+    if expected_msg is None:
+        # Valid case — should not raise when in dry-run.
+        result = wrapper.place_limit_order(token_id, price, size, side, order_type)
+        assert result.status == "dry_run"
+        return
+
+    with pytest.raises(OrderValidationError) as exc_info:
+        wrapper.place_limit_order(token_id, price, size, side, order_type)
+    assert expected_msg in str(exc_info.value).lower()
+
+
+def test_validation_price_boundary_valid(wrapper: ClobClientWrapper) -> None:
+    """Prices exactly at 0.01 and 0.99 should be accepted."""
+    for price in (0.01, 0.99):
+        result = wrapper.place_limit_order("tk", price, 1.0, "BUY_YES", "GTC")
+        assert result.status == "dry_run"
+
+
+# ---------------------------------------------------------------------------
+# Dry-run mode
+# ---------------------------------------------------------------------------
+
+
+def test_dry_run_does_not_call_post_order(wrapper: ClobClientWrapper) -> None:
+    """In dry-run mode the SDK ``post_order`` must never be invoked."""
+    with patch.object(wrapper._client, "create_order") as mock_create:
+        with patch.object(wrapper._client, "post_order") as mock_post:
+            result = wrapper.place_limit_order("tk", 0.25, 2.0, "BUY_YES")
+
+    assert result.status == "dry_run"
+    assert result.order_id == ""
+    mock_create.assert_not_called()
+    mock_post.assert_not_called()
+
+
+def test_live_mode_calls_post_order(live_settings: Settings) -> None:
+    """When dry_run=False the SDK should create and post the order."""
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        mock_client = MagicMock()
+        mock_client.create_or_derive_api_creds.return_value = {"api_key": "k"}
+        mock_client.create_order.return_value = {"signedOrder": "so"}
+        mock_client.post_order.return_value = {
+            "orderID": "ord-42",
+            "status": "open",
+            "takingAmount": "1.5",
+        }
+        MockClob.return_value = mock_client
+
+        wrapper = ClobClientWrapper(live_settings)
+        result = wrapper.place_limit_order("tk", 0.25, 2.0, "BUY_YES")
+
+    assert result.status == "open"
+    assert result.order_id == "ord-42"
+    assert result.filled_amount == pytest.approx(1.5)
+    mock_client.create_order.assert_called_once()
+    mock_client.post_order.assert_called_once()
+
+
+def test_live_mode_returns_failure_on_exception(live_settings: Settings) -> None:
+    """If the SDK raises, the wrapper should return a failed OrderResult."""
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        mock_client = MagicMock()
+        mock_client.create_or_derive_api_creds.return_value = {"api_key": "k"}
+        mock_client.create_order.side_effect = RuntimeError("signing failed")
+        MockClob.return_value = mock_client
+
+        wrapper = ClobClientWrapper(live_settings)
+        result = wrapper.place_limit_order("tk", 0.25, 2.0, "BUY_YES")
+
+    assert result.status.startswith("failed:")
+    assert "signing failed" in result.status
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting
+# ---------------------------------------------------------------------------
+
+
+def test_rate_limit_enforced(wrapper: ClobClientWrapper) -> None:
+    """After 60 requests in one minute the 61st should be delayed."""
+    # Pre-fill the timestamp deque with 60 recent entries.
+    now = time.monotonic()
+    for _ in range(60):
+        wrapper._request_timestamps.append(now)
+
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"mid": "0.42"}
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        with patch("time.sleep") as mock_sleep:
+            wrapper.get_midpoint_price("tk")
+
+    mock_sleep.assert_called_once()
+    assert mock_sleep.call_args[0][0] > 0
+
+
+def test_rate_limit_window_rolls_off(wrapper: ClobClientWrapper) -> None:
+    """Old timestamps outside the 60-second window should be evicted."""
+    wrapper._request_timestamps.clear()
+    now = time.monotonic()
+    # Add 1 very old timestamp first (so it's at the left of the deque),
+    # then 58 current timestamps. After eviction of the old one,
+    # 58 remain which is under the 60 req/min limit.
+    wrapper._request_timestamps.append(now - 120)
+    for _ in range(58):
+        wrapper._request_timestamps.append(now)
+
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"mid": "0.42"}
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        with patch("time.sleep") as mock_sleep:
+            wrapper.get_midpoint_price("tk")
+
+    # Should not sleep because the old timestamp was evicted.
+    mock_sleep.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# place_order_from_signal
+# ---------------------------------------------------------------------------
+
+
+def test_place_order_from_signal(wrapper: ClobClientWrapper) -> None:
+    """Convenience method should delegate to place_limit_order."""
+    signal = TradeSignal(
+        token_id="tk-abc",
+        side="BUY_NO",
+        price=0.75,
+        size=3.0,
+        confidence=0.85,
+    )
+    result = wrapper.place_order_from_signal(signal)
+    assert result.status == "dry_run"
+    assert result.price == pytest.approx(0.75)
+    assert result.size == pytest.approx(3.0)
+
+
+# ---------------------------------------------------------------------------
+# Address truncation helper
+# ---------------------------------------------------------------------------
+
+
+def test_truncate_address() -> None:
+    """Long addresses should be truncated for safe logging."""
+    addr = "0x1234567890abcdef1234567890abcdef12345678"
+    truncated = ClobClientWrapper._truncate_address(addr)
+    assert truncated == "0x1234...5678"
+
+
+def test_truncate_address_short() -> None:
+    """Short addresses should be returned unchanged."""
+    addr = "0xabc"
+    assert ClobClientWrapper._truncate_address(addr) == addr

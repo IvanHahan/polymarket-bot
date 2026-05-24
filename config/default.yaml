@@ -1,0 +1,46 @@
+# Default configuration for Weather Forecast Trading Bot
+# Override via environment variables (see .env.example) or .env file
+
+# Trading parameters
+trading:
+  min_edge: 0.08
+  kelly_fraction: 0.25
+  max_position_size: 5.0
+  max_daily_exposure: 50.0
+  min_liquidity: 500
+
+# Model update schedule (UTC)
+schedule:
+  model_update_hours: [0, 6, 12, 18]
+  pipeline_delay_minutes: 15
+
+# Forecast model weights for ensemble
+# Higher weight = more trust in that model
+models:
+  weights:
+    ecmwf: 0.4
+    gfs: 0.35
+    hrrr: 0.25
+
+# Disagreement filter: skip if ensemble std > this value (Celsius)
+ensemble:
+  max_std: 2.0
+
+# Order configuration
+orders:
+  default_type: "GTC"
+  types_allowed: ["GTC", "GTD", "FOK", "IOC"]
+
+# Micro-bet rules (gopfan2-style simplified)
+micro_bets:
+  enabled: false
+  buy_yes_max_price: 0.15
+  buy_no_min_price: 0.45
+  max_size: 3.0
+
+# Exit rules
+exit:
+  # Exit if price moves this much toward position (lock in profit)
+  price_target_delta: 0.20
+  # Hold to resolution if price_target not hit
+  hold_to_resolution: true

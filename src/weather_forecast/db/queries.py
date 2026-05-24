@@ -1,0 +1,396 @@
+"""Database query functions for the weather forecast trading bot.
+
+All functions accept plain dictionaries and use parameterized SQL to
+prevent injection.  Connections are obtained via
+:func:`weather_forecast.db.connection.get_connection` and should be
+managed by the caller with a context manager.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from weather_forecast.db.connection import get_connection
+
+# ---------------------------------------------------------------------------
+# Runs
+# ---------------------------------------------------------------------------
+
+def insert_run(run: dict[str, Any]) -> str:
+    """Insert a new pipeline run and return its *run_id*.
+
+    Args:
+        run: Dictionary with at minimum an ``"id"`` key (UUID string).
+            Optional keys: ``"started_at"``, ``"status"``,
+            ``"error_message"``.
+
+    Returns:
+        The run ID (taken from ``run["id"]``).
+
+    Example:
+        >>> run_id = insert_run({"id": "a1b2c3", "status": "running"})
+    """
+    run_id: str = run["id"]
+    started_at = run.get("started_at")
+    status = run.get("status", "running")
+    error_message = run.get("error_message")
+
+    with get_connection() as conn:
+        if started_at is not None:
+            conn.execute(
+                """
+                INSERT INTO runs (id, started_at, status, error_message)
+                VALUES (?, ?, ?, ?)
+                """,
+                (run_id, started_at, status, error_message),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO runs (id, status, error_message)
+                VALUES (?, ?, ?)
+                """,
+                (run_id, status, error_message),
+            )
+
+    return run_id
+
+
+def update_run_status(
+    run_id: str,
+    status: str,
+    error: str | None = None,
+) -> None:
+    """Update the status of a pipeline run.
+
+    When *status* is ``"completed"`` or ``"failed"`` the
+    ``completed_at`` column is set to the current timestamp.
+
+    Args:
+        run_id: UUID of the run to update.
+        status: New status — one of ``"running"``, ``"completed"``,
+            ``"failed"``.
+        error: Optional error message (stored when status is ``"failed"``).
+    """
+    set_completed = status in ("completed", "failed")
+
+    with get_connection() as conn:
+        if set_completed:
+            conn.execute(
+                """
+                UPDATE runs
+                SET status = ?, error_message = ?, completed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (status, error, run_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE runs
+                SET status = ?, error_message = ?
+                WHERE id = ?
+                """,
+                (status, error, run_id),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Forecasts
+# ---------------------------------------------------------------------------
+
+def insert_forecast(forecast: dict[str, Any]) -> None:
+    """Insert a single forecast record.
+
+    Args:
+        forecast: Dictionary with keys:
+            ``"run_id"``, ``"city"``, ``"model"``, ``"forecast_date"``,
+            ``"temperature"``.  Optional: ``"created_at"``.
+    """
+    created_at = forecast.get("created_at")
+    with get_connection() as conn:
+        if created_at is not None:
+            conn.execute(
+                """
+                INSERT INTO forecasts (run_id, city, model, forecast_date, temperature, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    forecast["run_id"],
+                    forecast["city"],
+                    forecast["model"],
+                    forecast["forecast_date"],
+                    forecast["temperature"],
+                    created_at,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO forecasts (run_id, city, model, forecast_date, temperature)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    forecast["run_id"],
+                    forecast["city"],
+                    forecast["model"],
+                    forecast["forecast_date"],
+                    forecast["temperature"],
+                ),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Trades
+# ---------------------------------------------------------------------------
+
+def insert_trade(trade: dict[str, Any]) -> str:
+    """Insert a trade record and return its *trade_id*.
+
+    Args:
+        trade: Dictionary with keys:
+            ``"id"``, ``"run_id"``, ``"condition_id"``, ``"token_id"``,
+            ``"side"``, ``"price"``, ``"size"``.  Optional:
+            ``"status"`` (default ``"pending"``), ``"order_id"``,
+            ``"created_at"``.
+
+    Returns:
+        The trade ID (taken from ``trade["id"]``).
+    """
+    trade_id: str = trade["id"]
+    status = trade.get("status", "pending")
+    order_id = trade.get("order_id")
+    created_at = trade.get("created_at")
+
+    with get_connection() as conn:
+        if created_at is not None:
+            conn.execute(
+                """
+                INSERT INTO trades
+                    (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade_id,
+                    trade["run_id"],
+                    trade["condition_id"],
+                    trade["token_id"],
+                    trade["side"],
+                    trade["price"],
+                    trade["size"],
+                    status,
+                    order_id,
+                    created_at,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO trades
+                    (id, run_id, condition_id, token_id, side, price, size, status, order_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trade_id,
+                    trade["run_id"],
+                    trade["condition_id"],
+                    trade["token_id"],
+                    trade["side"],
+                    trade["price"],
+                    trade["size"],
+                    status,
+                    order_id,
+                ),
+            )
+
+    return trade_id
+
+
+def update_trade_status(
+    trade_id: str,
+    status: str,
+    order_id: str | None = None,
+) -> None:
+    """Update the status of a trade.
+
+    Args:
+        trade_id: UUID of the trade to update.
+        status: New status — one of ``"pending"``, ``"submitted"``,
+            ``"filled"``, ``"partially_filled"``, ``"cancelled"``,
+            ``"failed"``.
+        order_id: Optional exchange-assigned order ID to record.
+    """
+    with get_connection() as conn:
+        if order_id is not None:
+            conn.execute(
+                """
+                UPDATE trades
+                SET status = ?, order_id = ?
+                WHERE id = ?
+                """,
+                (status, order_id, trade_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE trades
+                SET status = ?
+                WHERE id = ?
+                """,
+                (status, trade_id),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Positions
+# ---------------------------------------------------------------------------
+
+def insert_position(position: dict[str, Any]) -> int:
+    """Insert a position record and return its auto-generated row ID.
+
+    Args:
+        position: Dictionary with keys:
+            ``"trade_id"``, ``"condition_id"``, ``"token_id"``,
+            ``"entry_price"``, ``"size"``.  Optional:
+            ``"current_price"``, ``"status"`` (default ``"open"``),
+            ``"opened_at"``.
+
+    Returns:
+        The auto-incremented integer ID of the new row.
+    """
+    opened_at = position.get("opened_at")
+    with get_connection() as conn:
+        if opened_at is not None:
+            cursor = conn.execute(
+                """
+                INSERT INTO positions
+                    (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    position["trade_id"],
+                    position["condition_id"],
+                    position["token_id"],
+                    position["entry_price"],
+                    position.get("current_price"),
+                    position["size"],
+                    position.get("status", "open"),
+                    opened_at,
+                ),
+            )
+        else:
+            cursor = conn.execute(
+                """
+                INSERT INTO positions
+                    (trade_id, condition_id, token_id, entry_price, current_price, size, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    position["trade_id"],
+                    position["condition_id"],
+                    position["token_id"],
+                    position["entry_price"],
+                    position.get("current_price"),
+                    position["size"],
+                    position.get("status", "open"),
+                ),
+            )
+        return cursor.lastrowid
+
+
+def get_open_positions() -> list[dict[str, Any]]:
+    """Return all positions whose status is ``"open"``.
+
+    Returns:
+        List of position rows as plain dictionaries.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            SELECT * FROM positions
+            WHERE status = 'open'
+            ORDER BY opened_at DESC, id DESC
+            """,
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def close_position(
+    position_id: int,
+    current_price: float | None = None,
+) -> None:
+    """Mark a position as closed.
+
+    Args:
+        position_id: Integer ID of the position to close.
+        current_price: Optional exit price to record.
+    """
+    with get_connection() as conn:
+        if current_price is not None:
+            conn.execute(
+                """
+                UPDATE positions
+                SET status = 'closed', closed_at = CURRENT_TIMESTAMP, current_price = ?
+                WHERE id = ?
+                """,
+                (current_price, position_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE positions
+                SET status = 'closed', closed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (position_id,),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Analysis / lookup queries
+# ---------------------------------------------------------------------------
+
+def get_trades_by_run(run_id: str) -> list[dict[str, Any]]:
+    """Return all trades associated with a given pipeline run.
+
+    Args:
+        run_id: UUID of the pipeline run.
+
+    Returns:
+        List of trade rows as plain dictionaries, ordered by creation
+        time descending.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            SELECT * FROM trades
+            WHERE run_id = ?
+            ORDER BY created_at DESC, id DESC
+            """,
+            (run_id,),
+        )
+        return [dict(row) for row in cursor.fetchall()]
+
+
+def get_recent_forecasts(city: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Return the most recent forecasts for a city.
+
+    Args:
+        city: City name (case-sensitive, as stored in the database).
+        limit: Maximum number of rows to return (default 10).
+
+    Returns:
+        List of forecast rows as plain dictionaries, ordered by creation
+        time descending.
+    """
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            SELECT * FROM forecasts
+            WHERE city = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (city, limit),
+        )
+        return [dict(row) for row in cursor.fetchall()]

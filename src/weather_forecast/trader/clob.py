@@ -1,0 +1,380 @@
+"""Polymarket CLOB API client wrapper.
+
+Uses ``py-clob-client`` for authenticated operations (order signing and
+submission) and ``httpx`` for read-only REST endpoints (midpoint, order-book
+depth).  All trading is gated by the ``DRY_RUN`` setting.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+from typing import TYPE_CHECKING
+
+import httpx
+from py_clob_client.client import ClobClient
+from py_clob_client.constants import POLYGON
+from py_clob_client.order_builder.constants import BUY, SELL
+
+from weather_forecast.models.trade import OrderResult, TradeSignal
+
+if TYPE_CHECKING:
+    from weather_forecast.config import Settings
+
+logger = logging.getLogger(__name__)
+
+# CLOB REST endpoints (read-only, no auth required)
+_CLOB_HOST = "https://clob.polymarket.com"
+_MIDPOINT_URL = f"{_CLOB_HOST}/midpoint"
+_ORDER_BOOK_URL = f"{_CLOB_HOST}/book"
+
+# Rate-limiting: 60 requests / minute = 1 request / second average.
+# We keep a rolling window of the last 60 request timestamps.
+_MAX_REQUESTS_PER_MINUTE = 60
+_REQUEST_WINDOW_SECONDS = 60
+
+# Order parameter bounds (Polymarket constraints)
+_MIN_PRICE = 0.01
+_MAX_PRICE = 0.99
+
+
+class OrderValidationError(Exception):
+    """Raised when order parameters fail pre-submission validation."""
+
+
+class ClobClientWrapper:
+    """Wraps Polymarket's CLOB SDK and lightweight ``httpx`` calls.
+
+    Responsibilities:
+        - Initialise ``py_clob_client.ClobClient`` with the wallet key.
+        - Read midpoint prices and order-book depth via ``httpx``.
+        - Validate orders before submission.
+        - Place limit orders via the official SDK (or log in dry-run mode).
+        - Enforce a 60 req/min rate limit across REST calls.
+
+    Secrets handling:
+        - The private key is passed to ``ClobClient`` but is **never** logged.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        """Initialise the wrapper with application settings.
+
+        Args:
+            settings: Validated application settings containing the Polymarket
+                private key, RPC URL, and ``dry_run`` flag.
+        """
+        self._settings = settings
+        self._dry_run = settings.dry_run
+
+        # Rolling window of REST request timestamps for rate limiting.
+        self._request_timestamps: deque[float] = deque()
+
+        # Initialise the official SDK client.
+        # We truncate the wallet address (first/last 4 chars) for safe logging.
+        self._client = ClobClient(
+            host=_CLOB_HOST,
+            key=settings.polymarket_private_key,
+            chain_id=POLYGON,
+            funder=settings.polygon_rpc_url,
+        )
+
+        # Derive API credentials (L2 key) — one-time operation per wallet.
+        try:
+            self._client.set_api_creds(self._client.create_or_derive_api_creds())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to derive API credentials: %s", exc)
+
+        wallet_addr = getattr(self._client, "get_address", lambda: "unknown")()
+        safe_addr = self._truncate_address(wallet_addr)
+        logger.info(
+            "ClobClientWrapper initialised (wallet=%s, dry_run=%s)",
+            safe_addr,
+            self._dry_run,
+        )
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def get_midpoint_price(self, token_id: str) -> float:
+        """Fetch the best midpoint price for a token from the CLOB API.
+
+        Args:
+            token_id: Polymarket token ID.
+
+        Returns:
+            Midpoint price in the range [0.01, 0.99].
+
+        Raises:
+            httpx.HTTPStatusError: On non-2xx response.
+            httpx.RequestError: On network failure.
+        """
+        self._enforce_rate_limit()
+        params = {"token_id": token_id}
+
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(_MIDPOINT_URL, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+        mid = float(data.get("mid", 0.0))
+        logger.debug(
+            "Midpoint price fetched: token_id=%s... price=%.4f",
+            token_id[:8],
+            mid,
+        )
+        return mid
+
+    def get_order_book_depth(self, token_id: str) -> float:
+        """Check available liquidity on the order book for a token.
+
+        Liquidity is approximated as the sum of YES + NO size at the best
+        bid and ask levels.
+
+        Args:
+            token_id: Polymarket token ID.
+
+        Returns:
+            Approximate liquidity in USD (share-dollars).
+
+        Raises:
+            httpx.HTTPStatusError: On non-2xx response.
+            httpx.RequestError: On network failure.
+        """
+        self._enforce_rate_limit()
+        params = {"token_id": token_id}
+
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(_ORDER_BOOK_URL, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+        # The CLOB /book endpoint returns {"bids": [...], "asks": [...]}.
+        # Each entry is typically [price, size].
+        bids = data.get("bids", [])
+        asks = data.get("asks", [])
+
+        liquidity = 0.0
+        if bids:
+            liquidity += float(bids[0][1]) if len(bids[0]) > 1 else 0.0
+        if asks:
+            liquidity += float(asks[0][1]) if len(asks[0]) > 1 else 0.0
+
+        logger.debug(
+            "Order book depth fetched: token_id=%s... liquidity=%.2f",
+            token_id[:8],
+            liquidity,
+        )
+        return liquidity
+
+    def place_limit_order(
+        self,
+        token_id: str,
+        price: float,
+        size: float,
+        side: str,
+        order_type: str = "GTC",
+    ) -> OrderResult:
+        """Place a limit order after validating parameters.
+
+        If ``dry_run`` is enabled the order is logged but **not** submitted.
+
+        Args:
+            token_id: Polymarket token ID.
+            price: Limit price (must be in [0.01, 0.99]).
+            size: Number of shares (must be > 0).
+            side: ``BUY_YES`` or ``BUY_NO``.
+            order_type: CLOB order type — ``GTC``, ``GTD``, ``FOK``, ``IOC``.
+                Defaults to ``GTC``.
+
+        Returns:
+            ``OrderResult`` with the exchange response or dry-run metadata.
+
+        Raises:
+            OrderValidationError: If parameters are out of bounds.
+            httpx.HTTPStatusError: On non-2xx response from the CLOB API.
+            httpx.RequestError: On network failure.
+        """
+        self._validate_order_params(token_id, price, size, side, order_type)
+
+        # Map our side strings to py-clob-client constants.
+        clob_side = BUY if side == "BUY_YES" else SELL
+
+        if self._dry_run:
+            logger.info(
+                "[DRY RUN] Would place %s order: token_id=%s... "
+                "price=%.2f size=%.2f type=%s",
+                side,
+                token_id[:8],
+                price,
+                size,
+                order_type,
+            )
+            return OrderResult(
+                order_id="",
+                status="dry_run",
+                filled_amount=0.0,
+                price=price,
+                size=size,
+            )
+
+        # Live order placement via the official SDK.
+        logger.info(
+            "Placing %s order: token_id=%s... price=%.2f size=%.2f type=%s",
+            side,
+            token_id[:8],
+            price,
+            size,
+            order_type,
+        )
+
+        try:
+            order = self._client.create_order(
+                token_id=token_id,
+                price=price,
+                size=size,
+                side=clob_side,
+                order_type=order_type,
+            )
+            resp = self._client.post_order(order)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Order placement failed: %s", exc)
+            return OrderResult(
+                order_id="",
+                status=f"failed: {exc!s}",
+                filled_amount=0.0,
+                price=price,
+                size=size,
+            )
+
+        # Parse the SDK response into our model.
+        order_id = resp.get("orderID", "") if isinstance(resp, dict) else ""
+        status = resp.get("status", "unknown") if isinstance(resp, dict) else "unknown"
+        filled = float(resp.get("takingAmount", 0.0)) if isinstance(resp, dict) else 0.0
+
+        logger.info(
+            "Order placed: order_id=%s status=%s filled=%.2f",
+            order_id[:16] if order_id else "n/a",
+            status,
+            filled,
+        )
+        return OrderResult(
+            order_id=order_id,
+            status=status,
+            filled_amount=filled,
+            price=price,
+            size=size,
+        )
+
+    def place_order_from_signal(self, signal: TradeSignal) -> OrderResult:
+        """Convenience wrapper that places an order from a ``TradeSignal``.
+
+        Args:
+            signal: Validated trade signal from the engine layer.
+
+        Returns:
+            ``OrderResult`` from the placement attempt.
+        """
+        return self.place_limit_order(
+            token_id=signal.token_id,
+            price=signal.price,
+            size=signal.size,
+            side=signal.side,
+            order_type=self._settings.orders.default_type,
+        )
+
+    # ------------------------------------------------------------------
+    # Validation
+    # ------------------------------------------------------------------
+
+    def _validate_order_params(
+        self,
+        token_id: str,
+        price: float,
+        size: float,
+        side: str,
+        order_type: str,
+    ) -> None:
+        """Validate order parameters before submission.
+
+        Args:
+            token_id: Token ID string.
+            price: Limit price.
+            size: Share quantity.
+            side: Trade side string.
+            order_type: CLOB order type.
+
+        Raises:
+            OrderValidationError: If any parameter is invalid.
+        """
+        errors: list[str] = []
+
+        if not token_id or not isinstance(token_id, str):
+            errors.append("token_id must be a non-empty string")
+
+        if not (_MIN_PRICE <= price <= _MAX_PRICE):
+            errors.append(
+                f"price must be in [{_MIN_PRICE}, {_MAX_PRICE}], got {price}"
+            )
+
+        if size <= 0:
+            errors.append(f"size must be > 0, got {size}")
+
+        if side not in {"BUY_YES", "BUY_NO"}:
+            errors.append(f"side must be BUY_YES or BUY_NO, got {side}")
+
+        allowed_types = self._settings.orders.types_allowed or ["GTC", "GTD", "FOK", "IOC"]
+        if order_type not in allowed_types:
+            errors.append(f"order_type must be one of {allowed_types}, got {order_type}")
+
+        if errors:
+            raise OrderValidationError("; ".join(errors))
+
+    # ------------------------------------------------------------------
+    # Rate limiting
+    # ------------------------------------------------------------------
+
+    def _enforce_rate_limit(self) -> None:
+        """Block until we are under the 60 req/min ceiling.
+
+        Tracks timestamps in a rolling window and sleeps if necessary.
+        """
+        now = time.monotonic()
+
+        # Evict timestamps older than the window.
+        cutoff = now - _REQUEST_WINDOW_SECONDS
+        while self._request_timestamps and self._request_timestamps[0] < cutoff:
+            self._request_timestamps.popleft()
+
+        if len(self._request_timestamps) >= _MAX_REQUESTS_PER_MINUTE:
+            oldest = self._request_timestamps[0]
+            sleep_seconds = _REQUEST_WINDOW_SECONDS - (now - oldest)
+            if sleep_seconds > 0:
+                logger.debug(
+                    "Rate limit reached (%d/%d req). Sleeping %.2fs",
+                    len(self._request_timestamps),
+                    _MAX_REQUESTS_PER_MINUTE,
+                    sleep_seconds,
+                )
+                time.sleep(sleep_seconds)
+
+        self._request_timestamps.append(time.monotonic())
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _truncate_address(address: str) -> str:
+        """Truncate a wallet address for safe logging.
+
+        Args:
+            address: Full wallet address.
+
+        Returns:
+            Truncated form ``0x1234...abcd``.
+        """
+        if len(address) <= 10:
+            return address
+        return f"{address[:6]}...{address[-4:]}"

@@ -1,0 +1,623 @@
+from __future__ import annotations
+
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+import pytest
+import respx
+
+from weather_forecast.fetcher.gamma import (
+    CACHE_TTL_SECONDS,
+    DEFAULT_LIMIT,
+    GAMMA_API_BASE,
+    GammaAPIError,
+    GammaClient,
+)
+from weather_forecast.models.market import Market, MarketList, parse_question
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def sample_market_json() -> dict[str, Any]:
+    """Return a single valid weather market from the Gamma API."""
+    return {
+        "conditionId": "cond-001",
+        "question": "Highest temperature in London on June 5 — will it be 18°C?",
+        "outcomes": ["Yes", "No"],
+        "outcomePrices": ["0.18", "0.82"],
+        "liquidity": 12500.50,
+        "expirationDate": "2025-06-05T23:59:59Z",
+        "active": True,
+        "closed": False,
+    }
+
+
+@pytest.fixture
+def sample_market_list_json(sample_market_json: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return a list of weather markets."""
+    m2 = {
+        **sample_market_json,
+        "conditionId": "cond-002",
+        "question": "Highest temperature in New York on June 6 — will it be 22 degrees?",
+        "liquidity": 800.0,
+        "expirationDate": "2025-06-06T23:59:59Z",
+    }
+    m3 = {
+        **sample_market_json,
+        "conditionId": "cond-003",
+        "question": "Highest temperature in Tokyo on June 7 — will it reach 25°C?",
+        "liquidity": 200.0,
+        "expirationDate": "2025-06-07T23:59:59Z",
+    }
+    return [sample_market_json, m2, m3]
+
+
+@pytest.fixture
+def gamma_client() -> GammaClient:
+    """Return a GammaClient with default settings."""
+    return GammaClient(min_liquidity=500.0)
+
+
+# ---------------------------------------------------------------------------
+# Question parsing tests
+# ---------------------------------------------------------------------------
+
+
+class TestParseQuestion:
+    """Tests for heuristic question text parsing."""
+
+    def test_extract_city_london(self) -> None:
+        """City 'London' is extracted from a standard question."""
+        q = "Highest temperature in London on June 5 — will it be 18°C?"
+        result = parse_question(q)
+        assert result.city == "London"
+
+    def test_extract_city_new_york(self) -> None:
+        """City 'New York' is extracted correctly with space preserved."""
+        q = "Highest temperature in New York on June 6 — will it be 22°C?"
+        result = parse_question(q)
+        assert result.city == "New York"
+
+    def test_extract_city_tokyo(self) -> None:
+        """City 'Tokyo' is extracted from a question."""
+        q = "Highest temperature in Tokyo on June 7 — will it be 25°C?"
+        result = parse_question(q)
+        assert result.city == "Tokyo"
+
+    def test_extract_bucket_temp_standard(self) -> None:
+        """Temperature with degree symbol is extracted."""
+        q = "Highest temperature in London on June 5 — will it be 18°C?"
+        result = parse_question(q)
+        assert result.bucket_temp == 18.0
+
+    def test_extract_bucket_temp_degrees_word(self) -> None:
+        """Temperature with 'degrees' word is extracted."""
+        q = "Highest temperature in New York on June 6 — will it be 22 degrees?"
+        result = parse_question(q)
+        assert result.bucket_temp == 22.0
+
+    def test_extract_bucket_temp_reach(self) -> None:
+        """Temperature after 'reach' keyword is extracted."""
+        q = "Highest temperature in Tokyo on June 7 — will it reach 25°C?"
+        result = parse_question(q)
+        assert result.bucket_temp == 25.0
+
+    def test_extract_bucket_temp_above(self) -> None:
+        """Temperature after 'above' keyword is extracted."""
+        q = "Will the temperature in London stay above 15°C?"
+        result = parse_question(q)
+        assert result.bucket_temp == 15.0
+
+    def test_extract_bucket_temp_below(self) -> None:
+        """Temperature after 'below' keyword is extracted."""
+        q = "Will the temperature in Paris fall below 10 degrees?"
+        result = parse_question(q)
+        assert result.bucket_temp == 10.0
+
+    def test_extract_bucket_temp_at_least(self) -> None:
+        """Temperature after 'at least' keyword is extracted."""
+        q = "Will London see at least 20°C?"
+        result = parse_question(q)
+        assert result.bucket_temp == 20.0
+
+    def test_extract_bucket_temp_or_higher(self) -> None:
+        """Temperature before 'or higher' is extracted."""
+        q = "Will New York hit 30°C or higher?"
+        result = parse_question(q)
+        assert result.bucket_temp == 30.0
+
+    def test_extract_bucket_temp_negative(self) -> None:
+        """Negative temperature values are extracted."""
+        q = "Will it be -5°C in Moscow?"
+        result = parse_question(q)
+        assert result.bucket_temp == -5.0
+
+    def test_extract_bucket_temp_decimal(self) -> None:
+        """Decimal temperature values are extracted."""
+        q = "Will it be 18.5°C in London?"
+        result = parse_question(q)
+        assert result.bucket_temp == 18.5
+
+    def test_unknown_city_returns_none(self) -> None:
+        """Unknown city name returns None for city."""
+        q = "Highest temperature in Unknownville on June 5 — will it be 18°C?"
+        result = parse_question(q)
+        assert result.city is None
+        assert result.bucket_temp == 18.0
+
+    def test_no_temp_returns_none(self) -> None:
+        """Question without temperature returns None for bucket_temp."""
+        q = "Will it rain in London today?"
+        result = parse_question(q)
+        assert result.city == "London"
+        assert result.bucket_temp is None
+
+    def test_custom_known_cities(self) -> None:
+        """Custom city set overrides the default list."""
+        q = "Temperature in CustomCity — will it be 20°C?"
+        result = parse_question(q, known_cities={"customcity"})
+        assert result.city == "Customcity"
+
+    def test_city_case_insensitive(self) -> None:
+        """City matching is case-insensitive."""
+        q = "Highest temperature in LONDON on June 5 — will it be 18°C?"
+        result = parse_question(q)
+        assert result.city == "London"
+
+
+# ---------------------------------------------------------------------------
+# Market model tests
+# ---------------------------------------------------------------------------
+
+
+class TestMarketList:
+    """Tests for MarketList collection helpers."""
+
+    @pytest.fixture
+    def three_markets(self) -> MarketList:
+        """Return a MarketList with three markets of varying liquidity."""
+        base_time = datetime(2025, 6, 5, 23, 59, 59, tzinfo=UTC)
+        return MarketList(
+            markets=[
+                Market(
+                    condition_id="c1",
+                    question="Q1",
+                    city="London",
+                    bucket_temp=18.0,
+                    token_ids={"Yes": "t1", "No": "t2"},
+                    outcome_prices={"Yes": 0.18, "No": 0.82},
+                    liquidity=12500.0,
+                    expiration_date=base_time,
+                ),
+                Market(
+                    condition_id="c2",
+                    question="Q2",
+                    city="New York",
+                    bucket_temp=22.0,
+                    token_ids={"Yes": "t3", "No": "t4"},
+                    outcome_prices={"Yes": 0.25, "No": 0.75},
+                    liquidity=800.0,
+                    expiration_date=base_time,
+                ),
+                Market(
+                    condition_id="c3",
+                    question="Q3",
+                    city="Tokyo",
+                    bucket_temp=25.0,
+                    token_ids={"Yes": "t5", "No": "t6"},
+                    outcome_prices={"Yes": 0.30, "No": 0.70},
+                    liquidity=200.0,
+                    expiration_date=base_time,
+                ),
+            ]
+        )
+
+    def test_filter_by_liquidity(self, three_markets: MarketList) -> None:
+        """Only markets with liquidity >= threshold are kept."""
+        filtered = three_markets.filter_by_liquidity(500.0)
+        assert len(filtered) == 2
+        assert all(m.liquidity >= 500.0 for m in filtered)
+
+    def test_filter_by_liquidity_high_threshold(self, three_markets: MarketList) -> None:
+        """High threshold excludes more markets."""
+        filtered = three_markets.filter_by_liquidity(1000.0)
+        assert len(filtered) == 1
+        assert filtered[0].condition_id == "c1"
+
+    def test_filter_by_liquidity_zero(self, three_markets: MarketList) -> None:
+        """Threshold of zero keeps all markets."""
+        filtered = three_markets.filter_by_liquidity(0.0)
+        assert len(filtered) == 3
+
+    def test_filter_by_city(self, three_markets: MarketList) -> None:
+        """City filter is case-insensitive."""
+        filtered = three_markets.filter_by_city("london")
+        assert len(filtered) == 1
+        assert filtered[0].city == "London"
+
+    def test_filter_by_city_no_match(self, three_markets: MarketList) -> None:
+        """City filter returns empty list when no match."""
+        filtered = three_markets.filter_by_city("Paris")
+        assert len(filtered) == 0
+
+    def test_filter_by_bucket_temp(self, three_markets: MarketList) -> None:
+        """Bucket temperature filter matches exact value."""
+        filtered = three_markets.filter_by_bucket_temp(22.0)
+        assert len(filtered) == 1
+        assert filtered[0].bucket_temp == 22.0
+
+    def test_len(self, three_markets: MarketList) -> None:
+        """len() returns the number of markets."""
+        assert len(three_markets) == 3
+
+    def test_iteration(self, three_markets: MarketList) -> None:
+        """MarketList is iterable."""
+        ids = [m.condition_id for m in three_markets]
+        assert ids == ["c1", "c2", "c3"]
+
+    def test_indexing(self, three_markets: MarketList) -> None:
+        """MarketList supports index access."""
+        assert three_markets[0].condition_id == "c1"
+        assert three_markets[2].condition_id == "c3"
+
+
+# ---------------------------------------------------------------------------
+# GammaClient tests
+# ---------------------------------------------------------------------------
+
+
+class TestGammaClientParsing:
+    """Tests for GammaClient market parsing."""
+
+    def test_parse_market_success(self, gamma_client: GammaClient) -> None:
+        """A well-formed market dict is parsed into a Market."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-001",
+            "question": "Highest temperature in London on June 5 — will it be 18°C?",
+            "outcomes": ["Yes", "No"],
+            "outcomePrices": ["0.18", "0.82"],
+            "liquidity": 12500.50,
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.condition_id == "cond-001"
+        assert market.city == "London"
+        assert market.bucket_temp == 18.0
+        assert market.liquidity == 12500.50
+        assert market.outcome_prices == {"Yes": 0.18, "No": 0.82}
+        assert market.token_ids == {"Yes": "0.18", "No": "0.82"}
+
+    def test_parse_market_missing_question(self, gamma_client: GammaClient) -> None:
+        """Market without question text is skipped."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-002",
+            "outcomes": ["Yes", "No"],
+            "liquidity": 1000.0,
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        assert gamma_client._parse_market(raw) is None
+
+    def test_parse_market_missing_expiration(self, gamma_client: GammaClient) -> None:
+        """Market without expiration date is skipped."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-003",
+            "question": "Will it be hot in London?",
+            "outcomes": ["Yes", "No"],
+            "liquidity": 1000.0,
+        }
+        assert gamma_client._parse_market(raw) is None
+
+    def test_parse_market_alternative_condition_id_key(self, gamma_client: GammaClient) -> None:
+        """Supports 'condition_id' as well as 'conditionId'."""
+        raw: dict[str, Any] = {
+            "condition_id": "cond-004",
+            "question": "Highest temperature in Tokyo — will it be 25°C?",
+            "outcomes": ["Yes", "No"],
+            "outcomePrices": ["0.30", "0.70"],
+            "liquidity": 5000.0,
+            "expirationDate": "2025-06-07T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.condition_id == "cond-004"
+
+    def test_parse_market_alternative_end_date(self, gamma_client: GammaClient) -> None:
+        """Supports 'endDate' as fallback for expiration date."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-005",
+            "question": "London temp — will it be 15°C?",
+            "outcomes": ["Yes", "No"],
+            "liquidity": 3000.0,
+            "endDate": "2025-06-08T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.expiration_date.year == 2025
+
+    def test_parse_market_numeric_liquidity(self, gamma_client: GammaClient) -> None:
+        """Numeric liquidity values are handled."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-006",
+            "question": "London — 18°C?",
+            "outcomes": ["Yes", "No"],
+            "liquidity": 1000,
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.liquidity == 1000.0
+
+    def test_parse_market_bad_liquidity(self, gamma_client: GammaClient) -> None:
+        """Invalid liquidity falls back to 0.0."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-007",
+            "question": "London — 18°C?",
+            "outcomes": ["Yes", "No"],
+            "liquidity": "not-a-number",
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.liquidity == 0.0
+
+    def test_parse_market_non_list_outcomes(self, gamma_client: GammaClient) -> None:
+        """Non-list outcomes are handled gracefully."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-008",
+            "question": "London — 18°C?",
+            "outcomes": "Yes",
+            "outcomePrices": "0.18",
+            "liquidity": 1000.0,
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.token_ids == {}
+
+
+class TestGammaClientFetch:
+    """Tests for GammaClient.fetch_weather_markets with mocked API."""
+
+    @respx.mock
+    def test_fetch_success(self, gamma_client: GammaClient, sample_market_list_json: list[dict[str, Any]]) -> None:
+        """Successful API call returns parsed MarketList."""
+        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=sample_market_list_json)
+        )
+
+        result = gamma_client.fetch_weather_markets()
+
+        assert route.called
+        request = route.calls.last.request
+        assert request.url.params["tag_slug"] == "weather"
+        assert request.url.params["active"] == "true"
+        assert request.url.params["closed"] == "false"
+        assert request.url.params["limit"] == str(DEFAULT_LIMIT)
+
+        assert isinstance(result, MarketList)
+        assert len(result) == 2  # m3 has liquidity 200 < 500
+        assert result[0].condition_id == "cond-001"
+        assert result[0].city == "London"
+        assert result[0].bucket_temp == 18.0
+        assert result[1].condition_id == "cond-002"
+        assert result[1].city == "New York"
+
+    @respx.mock
+    def test_fetch_with_custom_limit(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+        """Custom limit is passed as query parameter."""
+        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=[sample_market_json])
+        )
+
+        gamma_client.fetch_weather_markets(limit=50)
+
+        assert route.called
+        assert route.calls.last.request.url.params["limit"] == "50"
+
+    @respx.mock
+    def test_fetch_api_error(self, gamma_client: GammaClient) -> None:
+        """Non-2xx response raises GammaAPIError."""
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(500, text="Internal Server Error")
+        )
+
+        with pytest.raises(GammaAPIError) as exc_info:
+            gamma_client.fetch_weather_markets()
+
+        assert exc_info.value.status_code == 500
+        assert "Internal Server Error" in str(exc_info.value)
+
+    @respx.mock
+    def test_fetch_invalid_json(self, gamma_client: GammaClient) -> None:
+        """Invalid JSON response raises GammaAPIError."""
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, text="not json")
+        )
+
+        with pytest.raises(GammaAPIError) as exc_info:
+            gamma_client.fetch_weather_markets()
+
+        assert "JSON" in str(exc_info.value)
+
+    @respx.mock
+    def test_fetch_non_list_response(self, gamma_client: GammaClient) -> None:
+        """Non-list JSON response raises GammaAPIError."""
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json={"error": "bad request"})
+        )
+
+        with pytest.raises(GammaAPIError) as exc_info:
+            gamma_client.fetch_weather_markets()
+
+        assert "Expected list" in str(exc_info.value)
+
+    @respx.mock
+    def test_fetch_network_error(self, gamma_client: GammaClient) -> None:
+        """Network-level errors raise GammaAPIError."""
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(side_effect=httpx.ConnectError("Connection refused"))
+
+        with pytest.raises(GammaAPIError) as exc_info:
+            gamma_client.fetch_weather_markets()
+
+        assert "Connection refused" in str(exc_info.value)
+
+    @respx.mock
+    def test_fetch_skips_non_dict_items(self, gamma_client: GammaClient) -> None:
+        """Non-dict items in the response list are skipped."""
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=["not-a-dict", {"conditionId": "c1", "question": "London 18C?", "liquidity": 1000, "expirationDate": "2025-06-05T23:59:59Z"}])
+        )
+
+        result = gamma_client.fetch_weather_markets()
+        assert len(result) == 1
+        assert result[0].condition_id == "c1"
+
+
+class TestGammaClientCache:
+    """Tests for caching behavior."""
+
+    @respx.mock
+    def test_cache_hit_avoids_request(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+        """Second call with cache enabled does not hit the API."""
+        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=[sample_market_json])
+        )
+
+        result1 = gamma_client.fetch_weather_markets()
+        assert route.call_count == 1
+
+        result2 = gamma_client.fetch_weather_markets()
+        assert route.call_count == 1  # No second request
+        assert len(result1) == len(result2)
+
+    @respx.mock
+    def test_cache_bypass_with_use_cache_false(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+        """use_cache=False forces a fresh API call."""
+        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=[sample_market_json])
+        )
+
+        gamma_client.fetch_weather_markets()
+        gamma_client.fetch_weather_markets(use_cache=False)
+
+        assert route.call_count == 2
+
+    @respx.mock
+    def test_cache_expires_after_ttl(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+        """Cache expires after TTL and triggers a new request."""
+        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=[sample_market_json])
+        )
+
+        # Set a very short TTL for testing
+        gamma_client.cache_ttl = 0.1
+
+        gamma_client.fetch_weather_markets()
+        time.sleep(0.15)
+        gamma_client.fetch_weather_markets()
+
+        assert route.call_count == 2
+
+    def test_clear_cache(self, gamma_client: GammaClient) -> None:
+        """clear_cache invalidates the cache."""
+        gamma_client._cache = MarketList(markets=[])
+        gamma_client._cache_timestamp = time.monotonic()
+
+        gamma_client.clear_cache()
+
+        assert gamma_client._cache is None
+        assert gamma_client._cache_timestamp == 0.0
+
+    def test_is_cache_valid_when_empty(self, gamma_client: GammaClient) -> None:
+        """Empty cache is not valid."""
+        assert not gamma_client._is_cache_valid()
+
+
+class TestGammaClientAsync:
+    """Tests for async fetch variant."""
+
+    @respx.mock
+    async def test_fetch_async_success(self, gamma_client: GammaClient, sample_market_list_json: list[dict[str, Any]]) -> None:
+        """Async fetch returns parsed MarketList."""
+        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=sample_market_list_json)
+        )
+
+        result = await gamma_client.fetch_weather_markets_async()
+
+        assert route.called
+        assert len(result) == 2
+        assert result[0].city == "London"
+
+    @respx.mock
+    async def test_fetch_async_api_error(self, gamma_client: GammaClient) -> None:
+        """Async fetch raises GammaAPIError on bad status."""
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(429, text="Rate limited")
+        )
+
+        with pytest.raises(GammaAPIError) as exc_info:
+            await gamma_client.fetch_weather_markets_async()
+
+        assert exc_info.value.status_code == 429
+
+
+class TestGammaClientConfig:
+    """Tests for client configuration."""
+
+    def test_default_settings(self) -> None:
+        """Default constructor values are applied."""
+        client = GammaClient()
+        assert client.base_url == GAMMA_API_BASE
+        assert client.min_liquidity == 500.0
+        assert client.request_delay == 0.5
+        assert client.cache_ttl == CACHE_TTL_SECONDS
+
+    def test_custom_settings(self) -> None:
+        """Custom constructor values override defaults."""
+        client = GammaClient(
+            base_url="https://custom.example.com",
+            min_liquidity=1000.0,
+            request_delay=1.0,
+            cache_ttl=3600.0,
+        )
+        assert client.base_url == "https://custom.example.com"
+        assert client.min_liquidity == 1000.0
+        assert client.request_delay == 1.0
+        assert client.cache_ttl == 3600.0
+
+    def test_set_known_cities(self) -> None:
+        """Custom city set is used during parsing."""
+        client = GammaClient()
+        client.set_known_cities({"mycity", "yourcity"})
+        assert client._known_cities == {"mycity", "yourcity"}
+
+    def test_base_url_trailing_slash_stripped(self) -> None:
+        """Trailing slash on base_url is stripped."""
+        client = GammaClient(base_url="https://gamma-api.polymarket.com/")
+        assert client.base_url == "https://gamma-api.polymarket.com"
+
+
+class TestGammaClientRateLimit:
+    """Tests for rate limiting behavior."""
+
+    @respx.mock
+    def test_request_delay_respected(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+        """Consecutive requests are spaced by request_delay."""
+        gamma_client.request_delay = 0.2
+        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+            return_value=httpx.Response(200, json=[sample_market_json])
+        )
+
+        gamma_client.fetch_weather_markets(use_cache=False)
+        t0 = time.monotonic()
+        gamma_client.fetch_weather_markets(use_cache=False)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed >= 0.15  # Allow small timing tolerance
