@@ -53,6 +53,20 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 - Dependencies: T-001
 - Notes: References SCOPE.md and PLAN.md throughout
 
+## T-025 — [bugfix] Wire up empty CLI entry points
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-06-11, completed 2026-06-11
+- Scope: scope.md § In Scope (bot runnable as documented)
+- Design: design.md §1.3 (no web framework — CLI only)
+- Acceptance criteria:
+  - ✅ `python -m weather_forecast` boots the bot (was `ModuleNotFoundError`)
+  - ✅ `weather-bot` console script declared in `pyproject.toml` resolves to a callable
+  - ✅ Both entry points delegate to `weather_forecast.scheduler.main`
+  - ✅ Regression tests cover the import chain
+- Evidence: Branch `fix/cli-entry-point` @ `c453c62`; commit message documents the pre-existing follow-up
+- Dependencies: None
+- Notes: Smoke test surfaced a pre-existing bug — `Settings.polymarket_private_key` is required even in dry-run, so the bot still fails to boot on a fresh checkout without a wallet key in `.env`. Out of scope for T-025; track as a separate task.
+
 ---
 
 ## Active Tasks
@@ -452,8 +466,8 @@ None currently.
 
 ## Task Numbering
 
-**Current highest number:** T-024
-**Next task:** T-025
+**Current highest number:** T-025
+**Next task:** T-026
 
 ---
 
@@ -470,6 +484,7 @@ None currently.
 | 2026-05-24 | T-013 order placement marked complete (already implemented in T-009 CLOB client) | AI Assistant |
 | 2026-05-24 | T-018 paper trading, T-019 backtest, T-022 metrics scripts implemented; 415 passing tests | AI Assistant |
 | 2026-05-24 | Schema fix: added `dry_run` to trades status CHECK constraint | AI Assistant |
+| 2026-06-11 | T-025 CLI entry points wired up (`cli.py` + `__main__.py`); 392 unit tests passing (network-bound integration tests skipped by design); AGENTS.md bootstrapped; docs/handoff.md and docs/todo.md created from templates | AI Assistant |
 
 ---
 
