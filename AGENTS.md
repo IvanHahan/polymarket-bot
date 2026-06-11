@@ -36,8 +36,8 @@ Automated trading bot for **weather prediction markets on Polymarket**. Single o
 
 ## Docs
 - Tasks:         `docs/tracker.md`
-- Session plan:  `docs/todo.md`        (not yet created — bootstrap when first session starts)
-- Handoff:       `docs/handoff.md`     (not yet created — bootstrap when first session starts)
+- Session plan:  `docs/todo.md`
+- Handoff:       `docs/handoff.md`
 - Scope:         `docs/scope.md`
 - Architecture:  `docs/design.md`
 - Plan:          `docs/PLAN.md`        (research / origin doc; not updated after v1.0)
