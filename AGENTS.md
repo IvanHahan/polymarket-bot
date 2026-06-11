@@ -40,6 +40,7 @@ Automated trading bot for **weather prediction markets on Polymarket**. Single o
 - Handoff:       `docs/handoff.md`
 - Scope:         `docs/scope.md`
 - Architecture:  `docs/design.md`
+- ADRs:          `docs/adrs/`         (binding architectural decisions; methodology §14)
 - Plan:          `docs/PLAN.md`        (research / origin doc; not updated after v1.0)
 
 ## Conventions

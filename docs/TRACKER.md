@@ -69,6 +69,184 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 ---
 
+## Active — Dockerization & Postgres Migration (cluster)
+
+**Cluster goal:** Add PostgreSQL via Docker Compose for production deployment while retaining SQLite for tests. Three sessions, one branch (`feature/postgres-docker`, branched off `fix/cli-entry-point`). Architectural decision: ADR-005.
+
+**Session A — Backend refactor (no behavior change):** T-026 → T-027 → T-028 → T-029 → T-030
+**Session B — Containerize + ADR + docs:** T-031, T-032, T-034, T-035
+**Session C — Smoke test:** T-036
+
+## T-026 — [refactor] Wire `Settings.database_url` as the single source of truth for DB connection
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-12
+- Scope: scope.md § In Scope (DB connection layer)
+- Design: design.md §3.2 (Database Layer)
+- Acceptance criteria:
+  - `db/connection.py` reads `Settings.database_url` (not `os.getenv("DATABASE_URL")`) when computing the connection target
+  - Env-var read retained as a fallback for the 5 test sites in `tests/unit/test_pipeline.py` that set `DATABASE_URL` directly via `monkeypatch.setenv`
+  - All 392 existing unit tests pass unchanged
+  - `ruff`/`mypy` clean
+- Evidence: (will be added)
+- Dependencies: None
+- Notes: Latent gap — `Settings.database_url` field exists but is currently unused. This task makes the wiring honest.
+
+## T-027 — [chore] Add `psycopg[binary]` runtime dependency
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-12
+- Scope: scope.md § In Scope (PostgreSQL driver)
+- Design: design.md §1.3 (Technology Stack), §8.2 ADR-002 (superseded for prod)
+- Acceptance criteria:
+  - `pyproject.toml` `dependencies` lists `psycopg[binary]>=3.1,<4` (not in `dev` — runtime)
+  - `pip install -e ".[dev]"` succeeds
+  - `pytest --ignore=tests/integration` still passes (no behavior change)
+- Evidence: (will be added)
+- Dependencies: None
+- Notes: `psycopg` v3 is the actively maintained line; supports `row_factory=class_row(...)` cleanly. Operator decision locked in 2026-06-11.
+
+## T-028 — [refactor] Split `db/connection.py` into per-driver backends
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-12
+- Scope: scope.md § In Scope (DB connection layer)
+- Design: design.md §3.2 (Database Layer); ADR-005
+- Acceptance criteria:
+  - New layout: `db/connection.py` (public facade), `db/sqlite_backend.py` (extracted, behaviorally identical), `db/postgres_backend.py` (new, uses `psycopg.connect` + `RealDictCursor`)
+  - Public `get_connection()` API unchanged; returns objects with attribute-style column access (e.g. `row["col"]` or `row.col`) on both backends
+  - Backend selected by URL scheme: `sqlite:///...` → sqlite; `postgresql://...` / `postgres://...` → postgres; unknown scheme raises `ValueError`
+  - Both backends run their own migration in `_ensure_schema()` (sqlite: `migrations/001_initial.sql`; postgres: `migrations/001_initial.postgres.sql`)
+  - All 392 existing unit tests pass unchanged
+  - `ruff`/`mypy` clean
+- Evidence: (will be added)
+- Dependencies: T-026, T-027, T-030
+- Notes: Highest-blast-radius task in Session A. Test suite is the safety net.
+
+## T-029 — [refactor] Audit and migrate `db/queries.py` to be driver-agnostic
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-12
+- Scope: scope.md § In Scope (DB query layer)
+- Design: design.md §3.2 (Database Layer); ADR-005
+- Acceptance criteria:
+  - Audit complete: documented list of SQLite-specific syntax found in `db/queries.py` (target: zero remaining, except `?` placeholders which both drivers accept)
+  - `cursor.lastrowid` usage replaced with `INSERT ... RETURNING id` where needed
+  - All 9 query functions (`insert_run`, `update_run_status`, `insert_forecast`, `insert_market`, `insert_trade`, `update_trade_status`, `insert_position`, `close_position`, `get_open_positions`, `get_recent_forecasts`, `get_trades_by_run`) round-trip identically on both backends
+  - At least one regression test per query function on the in-memory SQLite backend
+  - All 392 existing unit tests still pass
+  - `ruff`/`mypy` clean
+- Evidence: (will be added)
+- Dependencies: T-028
+- Notes: Most judgment-heavy task in Session A. If it slips, defer to a fourth micro-session.
+
+## T-030 — [chore] Author `migrations/001_initial.postgres.sql` + `migrations/README.md`
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-12
+- Scope: scope.md § In Scope (PostgreSQL schema)
+- Design: ADR-005
+- Acceptance criteria:
+  - `migrations/001_initial.postgres.sql` is a faithful translation of `001_initial.sql`: same 5 tables (`runs`, `forecasts`, `markets`, `trades`, `positions`), same columns, same constraints
+  - SQLite-specific syntax replaced: `PRAGMA foreign_keys = ON` removed (default in PG); `INTEGER PRIMARY KEY AUTOINCREMENT` → `BIGSERIAL PRIMARY KEY`; `TIMESTAMP` → `TIMESTAMPTZ`; `DEFAULT CURRENT_TIMESTAMP` → `DEFAULT NOW()`; `REAL` → `DOUBLE PRECISION`
+  - `migrations/README.md` documents which file applies to which backend and the "never edit an applied migration" rule
+  - Postgres migration runs cleanly on a fresh `postgres:16-alpine` container (verified in T-036)
+- Evidence: (will be added)
+- Dependencies: None
+- Notes: Mechanical translation, but dialect correctness matters for T-036.
+
+## T-031 — [chore] Author multi-stage `Dockerfile`
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-13
+- Scope: scope.md § In Scope (production deployment)
+- Design: ADR-005
+- Acceptance criteria:
+  - Multi-stage build: `builder` stage installs the project wheel; `runtime` stage copies installed deps + `src/`, `migrations/`, `config/`, `scripts/`
+  - Base: `python:3.12-slim` (slim, not full)
+  - Non-root user `app` (uid 1000); `USER app` set
+  - `HEALTHCHECK CMD python scripts/health.py || exit 1`
+  - `ENTRYPOINT ["python", "-m", "weather_forecast"]`
+  - `WORKDIR /app`
+  - No `dev` extras in runtime image
+  - `docker build` succeeds and produces an image <300 MB
+- Evidence: (will be added)
+- Dependencies: None
+- Notes: Compose `healthcheck` for the bot container is what keeps `depends_on` honest.
+
+## T-032 — [chore] Author `docker-compose.yml` + `.dockerignore`
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-13
+- Scope: scope.md § In Scope (production deployment)
+- Design: ADR-005
+- Acceptance criteria:
+  - `docker-compose.yml` defines two services: `postgres` (image `postgres:16-alpine`, named volume `weather_pgdata:/var/lib/postgresql/data`, healthcheck via `pg_isready`, `env_file: .env`) and `bot` (built from local `Dockerfile`, `env_file: .env`, `depends_on: postgres: condition: service_healthy`, bind mount `./data/forecasts:/app/data/forecasts`, `restart: unless-stopped`)
+  - Single `.env` strategy (operator's existing `.env.example` is the source)
+  - `.dockerignore` excludes `.venv`, `data/`, `.env`, `.git`, `tests/`, `docs/`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `**/__pycache__`, `*.pyc`
+  - `docker compose config` parses without error (validates syntax)
+- Evidence: (will be added)
+- Dependencies: T-031
+- Notes: Operator decision: single `.env` for both services (2026-06-11). Will add a comment to `.dockerignore` flagging the `.env` exclusion.
+
+## T-034 — [docs] Author ADR-005 + add to `design.md` §8 Decision Log
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-13
+- Scope: scope.md § In Scope (architectural decision record)
+- Design: design.md §8 (Decision Log)
+- Acceptance criteria:
+  - `docs/adrs/adr-005-postgres-deployment.md` exists with methodology §14 schema: Status (Accepted), Date (2026-06-11), Context, Decision, Consequences, Alternatives Considered
+  - `docs/design.md` §8 Decision Log row added: `ADR-005: PostgreSQL via Docker Compose for production deployment, SQLite retained for tests — see docs/adrs/adr-005-postgres-deployment.md`
+  - ADR references T-026..T-032 as the implementation tasks
+  - Alternatives explicitly list: MySQL, all-SQLite, managed-DB (RDS/Supabase), per-task decision
+- Evidence: (will be added)
+- Dependencies: None
+- Notes: Parallelizable with T-031/T-032; landing this first justifies the design choices they make.
+
+## T-035 — [docs] Update `scope.md` and `design.md §1.3` for Postgres/Compose
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-13
+- Scope: scope.md § In Scope + SLOs; design.md §1.3
+- Design: ADR-005
+- Acceptance criteria:
+  - `docs/scope.md` In Scope list adds: "PostgreSQL via Docker Compose for production deployment; SQLite retained for tests"
+  - `docs/scope.md` SLOs add measurable line: "compose stack reaches healthy state in <60s on a fresh clone"
+  - `docs/design.md` §1.3 Technology Stack row for Database updated: `sqlite3` (stdlib) for tests → `psycopg[binary]` for prod via Docker; link to ADR-005
+  - Cross-doc links resolve (no broken references)
+- Evidence: (will be added)
+- Dependencies: T-034
+- Notes: No duplication — design.md §1.3 points at the ADR; scope.md adds the policy line.
+
+## T-036 — [chore] End-to-end compose smoke test
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-14
+- Scope: scope.md § In Scope (production deployment validation)
+- Design: ADR-005
+- Acceptance criteria:
+  - `docker compose build` succeeds
+  - `docker compose up -d` boots both services
+  - `docker compose ps` shows both as `(healthy)` within 60s
+  - `docker compose exec postgres psql -U bot -d weather -c "\dt"` lists all 5 tables
+  - One pipeline cycle runs against Postgres (via a `scripts/run_once.py` shim or a `--run-once` flag on `scheduler.main()`); a row is written to `runs` and one of `forecasts`/`trades`
+  - `docker compose exec bot python scripts/metrics.py` reads the row back
+  - `docker compose down` preserves volume; `docker compose down -v` re-bootstraps schema cleanly
+  - Output captured to `docs/evidence/t-036-compose-smoke.md`
+- Evidence: (will be added)
+- Dependencies: T-031, T-032
+- Notes: Requires Docker daemon on the operator's machine. Operator decision: skip Postgres testcontainers (T-033 was proposed and dropped) — this smoke test is the integration verification.
+
+## T-037 — [bugfix] Make `polymarket_private_key` optional in dry-run
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-06-12
+- Scope: scope.md § In Scope (bot runnable as documented); §"Out of Scope" (do not add VPN/geo-bypass)
+- Design: design.md §3.2 (Trader Layer), §2.1 (Fail Safe — dry-run must not require a wallet)
+- Acceptance criteria:
+  - `Settings.polymarket_private_key: Optional[str] = None` (with `min_length=1` removed)
+  - `src/weather_forecast/trader/clob.py` and any other consumer handle `None` cleanly: no order-submission path is ever reached when the key is `None`; `place_limit_order()` raises a clear `WalletNotConfiguredError` if `dry_run=False` and the key is `None`
+  - `scripts/health.py` reports wallet-key status (`configured` / `not configured`) without crashing
+  - `.env.example` documents `POLYMARKET_PRIVATE_KEY` as "required only when `DRY_RUN=false`"
+  - Unit tests: dry-run with no key succeeds and logs orders; live-mode with no key raises the typed error; live-mode with a key proceeds
+  - `python -m weather_forecast` boots cleanly on a fresh clone with only `DRY_RUN=true` set in `.env`
+  - All 392 existing unit tests pass; `ruff`/`mypy` clean
+- Evidence: (will be added)
+- Dependencies: None (independent of T-026..T-036)
+- Notes: Surfaced during T-025 smoke test. Smaller and higher-priority than Session A — the bot cannot be run end-to-end without this. Recommended: land T-037 in a separate micro-session *before* Session A, or as the first task of Session A.
+
+---
+
 ## Active Tasks
 
 ## T-003 — [infra] Project scaffolding and tooling setup
@@ -466,8 +644,8 @@ None currently.
 
 ## Task Numbering
 
-**Current highest number:** T-025
-**Next task:** T-026
+**Current highest number:** T-037
+**Next task:** T-038
 
 ---
 
@@ -485,6 +663,8 @@ None currently.
 | 2026-05-24 | T-018 paper trading, T-019 backtest, T-022 metrics scripts implemented; 415 passing tests | AI Assistant |
 | 2026-05-24 | Schema fix: added `dry_run` to trades status CHECK constraint | AI Assistant |
 | 2026-06-11 | T-025 CLI entry points wired up (`cli.py` + `__main__.py`); 392 unit tests passing (network-bound integration tests skipped by design); AGENTS.md bootstrapped; docs/handoff.md and docs/todo.md created from templates | AI Assistant |
+| 2026-06-11 | Plan-mode session: approved 3-session Docker+Postgres rollout. 11 new tasks added (T-026..T-036); ADR-005 to be authored in Session B; doc-only commits on `fix/cli-entry-point`; future code work on `feature/postgres-docker` branched off current tip | AI Assistant |
+| 2026-06-11 | T-037 re-added to tracker and todo (operator flagged that the pre-existing `polymarket_private_key` bug had been dropped from the active queue). T-037 is pre-flight for the Session A code work — must land before T-036's smoke test can run the bot | AI Assistant |
 
 ---
 

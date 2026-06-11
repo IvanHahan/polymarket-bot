@@ -71,7 +71,7 @@ Component responsibilities:
 | Blockchain | `py-clob-client` | Latest | Official Polymarket CLOB SDK |
 | Math/Stats | `numpy`, `scipy` | Latest | Probability distributions, ensemble statistics |
 | Scheduling | `APScheduler` | Latest | Cron-like job scheduling with timezone support |
-| Database | `sqlite3` (stdlib) | Built-in | Zero-config for single operator; upgrade path to PostgreSQL |
+| Database | `sqlite3` (stdlib, tests) · `psycopg[binary]>=3.1` (prod) | stdlib / latest | SQLite in-memory for tests (fast, hermetic); PostgreSQL 16 via Docker Compose for production deployment. See ADR-005. |
 | Config | `pydantic-settings` | Latest | Type-safe environment/config management |
 | Testing | `pytest` | Latest | Standard Python testing framework |
 | Lint/Format | `ruff` | Latest | Fast, unified linter and formatter |
@@ -704,6 +704,17 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 **Alternatives Considered:**
 - **Use py-clob-client for everything**: Gamma/market discovery not covered by this SDK
 - **Implement raw CLOB client**: Too complex, risk of signing bugs
+
+### 8.5 ADR-005: PostgreSQL via Docker Compose for Production Deployment, SQLite Retained for Tests
+
+**Date:** 2026-06-11
+**Status:** Accepted (partially supersedes ADR-002 for production deployment; ADR-002's SQLite choice remains valid for the test environment)
+
+**Summary:** Production deployment moves to PostgreSQL 16 inside a Docker Compose stack; tests continue to use SQLite in-memory. A thin per-driver abstraction in `db/connection.py` dispatches to `sqlite_backend.py` (extracted) or `postgres_backend.py` (new, `psycopg[binary]>=3.1,<4`) by `DATABASE_URL` scheme. Two parallel migration files exist; a `migrations/README.md` documents the rule. No Postgres testcontainers integration test (operator decision 2026-06-11); end-to-end verification via the manual compose smoke test (T-036).
+
+**Full record:** `docs/adrs/adr-005-postgres-deployment.md`
+
+**Related tasks:** T-026 → T-032, T-034, T-035, T-036
 
 ---
 
