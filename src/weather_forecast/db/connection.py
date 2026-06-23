@@ -1,99 +1,62 @@
-"""Database connection management for SQLite.
+"""Database connection management (per-driver dispatch facade).
 
-Provides a single ``get_connection`` entry-point that configures a
-sqlite3.Connection with the project's preferred settings (row factory,
-timeout, foreign keys) and automatically creates tables from the bundled
-initial migration when a new on-disk database is first opened.
+The backend is selected by URL scheme:
+
+    sqlite:///...     -> :mod:`weather_forecast.db.sqlite_backend`
+                         (unit tests, local development)
+    postgresql://...  -> :mod:`weather_forecast.db.postgres_backend`
+                         (production via Docker Compose)
+    postgres://...    -> :mod:`weather_forecast.db.postgres_backend` (alias)
+
+When *database* is ``None``, the URL is read from
+``Settings.database_url`` (which itself reads ``DATABASE_URL`` from the
+environment / ``.env`` / ``config/default.yaml`` per pydantic-settings
+precedence). When *database* is an explicit path, ``":memory:"``, a
+``file:`` URI, or a ``sqlite://`` prefixed URL, the call is treated as
+sqlite — this preserves the legacy explicit-arg behaviour used by tests.
+
+Both backends run their own ``_ensure_schema()`` on first connection, so
+the returned object is ready to query.  See ``migrations/README.md`` for
+the dual-dialect migration policy.
 """
 
 from __future__ import annotations
 
-import os
-import sqlite3
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-# Path to the initial schema migration relative to this file.
-_MIGRATION_PATH = Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.sql"
+if TYPE_CHECKING:
+    import sqlite3
 
-# Default database path derived from the conventional DATABASE_URL format.
+    import psycopg
+
+# Default database path for the on-disk sqlite fallback.
 _DEFAULT_DB_PATH = Path("data") / "trades.db"
 
 
-def _db_path_from_env() -> str | None:
-    """Return the filesystem path from DATABASE_URL if set and valid.
+def get_connection(database: str | None = None) -> sqlite3.Connection | psycopg.Connection:
+    """Return a configured database connection.
 
-    The project uses ``sqlite:///path`` URLs (three slashes).  This helper
-    strips the prefix and returns the raw path, or *None* when the env var
-    is missing / malformed.
-    """
-    url = os.getenv("DATABASE_URL")
-    if not url:
-        return None
-    if url.startswith("sqlite:///"):
-        return url[len("sqlite:///"):]
-    if url.startswith("sqlite://"):
-        return url[len("sqlite://"):]
-    return url
-
-
-def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Execute the initial migration SQL against *conn*.
-
-    This is safe to call repeatedly because the migration uses
-    ``IF NOT EXISTS`` for every ``CREATE`` statement.
-    """
-    if not _MIGRATION_PATH.exists():
-        raise FileNotFoundError(
-            f"Migration file not found: {_MIGRATION_PATH}"
-        )
-    sql = _MIGRATION_PATH.read_text(encoding="utf-8")
-    conn.executescript(sql)
-
-
-def _set_permissions(db_path: str) -> None:
-    """Restrict SQLite file permissions to owner-only (0o600).
-
-    This is a no-op for in-memory databases (``:memory:`` or empty string).
-    """
-    if db_path in (":memory:", ""):
-        return
-    try:
-        os.chmod(db_path, 0o600)
-    except OSError:
-        # Permissions may already be correct, or the filesystem may not
-        # support chmod (e.g. some container environments).  Either way
-        # this is not fatal.
-        pass
-
-
-def get_connection(database: str | None = None) -> sqlite3.Connection:
-    """Return a configured SQLite connection.
-
-    When *database* is not provided the path is resolved in order of
-    preference:
-
-    1. ``DATABASE_URL`` environment variable (``sqlite:///path`` form).
-    2. Default on-disk location ``data/trades.db``.
-
-    For tests, pass ``database=":memory:"`` to obtain a fresh in-memory
-    database.
-
-    The returned connection has the following settings applied:
-
-    - ``row_factory`` set to ``sqlite3.Row`` for dict-like access.
-    - ``timeout`` set to 30 seconds.
-    - ``PRAGMA foreign_keys = ON`` enforced.
-    - Tables created automatically from ``migrations/001_initial.sql``
-      when the database is new.
-    - File permissions set to ``0o600`` on first creation of an on-disk DB.
+    The backend is selected by URL scheme as documented in the module
+    docstring.  An explicit ``database`` argument always routes to the
+    sqlite backend (preserving the legacy test API).
 
     Args:
-        database: SQLite database identifier.  Use ``":memory:"`` for
-            tests, or an absolute/relative filesystem path for persistent
-            storage.  When *None* the environment / default is used.
+        database: Optional explicit database identifier.  When provided
+            it is treated as sqlite: a file path, ``":memory:"``, a
+            ``file:`` URI, or a ``sqlite://`` prefixed URL.  When ``None``
+            the URL is read from ``Settings.database_url``.
 
     Returns:
-        A ready-to-use ``sqlite3.Connection``.
+        A ready-to-use connection.  For sqlite this is a
+        :class:`sqlite3.Connection` with ``row_factory=sqlite3.Row``; for
+        postgres this is a :class:`psycopg.Connection` with
+        ``row_factory=dict_row``.  Both support ``conn`` as a context
+        manager and ``row['column']`` access on fetched rows.
+
+    Raises:
+        ValueError: If ``Settings.database_url`` (or *database*) does not
+            match a known URL scheme.
 
     Example:
         >>> conn = get_connection(":memory:")
@@ -101,25 +64,55 @@ def get_connection(database: str | None = None) -> sqlite3.Connection:
         ...     conn.execute("SELECT 1 AS n").fetchone()["n"]
         1
     """
-    if database is None:
-        database = _db_path_from_env() or str(_DEFAULT_DB_PATH)
+    if database is not None:
+        return _connect_sqlite(database)
 
-    # Ensure parent directory exists for on-disk databases.
-    if database not in (":memory:", "") and not database.startswith("file:"):
-        db_file = Path(database)
-        is_new = not db_file.exists()
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        is_new = database == ":memory:"
-        db_file = None
+    from weather_forecast.config import get_settings
 
-    conn = sqlite3.connect(database, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    return _connect_by_url(get_settings().database_url)
 
-    _ensure_schema(conn)
 
-    if is_new and db_file is not None:
-        _set_permissions(str(db_file))
+def _connect_by_url(url: str) -> sqlite3.Connection | psycopg.Connection:
+    """Dispatch a connection to the appropriate backend based on URL scheme.
 
-    return conn
+    Args:
+        url: A database URL of the form ``scheme://...``.
+
+    Returns:
+        A connection from the matched backend.
+
+    Raises:
+        ValueError: If *url* has an unrecognised scheme.
+    """
+    if url.startswith("sqlite:///"):
+        from weather_forecast.db.sqlite_backend import connect as sqlite_connect
+
+        return sqlite_connect(url[len("sqlite:///") :])
+    if url.startswith("sqlite://"):
+        from weather_forecast.db.sqlite_backend import connect as sqlite_connect
+
+        return sqlite_connect(url[len("sqlite://") :])
+    if url.startswith("postgresql://") or url.startswith("postgres://"):
+        from weather_forecast.db.postgres_backend import connect as postgres_connect
+
+        return postgres_connect(url)
+    raise ValueError(f"Unsupported DATABASE_URL scheme: {url!r}")
+
+
+def _connect_sqlite(database: str) -> sqlite3.Connection:
+    """Connect to sqlite, accepting paths, ``file:`` URIs, or ``sqlite://`` URLs.
+
+    Args:
+        database: A raw path, ``":memory:"``, a ``file:`` URI, or a URL
+            starting with ``sqlite://[//]``.
+
+    Returns:
+        A configured :class:`sqlite3.Connection`.
+    """
+    if database.startswith("sqlite:///"):
+        database = database[len("sqlite:///") :]
+    elif database.startswith("sqlite://"):
+        database = database[len("sqlite://") :]
+    from weather_forecast.db.sqlite_backend import connect as sqlite_connect
+
+    return sqlite_connect(database)

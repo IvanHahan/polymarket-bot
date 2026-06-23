@@ -4,17 +4,73 @@ All functions accept plain dictionaries and use parameterized SQL to
 prevent injection.  Connections are obtained via
 :func:`weather_forecast.db.connection.get_connection` and should be
 managed by the caller with a context manager.
+
+Cross-driver portability (T-029 audit)
+=======================================
+
+The query layer is written in a portable dialect that works on both
+SQLite (test path) and PostgreSQL (production path).  Specifically:
+
+1. **Placeholder style.**  SQL uses ``?`` (qmark), translated to ``%s``
+   (pyformat) for psycopg via the internal :func:`_execute` helper.
+   Translation is safe because no string literal in this module
+   contains a literal ``?`` character.
+2. **Auto-increment id.**  The single use of ``cursor.lastrowid``
+   (sqlite-only) in :func:`insert_position` is replaced with
+   ``INSERT ... RETURNING id``.  ``RETURNING`` is supported by both
+   SQLite 3.35+ (Python 3.12 ships 3.40+) and PostgreSQL 16.
+3. **Other constructs.**  No use of ``executescript``, ``PRAGMA``, or
+   sqlite-only types in the query layer.  ``CURRENT_TIMESTAMP`` is
+   standard SQL and resolves in both backends.
+
+PostgreSQL is validated end-to-end in T-036 (compose smoke test).  The
+unit suite exercises the sqlite path only by design (per ADR-005
+§"Alternatives E": no Postgres testcontainers).
 """
 
 from __future__ import annotations
 
-from typing import Any
+import sqlite3
+from typing import TYPE_CHECKING, Any
 
 from weather_forecast.db.connection import get_connection
+
+if TYPE_CHECKING:
+    import psycopg
+
+
+# ---------------------------------------------------------------------------
+# Internal helper
+# ---------------------------------------------------------------------------
+
+
+def _execute(
+    conn: sqlite3.Connection | psycopg.Connection[Any],
+    sql: str,
+    params: Any = None,
+) -> sqlite3.Cursor | psycopg.Cursor[Any]:
+    """Execute *sql* with *params* on either sqlite3 or psycopg.
+
+    SQLite uses ``?`` (qmark) placeholders natively.  psycopg uses
+    ``%s`` (pyformat).  This helper translates ``?`` to ``%s`` for
+    psycopg; the substitution is safe because the SQL strings in this
+    module contain no ``?`` inside string literals.
+    """
+    if isinstance(conn, sqlite3.Connection):
+        if params is None:
+            return conn.execute(sql)
+        return conn.execute(sql, params)
+    # psycopg: translate ? -> %s
+    pg_sql = sql.replace("?", "%s") if "?" in sql else sql
+    if params is None:
+        return conn.execute(pg_sql)
+    return conn.execute(pg_sql, params)
+
 
 # ---------------------------------------------------------------------------
 # Runs
 # ---------------------------------------------------------------------------
+
 
 def insert_run(run: dict[str, Any]) -> str:
     """Insert a new pipeline run and return its *run_id*.
@@ -37,7 +93,8 @@ def insert_run(run: dict[str, Any]) -> str:
 
     with get_connection() as conn:
         if started_at is not None:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 INSERT INTO runs (id, started_at, status, error_message)
                 VALUES (?, ?, ?, ?)
@@ -45,7 +102,8 @@ def insert_run(run: dict[str, Any]) -> str:
                 (run_id, started_at, status, error_message),
             )
         else:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 INSERT INTO runs (id, status, error_message)
                 VALUES (?, ?, ?)
@@ -76,7 +134,8 @@ def update_run_status(
 
     with get_connection() as conn:
         if set_completed:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 UPDATE runs
                 SET status = ?, error_message = ?, completed_at = CURRENT_TIMESTAMP
@@ -85,7 +144,8 @@ def update_run_status(
                 (status, error, run_id),
             )
         else:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 UPDATE runs
                 SET status = ?, error_message = ?
@@ -99,6 +159,7 @@ def update_run_status(
 # Forecasts
 # ---------------------------------------------------------------------------
 
+
 def insert_forecast(forecast: dict[str, Any]) -> None:
     """Insert a single forecast record.
 
@@ -110,7 +171,8 @@ def insert_forecast(forecast: dict[str, Any]) -> None:
     created_at = forecast.get("created_at")
     with get_connection() as conn:
         if created_at is not None:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 INSERT INTO forecasts (run_id, city, model, forecast_date, temperature, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
@@ -125,7 +187,8 @@ def insert_forecast(forecast: dict[str, Any]) -> None:
                 ),
             )
         else:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 INSERT INTO forecasts (run_id, city, model, forecast_date, temperature)
                 VALUES (?, ?, ?, ?, ?)
@@ -143,6 +206,7 @@ def insert_forecast(forecast: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # Trades
 # ---------------------------------------------------------------------------
+
 
 def insert_trade(trade: dict[str, Any]) -> str:
     """Insert a trade record and return its *trade_id*.
@@ -164,7 +228,8 @@ def insert_trade(trade: dict[str, Any]) -> str:
 
     with get_connection() as conn:
         if created_at is not None:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 INSERT INTO trades
                     (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at)
@@ -184,7 +249,8 @@ def insert_trade(trade: dict[str, Any]) -> str:
                 ),
             )
         else:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 INSERT INTO trades
                     (id, run_id, condition_id, token_id, side, price, size, status, order_id)
@@ -222,7 +288,8 @@ def update_trade_status(
     """
     with get_connection() as conn:
         if order_id is not None:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 UPDATE trades
                 SET status = ?, order_id = ?
@@ -231,7 +298,8 @@ def update_trade_status(
                 (status, order_id, trade_id),
             )
         else:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 UPDATE trades
                 SET status = ?
@@ -245,8 +313,12 @@ def update_trade_status(
 # Positions
 # ---------------------------------------------------------------------------
 
+
 def insert_position(position: dict[str, Any]) -> int:
     """Insert a position record and return its auto-generated row ID.
+
+    Uses ``INSERT ... RETURNING id`` so the auto-incremented id is
+    portable across SQLite 3.35+ and PostgreSQL 16.
 
     Args:
         position: Dictionary with keys:
@@ -261,11 +333,13 @@ def insert_position(position: dict[str, Any]) -> int:
     opened_at = position.get("opened_at")
     with get_connection() as conn:
         if opened_at is not None:
-            cursor = conn.execute(
+            cursor = _execute(
+                conn,
                 """
                 INSERT INTO positions
                     (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
                 """,
                 (
                     position["trade_id"],
@@ -279,11 +353,13 @@ def insert_position(position: dict[str, Any]) -> int:
                 ),
             )
         else:
-            cursor = conn.execute(
+            cursor = _execute(
+                conn,
                 """
                 INSERT INTO positions
                     (trade_id, condition_id, token_id, entry_price, current_price, size, status)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
                 """,
                 (
                     position["trade_id"],
@@ -295,7 +371,9 @@ def insert_position(position: dict[str, Any]) -> int:
                     position.get("status", "open"),
                 ),
             )
-        return cursor.lastrowid
+        row = cursor.fetchone()
+        assert row is not None
+        return int(row["id"])
 
 
 def get_open_positions() -> list[dict[str, Any]]:
@@ -305,7 +383,8 @@ def get_open_positions() -> list[dict[str, Any]]:
         List of position rows as plain dictionaries.
     """
     with get_connection() as conn:
-        cursor = conn.execute(
+        cursor = _execute(
+            conn,
             """
             SELECT * FROM positions
             WHERE status = 'open'
@@ -327,7 +406,8 @@ def close_position(
     """
     with get_connection() as conn:
         if current_price is not None:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 UPDATE positions
                 SET status = 'closed', closed_at = CURRENT_TIMESTAMP, current_price = ?
@@ -336,7 +416,8 @@ def close_position(
                 (current_price, position_id),
             )
         else:
-            conn.execute(
+            _execute(
+                conn,
                 """
                 UPDATE positions
                 SET status = 'closed', closed_at = CURRENT_TIMESTAMP
@@ -350,6 +431,7 @@ def close_position(
 # Analysis / lookup queries
 # ---------------------------------------------------------------------------
 
+
 def get_trades_by_run(run_id: str) -> list[dict[str, Any]]:
     """Return all trades associated with a given pipeline run.
 
@@ -361,7 +443,8 @@ def get_trades_by_run(run_id: str) -> list[dict[str, Any]]:
         time descending.
     """
     with get_connection() as conn:
-        cursor = conn.execute(
+        cursor = _execute(
+            conn,
             """
             SELECT * FROM trades
             WHERE run_id = ?
@@ -384,7 +467,8 @@ def get_recent_forecasts(city: str, limit: int = 10) -> list[dict[str, Any]]:
         time descending.
     """
     with get_connection() as conn:
-        cursor = conn.execute(
+        cursor = _execute(
+            conn,
             """
             SELECT * FROM forecasts
             WHERE city = ?
