@@ -15,7 +15,6 @@ import httpx
 
 from weather_forecast.db.connection import get_connection
 
-
 CheckStatus = Literal["ok", "fail"]
 OverallStatus = Literal["ready", "degraded", "unhealthy"]
 
@@ -208,6 +207,63 @@ def check_clob_api() -> CheckResult:
         )
 
 
+def check_wallet_key() -> CheckResult:
+    """Report wallet-key configuration relative to the operating mode.
+
+    The Polymarket private key is required only in live mode. In dry-run
+    the bot never signs orders, so a missing key is normal. This check
+    is non-critical — a missing key in live mode is a configuration issue,
+    not an outage.
+
+    Returns:
+        :class:`CheckResult` with status ``"ok"`` if the key state is
+        consistent with the operating mode, or ``"fail"`` if the key is
+        missing while live mode is requested.
+    """
+    start = time.perf_counter()
+    try:
+        from weather_forecast.config import get_settings
+
+        settings = get_settings()
+        key = settings.polymarket_private_key
+        dry_run = settings.dry_run
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            name="wallet_key",
+            status="fail",
+            detail=f"Failed to load settings: {type(exc).__name__}: {exc}",
+            latency_ms=_elapsed_ms(start),
+        )
+
+    if dry_run:
+        detail = (
+            "not configured (dry-run mode, not required)"
+            if key is None
+            else "configured (not required in dry-run)"
+        )
+        return CheckResult(
+            name="wallet_key",
+            status="ok",
+            detail=detail,
+            latency_ms=_elapsed_ms(start),
+        )
+
+    if key is None:
+        return CheckResult(
+            name="wallet_key",
+            status="fail",
+            detail="not configured (required when DRY_RUN=false)",
+            latency_ms=_elapsed_ms(start),
+        )
+
+    return CheckResult(
+        name="wallet_key",
+        status="ok",
+        detail="configured",
+        latency_ms=_elapsed_ms(start),
+    )
+
+
 def _compute_overall_status(checks: list[CheckResult]) -> OverallStatus:
     """Determine the aggregate status from individual check results.
 
@@ -241,6 +297,7 @@ def run_all_checks() -> HealthReport:
         check_database(),
         check_open_meteo(),
         check_clob_api(),
+        check_wallet_key(),
     ]
     overall = _compute_overall_status(checks)
     return HealthReport(overall_status=overall, checks=checks)

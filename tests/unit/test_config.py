@@ -30,6 +30,7 @@ from weather_forecast.config import (
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture(autouse=True)
 def _clear_caches():
     """Clear singleton caches before each test."""
@@ -56,6 +57,7 @@ def temp_yaml(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 # YAML loading
 # ---------------------------------------------------------------------------
+
 
 class TestLoadYaml:
     """Tests for _load_yaml helper."""
@@ -87,6 +89,7 @@ class TestLoadYaml:
 # ---------------------------------------------------------------------------
 # Sub-model validation
 # ---------------------------------------------------------------------------
+
 
 class TestTradingConfig:
     """Tests for TradingConfig validation."""
@@ -289,15 +292,26 @@ class TestCityConfig:
 # Settings (full integration)
 # ---------------------------------------------------------------------------
 
+
 class TestSettings:
     """Tests for the top-level Settings model."""
 
-    def test_required_env_var_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Missing POLYMARKET_PRIVATE_KEY raises ValidationError with variable name."""
+    def test_private_key_optional_in_dry_run(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """POLYMARKET_PRIVATE_KEY is optional when DRY_RUN is true (default)."""
         monkeypatch.delenv("POLYMARKET_PRIVATE_KEY", raising=False)
-        with pytest.raises(ValidationError) as exc_info:
-            Settings()
-        assert "polymarket_private_key" in str(exc_info.value)
+        monkeypatch.delenv("DRY_RUN", raising=False)
+        settings = Settings()
+        assert settings.polymarket_private_key is None
+        assert settings.dry_run is True
+
+    def test_private_key_required_in_live_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Missing POLYMARKET_PRIVATE_KEY with DRY_RUN=false is allowed at the
+        Settings level — the runtime ClobClientWrapper raises WalletNotConfiguredError."""
+        monkeypatch.delenv("POLYMARKET_PRIVATE_KEY", raising=False)
+        monkeypatch.setenv("DRY_RUN", "false")
+        settings = Settings()
+        assert settings.polymarket_private_key is None
+        assert settings.dry_run is False
 
     def test_all_required_vars_present(self, valid_env_vars: None) -> None:
         """Settings loads successfully when all required env vars are present."""
@@ -305,7 +319,9 @@ class TestSettings:
         assert settings.polymarket_private_key == "0x" + "ab" * 32
         assert settings.polygon_rpc_url == "https://polygon-rpc.com"
 
-    def test_env_override_defaults(self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_env_override_defaults(
+        self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Environment variables override YAML defaults."""
         monkeypatch.setenv("DRY_RUN", "false")
         monkeypatch.setenv("LOG_LEVEL", "DEBUG")
@@ -321,7 +337,9 @@ class TestSettings:
         with pytest.raises(ValidationError):
             Settings()
 
-    def test_log_format_literal(self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_log_format_literal(
+        self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Invalid log format is rejected."""
         monkeypatch.setenv("LOG_FORMAT", "xml")
         with pytest.raises(ValidationError):
@@ -346,6 +364,7 @@ class TestSettings:
 # Cities config
 # ---------------------------------------------------------------------------
 
+
 class TestCitiesConfig:
     """Tests for city configuration loading."""
 
@@ -353,21 +372,23 @@ class TestCitiesConfig:
         """get_cities loads and validates cities from a YAML file."""
         cities_file = tmp_path / "cities.yaml"
         cities_file.write_text(
-            yaml.safe_dump({
-                "cities": {
-                    "test_city": {
-                        "name": "Test City",
-                        "lat": 40.0,
-                        "lon": -74.0,
-                        "station": {
-                            "icao": "KTEST",
-                            "name": "Test Station",
-                            "id": "12345678901",
-                        },
-                        "active": True,
+            yaml.safe_dump(
+                {
+                    "cities": {
+                        "test_city": {
+                            "name": "Test City",
+                            "lat": 40.0,
+                            "lon": -74.0,
+                            "station": {
+                                "icao": "KTEST",
+                                "name": "Test Station",
+                                "id": "12345678901",
+                            },
+                            "active": True,
+                        }
                     }
                 }
-            })
+            )
         )
         monkeypatch.setattr(
             "weather_forecast.config._CITIES_YAML_PATH",
@@ -384,17 +405,19 @@ class TestCitiesConfig:
         """Invalid city data raises ValidationError."""
         cities_file = tmp_path / "cities.yaml"
         cities_file.write_text(
-            yaml.safe_dump({
-                "cities": {
-                    "bad_city": {
-                        "name": "Bad",
-                        "lat": 999.0,
-                        "lon": 0.0,
-                        "station": {"icao": "X", "name": "X", "id": "1"},
-                        "active": True,
+            yaml.safe_dump(
+                {
+                    "cities": {
+                        "bad_city": {
+                            "name": "Bad",
+                            "lat": 999.0,
+                            "lon": 0.0,
+                            "station": {"icao": "X", "name": "X", "id": "1"},
+                            "active": True,
+                        }
                     }
                 }
-            })
+            )
         )
         monkeypatch.setattr(
             "weather_forecast.config._CITIES_YAML_PATH",
@@ -408,17 +431,19 @@ class TestCitiesConfig:
         """get_cities returns the same cached instance."""
         cities_file = tmp_path / "cities.yaml"
         cities_file.write_text(
-            yaml.safe_dump({
-                "cities": {
-                    "city1": {
-                        "name": "City One",
-                        "lat": 40.0,
-                        "lon": -74.0,
-                        "station": {"icao": "K1", "name": "S1", "id": "1"},
-                        "active": True,
+            yaml.safe_dump(
+                {
+                    "cities": {
+                        "city1": {
+                            "name": "City One",
+                            "lat": 40.0,
+                            "lon": -74.0,
+                            "station": {"icao": "K1", "name": "S1", "id": "1"},
+                            "active": True,
+                        }
                     }
                 }
-            })
+            )
         )
         monkeypatch.setattr(
             "weather_forecast.config._CITIES_YAML_PATH",
@@ -443,6 +468,7 @@ class TestCitiesConfig:
 # ---------------------------------------------------------------------------
 # YAML default config integration
 # ---------------------------------------------------------------------------
+
 
 class TestDefaultYamlIntegration:
     """Tests that verify loading from the real default.yaml."""

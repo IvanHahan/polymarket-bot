@@ -28,6 +28,7 @@ _CITIES_YAML_PATH = _CONFIG_DIR / "cities.yaml"
 # YAML helpers
 # ---------------------------------------------------------------------------
 
+
 def _load_yaml(path: Path) -> dict[str, Any]:
     """Load a YAML file and return its contents as a dict.
 
@@ -48,6 +49,7 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Sub-models
 # ---------------------------------------------------------------------------
+
 
 class StationConfig(BaseModel):
     """NOAA station metadata for a city."""
@@ -144,6 +146,7 @@ class ExitConfig(BaseModel):
 # Settings (environment + YAML)
 # ---------------------------------------------------------------------------
 
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables and YAML files.
 
@@ -162,7 +165,7 @@ class Settings(BaseSettings):
     )
 
     # Polymarket
-    polymarket_private_key: str = Field(min_length=1)
+    polymarket_private_key: str | None = Field(default=None)
     polygon_rpc_url: str = Field(default="https://polygon-rpc.com")
 
     # Trading
@@ -241,6 +244,7 @@ class _YamlConfigSource:
 # Cities config
 # ---------------------------------------------------------------------------
 
+
 class CitiesConfig(BaseModel):
     """Container for all city configurations."""
 
@@ -250,6 +254,7 @@ class CitiesConfig(BaseModel):
 # ---------------------------------------------------------------------------
 # Singleton accessors
 # ---------------------------------------------------------------------------
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

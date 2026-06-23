@@ -43,12 +43,22 @@ class OrderValidationError(Exception):
     """Raised when order parameters fail pre-submission validation."""
 
 
+class WalletNotConfiguredError(Exception):
+    """Raised when a live-mode operation requires a wallet key that is unset.
+
+    The Polymarket private key is only required when ``DRY_RUN=false``.
+    In dry-run mode the bot reads public CLOB data and never signs orders,
+    so the key is intentionally optional.
+    """
+
+
 class ClobClientWrapper:
     """Wraps Polymarket's CLOB SDK and lightweight ``httpx`` calls.
 
     Responsibilities:
-        - Initialise ``py_clob_client.ClobClient`` with the wallet key.
-        - Read midpoint prices and order-book depth via ``httpx``.
+        - Initialise ``py_clob_client.ClobClient`` with the wallet key
+          (live mode only; skipped entirely in dry-run).
+        - Read midpoint prices and order-book depth via ``httpx`` (no auth).
         - Validate orders before submission.
         - Place limit orders via the official SDK (or log in dry-run mode).
         - Enforce a 60 req/min rate limit across REST calls.
@@ -63,12 +73,30 @@ class ClobClientWrapper:
         Args:
             settings: Validated application settings containing the Polymarket
                 private key, RPC URL, and ``dry_run`` flag.
+
+        Raises:
+            WalletNotConfiguredError: If ``dry_run`` is ``False`` and
+                ``polymarket_private_key`` is ``None``.
         """
         self._settings = settings
         self._dry_run = settings.dry_run
 
         # Rolling window of REST request timestamps for rate limiting.
         self._request_timestamps: deque[float] = deque()
+
+        if self._dry_run:
+            # Paper-trading mode: read endpoints are public (raw httpx),
+            # write endpoints are short-circuited, so the SDK is never used.
+            self._client = None
+            logger.info(
+                "ClobClientWrapper initialised in DRY-RUN mode (wallet key not required)",
+            )
+            return
+
+        if not settings.polymarket_private_key:
+            raise WalletNotConfiguredError(
+                "polymarket_private_key is required when DRY_RUN=false",
+            )
 
         # Initialise the official SDK client.
         # We truncate the wallet address (first/last 4 chars) for safe logging.
@@ -203,8 +231,7 @@ class ClobClientWrapper:
 
         if self._dry_run:
             logger.info(
-                "[DRY RUN] Would place %s order: token_id=%s... "
-                "price=%.2f size=%.2f type=%s",
+                "[DRY RUN] Would place %s order: token_id=%s... price=%.2f size=%.2f type=%s",
                 side,
                 token_id[:8],
                 price,
@@ -229,6 +256,8 @@ class ClobClientWrapper:
             order_type,
         )
 
+        # In live mode ``__init__`` guarantees ``_client`` is a real SDK client.
+        assert self._client is not None
         try:
             order = self._client.create_order(
                 token_id=token_id,
@@ -314,9 +343,7 @@ class ClobClientWrapper:
             errors.append("token_id must be a non-empty string")
 
         if not (_MIN_PRICE <= price <= _MAX_PRICE):
-            errors.append(
-                f"price must be in [{_MIN_PRICE}, {_MAX_PRICE}], got {price}"
-            )
+            errors.append(f"price must be in [{_MIN_PRICE}, {_MAX_PRICE}], got {price}")
 
         if size <= 0:
             errors.append(f"size must be > 0, got {size}")
