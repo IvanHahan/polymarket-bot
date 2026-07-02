@@ -4,40 +4,42 @@
 > `docs/TRACKER.md`; decisions live in ADRs / `docs/DESIGN.md` / module docstrings.
 
 ## Context Snapshot
-- **Session B (Containerize) of the Docker+Postgres rollout is complete in the working tree** on `feature/postgres-docker`: T-031 (multi-stage `Dockerfile`) and T-032 (`docker-compose.yml` + `.dockerignore`) both closed. **Not yet committed** — operator's call.
-- Branch `feature/postgres-docker` is clean at `da2a13f` (Session A), **up to date with `origin`**. This session's changes are uncommitted: 3 new files (`Dockerfile`, `docker-compose.yml`, `.dockerignore`) + 4 modified (`docs/TRACKER.md`, `docs/adrs/adr-005-postgres-deployment.md`, `.env.example`, this handoff + `todo.md`).
-- Docker Engine 29.4.3 / Compose v5.1.4 are available on this host; `docker build`, `docker compose config`, and `docker compose build` all validated. **Docker Desktop was started this session** (daemon was down) — operator can quit it after committing.
-- 400 unit tests unaffected (no Python source changed this session — infra files only). T-031 image is **502 MB** (AC amended <300→<650 MB, operator-approved).
+- **The Docker+Postgres cluster (ADR-005) is fully complete and validated end-to-end.** T-036 smoke test ✅ — all 8 ACs pass. The bot talks to real PostgreSQL for the first time: connection, schema bootstrap, forecast writes, and metrics read-back all verified. Sessions A→B→C landed on `feature/postgres-docker`.
+- **T-036 was high-value: it surfaced 3 cross-driver bugs** that the SQLite-only unit suite could never reach (exactly the "Postgres path is unit-test-uncovered, only T-036 catches it" risk from prior handoffs). All three are **fixed centrally in `queries._execute`** + 4 regression tests. 404 unit tests pass (was 400).
+- **Nothing committed this session yet** — 6 source/test files + evidence + docs are uncommitted in the working tree. Branch is clean at `6916885` (Session B), up to date with origin.
+- **Docker stack is currently UP** (left running after the final `down -v`+`up` re-bootstrap test; empty tables — clean bootstrap state). Operator can `docker compose down` to stop, or leave it running.
 
 ## Active Task(s)
-- **T-036** — [chore] End-to-end compose smoke test. ⚪ 0%. Acceptance: `docker compose up -d` boots both services; `ps` shows both `(healthy)` <60s; `\dt` lists 5 tables; one pipeline cycle writes a row to `runs`/`forecasts`/`trades`; `scripts/metrics.py` reads it back; `down` preserves volume, `down -v` re-bootstraps. Output → `docs/evidence/t-036-compose-smoke.md`. **Requires operator Docker daemon + a real `.env` with `POSTGRES_PASSWORD` set.**
+- **T-038** — [bugfix] Gamma client `get_weather_markets` missing. ⚠️ discovered, not started. **Not a Postgres issue** — a method-name mismatch in `fetcher/gamma.py` surfaced as `Market discovery failed for {city}`. Blocks markets/trades rows; effectively blocks T-020 (live trading). Out of the ADR-005 cluster — its own slice.
+- (Cluster done — no other active tasks in the Postgres arc.)
 
 ## Changes Since Last Session
-- `Dockerfile` *(new, multi-stage `python:3.12-slim`)* — builder installs deps into `/opt/venv` (then uninstalls the package itself; prunes `pip`/`__pycache__`/`tests/`), runtime is non-root uid 1000 (`USER app`), `WORKDIR /app`, `PYTHONPATH=/app/src`, `HEALTHCHECK CMD python scripts/health.py`, `ENTRYPOINT ["python","-m","weather_forecast"]`. Header documents the `/app/src` install-strategy constraint (`db/postgres_backend.py:21` `_MIGRATION_PATH`).
-- `.dockerignore` *(new)* — excludes `.venv`, `data/`, `.env`, `.git`, `tests/`, `docs/`, all caches, `**/__pycache__`, `*.pyc`; explicit comment that `.env` is excluded on purpose (single-`.env` runtime strategy).
-- `docker-compose.yml` *(new)* — `postgres` (`postgres:16-alpine`, `weather_pgdata` volume, `pg_isready` healthcheck) + `bot` (local build, `depends_on: postgres: condition: service_healthy`, `./data/forecasts` bind mount, `restart: unless-stopped`); single shared `.env`; bot `DATABASE_URL` interpolated from `${POSTGRES_*}`.
-- `.env.example` (+POSTGRES keys) — added `POSTGRES_USER=bot`, `POSTGRES_PASSWORD=change-me`, `POSTGRES_DB=weather`; clarified `DATABASE_URL` (sqlite for local/test; compose overrides to postgres).
-- `docs/TRACKER.md` — T-031, T-032 → ✅ with evidence; T-031 AC amended (<300→<650 MB) with full justification; cluster Session B marked done; changelog row added.
-- `docs/adrs/adr-005-postgres-deployment.md` — dated addendum under "Notes for Future Auditors" (§7-compliant additive corrigendum): realized 502 MB size floor + `/app/src` install constraint. Does NOT touch Status/Context/Decision.
-- `docs/handoff.md` + `docs/todo.md` — this refresh + Session C plan.
+- `src/weather_forecast/db/queries.py` — `_execute` now escapes literal `%`→`%%` *before* translating `?`→`%s` for psycopg (pyformat gotcha); module + function docstrings updated. The single chokepoint for all 24 call sites.
+- `src/weather_forecast/engine/bias.py` — 4 bias-factor query sites routed through `_execute` (were direct `conn.execute("... ?")`, broke on Postgres); dropped 2 pre-existing unused imports (`date`, `timedelta`).
+- `scripts/metrics.py` — routed `_query_scalar` through `_execute`; made `_query_scalar` dict-safe (`next(iter(row.values()))` for psycopg `dict_row`, `row[0]` for sqlite); `--fix` removed unused imports + a placeholder-less f-string.
+- `scripts/paper_trade.py` — routed its query through `_execute`; `--fix` removed unused imports.
+- `scripts/run_once.py` *(new)* — one-shot pipeline runner (`docker compose exec bot python scripts/run_once.py`); the T-036 AC's stated mechanism; mirrors `scripts/health.py`.
+- `tests/unit/db/test_queries.py` — `TestExecuteDriverTranslation` class: 4 regression tests (qmark→%s, literal-% escape, no-qmark passthrough, sqlite-path unchanged).
+- `docs/evidence/t-036-compose-smoke.md` *(new)* — full T-036 evidence + the 3 bugs found/fixed.
+- `docs/TRACKER.md` — T-036 → ✅; new T-038; cluster Session C done; task numbering T-038/T-039; changelog.
+- `docs/handoff.md` + `docs/todo.md` — this refresh.
 
 ## Validation & Evidence
-- **Dockerfile build:** `docker build -t weather-forecast:dev .` → success, image **502 MB** (<650 MB AC).
-- **Runtime checks:** `_MIGRATION_PATH` → `/app/migrations/001_initial.postgres.sql` `exists()=True`; `id` → `uid=1000(app)`; `python scripts/health.py` emits JSON; `python -m weather_forecast` boots APScheduler (4 triggers 00:15/06:15/12:15/18:15 UTC, dry-run, clean shutdown). `from weather_forecast.engine.probabilities import ...; import scipy.stats, numpy` → OK (load-bearing after prune).
-- **Compose:** `docker compose config` (against throwaway `.env` from `.env.example`) → parses OK; rendered `bot.DATABASE_URL` = `postgresql://bot:***@postgres:5432/weather`; `docker compose --env-file .env.example build` → success (501 MB). `.dockerignore` AC coverage verified via grep (all 11 entries present).
-- **No Python changes** → unit suite untouched (400 passing baseline from Session A holds).
+- **T-036 smoke (Docker Engine 29.4.3 / Compose v5.1.4):** build ✅ (501 MB); `up -d` both `(healthy)` at ~52s ✅; `\dt` 6 tables ✅; `run_once.py` cycle → `runs`=completed + 6 `forecasts` ✅; `metrics.py` read-back ✅ ("Pipeline runs: 3, Forecasts recorded: 12"); `down` preserves volume (data survived) ✅; `down -v` re-bootstraps (6 tables recreated, empty) ✅. Healthcheck reached `ready`: database "Connected and SELECT 1 succeeded". Full evidence: `docs/evidence/t-036-compose-smoke.md`.
+- `pytest --ignore=tests/integration` → **404 passed** (+4 new translation tests; baseline 400 held, no regressions).
+- `ruff check` / `ruff format` clean on all changed files (2 pre-existing `SIM108` in `metrics.py:317,322` excepted — style, `--unsafe-fixes` declined to keep the diff focused).
 - **No commit made this session** — operator's call.
-- External sync: N/A — `AGENTS.md` has no `## Jira` block.
+- External sync: N/A (no `## Jira` block).
 
 ## Risks & Unknowns
-- **Session B work is uncommitted** on `feature/postgres-docker` — 3 new infra files + 4 doc/config edits live only locally until committed. — owner: operator — review: at commit time.
-- **T-036 is the only postgres-path verification.** The bot has never actually written to Postgres yet — `docker compose up` + a pipeline cycle is the first real cross-driver run. The `_execute()` `?`→`%s` translation (T-029) and the PG migration (T-030) are unit-test-uncovered; a regression here surfaces only at T-036. — owner: AI Assistant + operator — review: at T-036.
-- **`.env.example` ships `POSTGRES_PASSWORD=change-me`.** Operator MUST set a real password before `docker compose up` (the compose stack will otherwise run with the placeholder). — owner: operator — review: at T-036 start.
-- **`./data/forecasts` bind mount** is created as root by Docker if absent; the non-root `app` (uid 1000) may not be able to write to it until `chown 1000:1000 ./data/forecasts` on the host. Flag for the runbook / T-036. — owner: operator — review: at T-036.
-- **`health.py` reports `unhealthy` in a bare container** (no `.env`/network/db) — expected, not a bug; the compose stack's `pg_isready`-gated startup + shared `.env` is what makes it `ready`. — owner: AI Assistant — review: none (clarification).
-- **Pre-existing tooling drift (unrelated to cluster):** ~39 mypy errors; `ruff format` drift in 6 test files; `TRACKER.md` uppercase-casing + stray `**End of tracker.md**` marker. — owner: AI Assistant — review: next sweep.
-- **Docker Desktop was left running** this session (started to validate builds). — owner: operator — review: quit after commit.
+- **Session C work is uncommitted** — 6 source/test files + evidence + docs live only locally. — owner: operator — review: at commit time.
+- **T-038 (Gamma `get_weather_markets`) blocks real trading.** Pre-existing, unrelated to Postgres. Until fixed, every pipeline cycle produces forecasts but 0 markets/trades. — owner: AI Assistant — review: next slice (post-cluster).
+- **`_execute` `%`-escaping is now load-bearing for all DB queries.** The 4 regression tests guard it, but only on the mock level (no real-psycopg unit test — ADR-005 rejected testcontainers). T-036 is the real-psycopg proof. A future query with an unusual `%` usage should be eyeballed. — owner: AI Assistant — review: at next schema/query change.
+- **Layering debt:** `engine/bias.py` still owns 4 DB-persistence functions (design.md §3.2 says Engine should not access DB). Routed through `_execute` now, but the architectural fix (move to `db/queries.py`) is deferred tech debt. — owner: AI Assistant — review: future refactor.
+- **Pre-existing tooling drift (unchanged):** ~39 mypy errors (incl. `engine/bias.py:94-96` `compute_bias` — not touched this session); `TRACKER.md` uppercase casing + stray `**End of tracker.md**` marker. — owner: AI Assistant — review: next sweep.
+- **Docker stack left running** (clean-bootstrapped, empty tables). — owner: operator — review: `docker compose down` when done.
 
 ## Next Steps
-1. **Commit Session B** (operator's call). Suggested: `git add Dockerfile docker-compose.yml .dockerignore .env.example docs/TRACKER.md docs/adrs/adr-005-postgres-deployment.md docs/handoff.md docs/todo.md` then `git commit -m "feat(ops): add Dockerfile + compose stack (T-031, T-032)"` and `git push`. ~5 min.
-2. **T-036** — End-to-end compose smoke test on operator's Docker host: set a real `POSTGRES_PASSWORD` in `.env`; `docker compose up -d`; verify both `(healthy)` <60s; `\dt` shows 5 tables; run one pipeline cycle; `metrics.py` reads the row; capture to `docs/evidence/t-036-compose-smoke.md`. Session C, ~60 min. **Needs operator** (real `.env` + decision on whether a `--run-once` shim is needed for the pipeline cycle).
+1. **Commit Session C** (operator's call). Suggested: `git add src/weather_forecast/db/queries.py src/weather_forecast/engine/bias.py scripts/ tests/unit/db/test_queries.py docs/` then `git commit -m "fix(db): make query layer psycopg-compatible (T-036 smoke findings)"` and a separate `docs:` commit for evidence/tracker, then `git push`. ~5 min.
+2. **T-038** — fix the Gamma `get_weather_markets` mismatch in `fetcher/gamma.py`; verify a cycle discovers markets and writes `markets`/`trades` rows. ~1–2 h, its own slice.
+3. **Optional sweep:** pre-existing mypy errors, `TRACKER.md` casing/marker, `SIM108` style nits. Low priority.

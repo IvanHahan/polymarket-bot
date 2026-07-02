@@ -93,7 +93,7 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 **Session A — Backend refactor (no behavior change):** T-026 → T-027 → T-028 → T-029 → T-030 *(✅ done 2026-06-23; committed `da2a13f`)*
 **Session B — Containerize:** T-031, T-032 *(✅ done 2026-07-02; in working tree, pending commit; T-034/T-035 backfilled to ✅ at `2ac5505`)*
-**Session C — Smoke test:** T-036 *(⚪ next; requires operator Docker daemon)*
+**Session C — Smoke test:** T-036 *(✅ done 2026-07-02; surfaced + fixed 3 cross-driver bugs; pre-existing Gamma bug filed as T-038)*
 
 ## T-026 — [refactor] Wire `Settings.database_url` as the single source of truth for DB connection
 - Owner: AI Assistant
@@ -231,22 +231,35 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 - Notes: Backfilled to ✅ this session — was functionally done at `2ac5505` but never reflected in the tracker. Flagged in prior handoff's "next sweep" Risks list.
 
 ## T-036 — [chore] End-to-end compose smoke test
-- Owner: AI Assistant
-- Status: ⚪ 0% | Dates: planned start 2026-06-14
+- Owner: AI Assistant + operator
+- Status: ✅ 100% | Dates: started 2026-07-02, completed 2026-07-02
 - Scope: scope.md § In Scope (production deployment validation)
 - Design: ADR-005
 - Acceptance criteria:
-  - `docker compose build` succeeds
-  - `docker compose up -d` boots both services
-  - `docker compose ps` shows both as `(healthy)` within 60s
-  - `docker compose exec postgres psql -U bot -d weather -c "\dt"` lists all 5 tables
-  - One pipeline cycle runs against Postgres (via a `scripts/run_once.py` shim or a `--run-once` flag on `scheduler.main()`); a row is written to `runs` and one of `forecasts`/`trades`
-  - `docker compose exec bot python scripts/metrics.py` reads the row back
-  - `docker compose down` preserves volume; `docker compose down -v` re-bootstraps schema cleanly
-  - Output captured to `docs/evidence/t-036-compose-smoke.md`
- - Evidence: (will be added)
- - Dependencies: T-031, T-032
- - Notes: Requires Docker daemon on the operator's machine. Operator decision: skip Postgres testcontainers (T-033 was proposed and dropped) — this smoke test is the integration verification.
+  - ✅ `docker compose build` succeeds (image 501 MB)
+  - ✅ `docker compose up -d` boots both services
+  - ✅ `docker compose ps` shows both `(healthy)` within 60s (at ~52s; postgres `pg_isready`, bot `scripts/health.py`)
+  - ✅ `\dt` lists **6 tables** (`runs`, `forecasts`, `markets`, `trades`, `positions`, `bias_factors`) — AC text said "5"; `bias_factors` is the 6th (T-007); reconciled in evidence
+  - ✅ One pipeline cycle writes to Postgres via `scripts/run_once.py` (new); `runs` status `completed`; 6 `forecasts` rows written
+  - ✅ `scripts/metrics.py` reads rows back (full report from Postgres: "Pipeline runs: 3, Forecasts recorded: 12")
+  - ✅ `docker compose down` preserves volume (data survived: runs=3/forecasts=12 on restart); `down -v` re-bootstraps schema cleanly (6 tables recreated, counts 0)
+  - ✅ Output captured to `docs/evidence/t-036-compose-smoke.md`
+ - Evidence: `docs/evidence/t-036-compose-smoke.md`. Docker Engine 29.4.3 / Compose v5.1.4. Healthcheck reached `ready` ("database: Connected and SELECT 1 succeeded") — first proof of real-Postgres connectivity.
+ - Dependencies: T-031 (✅), T-032 (✅)
+ - Notes: **The smoke test earned its keep** — it surfaced 3 cross-driver bugs unreachable by the unit suite (SQLite-only): (1) `engine/bias.py` + `scripts/metrics.py` + `scripts/paper_trade.py` called `conn.execute("... ?")` directly, bypassing `queries._execute()`; (2) `metrics._query_scalar` used integer row indexing (`row[0]`) which fails on psycopg `dict_row`; (3) literal `%` in SQL (e.g. `LIKE 'failed%'`) mis-parsed by psycopg's pyformat. All fixed centrally via `queries._execute` (now escapes `%`→`%%` before translating `?`→`%s`) + regression tests in `TestExecuteDriverTranslation` (404 unit tests, was 400). A pre-existing, **unrelated** Gamma bug surfaced (`'GammaClient' object has no attribute 'get_weather_markets'`) — filed as T-038; blocks markets/trades but not a Postgres issue; per-city isolation handled it gracefully.
+
+## T-038 — [bugfix] Gamma client `get_weather_markets` missing
+- Owner: AI Assistant
+- Status: ⚠️ blocked (discovery only; not started) | Dates: discovered 2026-07-02
+- Scope: scope.md § In Scope (market discovery)
+- Design: design.md §3.2 (Fetcher Layer)
+- Acceptance criteria:
+  - `fetcher/gamma.py` exposes the method `pipeline.py` calls (currently `'GammaClient' object has no attribute 'get_weather_markets'`)
+  - One pipeline cycle discovers ≥1 weather market per active city (or documents the empty-market case)
+  - `markets` and `trades` rows populate on a dry-run cycle
+- Evidence: surfaced by T-036 smoke test — `Market discovery failed for {city}: 'GammaClient' object has no attribute 'get_weather_markets'` for all 3 active cities; pipeline completed 0 signals / 0 trades.
+- Dependencies: None
+- Notes: **Not a Postgres/Docker issue** — a method-name/API mismatch in the Gamma fetcher, pre-existing and independent of the ADR-005 rollout. Surfaced now only because T-036 is the first end-to-end run. Effectively blocks T-020 (live trading) until markets can be discovered. Out of scope for the Docker+Postgres cluster — pick up as its own slice.
 
 ---
 
@@ -649,8 +662,8 @@ None currently.
 
 ## Task Numbering
 
-**Current highest number:** T-037
-**Next task:** T-038
+**Current highest number:** T-038
+**Next task:** T-039
 
 ---
 
@@ -673,6 +686,7 @@ None currently.
 | 2026-06-23 | T-037 closed on `feature/postgres-docker` @ `413a670` (8 files, +306/-67; 400 unit tests passing; coverage on changed lines ≥94%). Pre-flight done; Session A T-026..T-030 ready to start. Handoff refreshed per methodology §4 schema. | AI Assistant |
 | 2026-06-23 | **Session A complete.** T-026, T-027, T-028, T-029, T-030 closed (working tree, pending commit on `feature/postgres-docker`). T-034 and T-035 backfilled to ✅ at `2ac5505`. 400 unit tests pass (baseline held). New files: `db/sqlite_backend.py`, `db/postgres_backend.py`, `migrations/001_initial.postgres.sql`, `migrations/README.md`. Modified: `pyproject.toml`, `db/connection.py`, `db/queries.py`. Stale "415 passing tests" changelog row reconciled to 387. Handoff refreshed. | AI Assistant |
 | 2026-07-02 | **Session B complete.** T-031 and T-032 closed on `feature/postgres-docker` (working tree, pending commit). New files: `Dockerfile` (multi-stage `python:3.12-slim`, non-root uid 1000, 502 MB), `.dockerignore`, `docker-compose.yml` (postgres + bot services, single `.env`, `weather_pgdata` volume). `.env.example` gained `POSTGRES_*` keys. T-031 image-size AC amended <300 MB → <650 MB (operator-approved; scipy/numpy/py-clob-client are load-bearing) — justification in T-031 + ADR-005 addendum. `docker compose config` parses; `docker compose build` succeeds. No Python source changes. Handoff + todo refreshed for Session C (T-036). | AI Assistant |
+| 2026-07-02 | **Session C complete.** T-036 ✅ — all 8 smoke-test ACs pass (build, up, healthy<60s, 6 tables, one cycle writes rows via new `scripts/run_once.py`, `metrics.py` reads back, `down` preserves volume, `down -v` re-bootstraps). **The smoke test surfaced 3 cross-driver bugs** unreachable by the SQLite-only unit suite, all fixed: `engine/bias.py`+`scripts/metrics.py`+`scripts/paper_trade.py` bypassed `queries._execute` (`?` placeholders); `metrics._query_scalar` used `row[0]` (fails on psycopg `dict_row`); `queries._execute` didn't escape literal `%` (pyformat). Fixes centralized in `queries._execute` + 4 regression tests (`TestExecuteDriverTranslation`); 404 unit tests (was 400). Pre-existing **Gamma** bug surfaced (`get_weather_markets` missing) — filed T-038 (unrelated to Postgres). Evidence: `docs/evidence/t-036-compose-smoke.md`. | AI Assistant |
 
 ---
 
