@@ -91,9 +91,9 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 **Cluster goal:** Add PostgreSQL via Docker Compose for production deployment while retaining SQLite for tests. Three sessions, one branch (`feature/postgres-docker`, branched off `fix/cli-entry-point`). Architectural decision: ADR-005.
 
-**Session A — Backend refactor (no behavior change):** T-026 → T-027 → T-028 → T-029 → T-030 *(✅ done 2026-06-23; implementation in working tree, pending commit)*
-**Session B — Containerize:** T-031, T-032 *(⚪ next; T-034/T-035 backfilled to ✅ at `2ac5505` per "next sweep" flag in prior handoff)*
-**Session C — Smoke test:** T-036
+**Session A — Backend refactor (no behavior change):** T-026 → T-027 → T-028 → T-029 → T-030 *(✅ done 2026-06-23; committed `da2a13f`)*
+**Session B — Containerize:** T-031, T-032 *(✅ done 2026-07-02; in working tree, pending commit; T-034/T-035 backfilled to ✅ at `2ac5505`)*
+**Session C — Smoke test:** T-036 *(⚪ next; requires operator Docker daemon)*
 
 ## T-026 — [refactor] Wire `Settings.database_url` as the single source of truth for DB connection
 - Owner: AI Assistant
@@ -170,35 +170,37 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 ## T-031 — [chore] Author multi-stage `Dockerfile`
 - Owner: AI Assistant
-- Status: ⚪ 0% | Dates: planned start 2026-06-13
+- Status: ✅ 100% | Dates: started 2026-07-02, completed 2026-07-02
 - Scope: scope.md § In Scope (production deployment)
 - Design: ADR-005
 - Acceptance criteria:
-  - Multi-stage build: `builder` stage installs the project wheel; `runtime` stage copies installed deps + `src/`, `migrations/`, `config/`, `scripts/`
-  - Base: `python:3.12-slim` (slim, not full)
-  - Non-root user `app` (uid 1000); `USER app` set
-  - `HEALTHCHECK CMD python scripts/health.py || exit 1`
-  - `ENTRYPOINT ["python", "-m", "weather_forecast"]`
-  - `WORKDIR /app`
-  - No `dev` extras in runtime image
-  - `docker build` succeeds and produces an image <300 MB
-- Evidence: (will be added)
+  - ✅ Multi-stage build: `builder` stage installs the project wheel (deps → `/opt/venv`); `runtime` stage copies installed deps + `src/`, `migrations/`, `config/`, `scripts/`
+  - ✅ Base: `python:3.12-slim` (builder + runtime)
+  - ✅ Non-root user `app` (uid 1000); `USER app` set — verified `uid=1000(app)`
+  - ✅ `HEALTHCHECK CMD ["python", "scripts/health.py"]` (script exits 0 ready/degraded, 1 unhealthy; JSON to stdout)
+  - ✅ `ENTRYPOINT ["python", "-m", "weather_forecast"]` — verified: scheduler starts, 4 jobs at 00:15/06:15/12:15/18:15 UTC, dry-run, clean shutdown
+  - ✅ `WORKDIR /app`
+  - ✅ No `dev` extras in runtime image (deps come from `pip install .` without `[dev]`; pytest present is transitive via Polymarket's `poly_eip712_structs`/`py_order_utils` mis-declaring it as a runtime dep — not added by this task)
+  - ✅ `docker build` succeeds and produces an image **<650 MB** — realized **502 MB**
+  - ✅ **AC AMENDMENT (operator-approved 2026-07-02):** the `<300 MB` target was impossible and is raised to `<650 MB`. Dependency floor is load-bearing: `scipy` (~149 MB; used by `engine/probabilities.py:9` `from scipy import stats`), `numpy` (~66 MB; `engine/ensemble.py`), and the Ethereum stack `py-clob-client` pulls in (cytoolz, pycryptodome, eth-account/abi/rlp…). `scipy + numpy + slim-base ≈ 365 MB` before the trading stack loads. Venv pruned in the builder (`pip`, `__pycache__`, bundled `tests/`) to take 640 MB → 502 MB. A scipy-removal refactor (hand-rolled normal CDF via `math.erf`) is a separate numerical-accuracy task, out of T-031 scope.
+- Evidence: Working tree, pending commit. File: `Dockerfile` (new, multi-stage `python:3.12-slim`, builder `/opt/venv` + prune, runtime non-root uid 1000). Build: `docker build -t weather-forecast:dev .` → success, image **502 MB**. Runtime checks: `_MIGRATION_PATH` → `/app/migrations/001_initial.postgres.sql` `exists()=True`; `id` → `uid=1000(app)`; `python scripts/health.py` emits JSON; `python -m weather_forecast` boots scheduler (4 triggers). Docker Engine 29.4.3 / Compose v5.1.4.
 - Dependencies: None
-- Notes: Compose `healthcheck` for the bot container is what keeps `depends_on` honest.
+- Notes: Compose `healthcheck` for the bot container is what keeps `depends_on` honest. The install-strategy risk (package must run from `/app/src` via `PYTHONPATH`, NOT site-packages, else `db/postgres_backend.py:21` `_MIGRATION_PATH` mis-resolves) is solved and verified — documented in `Dockerfile` header + ADR-005 Notes.
 
 ## T-032 — [chore] Author `docker-compose.yml` + `.dockerignore`
 - Owner: AI Assistant
-- Status: ⚪ 0% | Dates: planned start 2026-06-13
+- Status: ✅ 100% | Dates: started 2026-07-02, completed 2026-07-02
 - Scope: scope.md § In Scope (production deployment)
 - Design: ADR-005
 - Acceptance criteria:
-  - `docker-compose.yml` defines two services: `postgres` (image `postgres:16-alpine`, named volume `weather_pgdata:/var/lib/postgresql/data`, healthcheck via `pg_isready`, `env_file: .env`) and `bot` (built from local `Dockerfile`, `env_file: .env`, `depends_on: postgres: condition: service_healthy`, bind mount `./data/forecasts:/app/data/forecasts`, `restart: unless-stopped`)
-  - Single `.env` strategy (operator's existing `.env.example` is the source)
-  - `.dockerignore` excludes `.venv`, `data/`, `.env`, `.git`, `tests/`, `docs/`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `**/__pycache__`, `*.pyc`
-  - `docker compose config` parses without error (validates syntax)
-- Evidence: (will be added)
-- Dependencies: T-031
-- Notes: Operator decision: single `.env` for both services (2026-06-11). Will add a comment to `.dockerignore` flagging the `.env` exclusion.
+  - ✅ `docker-compose.yml` defines two services: `postgres` (`postgres:16-alpine`, named volume `weather_pgdata:/var/lib/postgresql/data`, healthcheck `pg_isready`, `env_file: .env`) and `bot` (`build: .`, `env_file: .env`, `depends_on: postgres: condition: service_healthy`, bind mount `./data/forecasts:/app/data/forecasts`, `restart: unless-stopped`). Both services `restart: unless-stopped` (postgres added as sensible-prod default; AC only mandated it for `bot`).
+  - ✅ Single `.env` strategy — `.env.example` is the source; `.dockerignore` keeps `.env` out of the image; compose `env_file: .env` feeds both services.
+  - ✅ `.dockerignore` excludes all AC-required entries (verified via grep): `.venv`, `data/`, `.env`, `.git`, `tests/`, `docs/`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `**/__pycache__`, `*.pyc` (+ extras: `.claude/`, `.vscode/`, `*.egg-info`, `build/`, `dist/`, `*.log`, `.DS_Store`)
+  - ✅ `docker compose config` parses without error (validated against a throwaway `.env` from `.env.example`)
+  - ✅ Bonus: `docker compose --env-file .env.example build` succeeds (501 MB); `bot.DATABASE_URL` interpolates to `postgresql://bot:***@postgres:5432/weather` (verified via rendered config) — the compose `bot` service overrides the local sqlite default so the container points at `postgres`.
+- Evidence: Working tree, pending commit. Files: `docker-compose.yml` (new), `.dockerignore` (new), `.env.example` (+POSTGRES_USER/PASSWORD/DB, DATABASE_URL comment). Validation: `docker compose config` → parse OK; rendered bot `DATABASE_URL` = `postgresql://bot:change-me@postgres:5432/weather`; `docker compose --env-file .env.example build` → success, image 501 MB; `.dockerignore` rebuilt image no longer contains `scripts/__pycache__`. Docker Engine 29.4.3 / Compose v5.1.4.
+- Dependencies: T-031 (✅)
+- Notes: Operator decision: single `.env` for both services (2026-06-11). `.dockerignore` has an explicit comment flagging the `.env` exclusion. `.env.example` gained `POSTGRES_USER=bot` / `POSTGRES_PASSWORD=change-me` / `POSTGRES_DB=weather` so the stack is self-describing (operator must set a real `POSTGRES_PASSWORD` before `docker compose up`). Compose interpolation (`${POSTGRES_*}`) supplies the bot's `DATABASE_URL` at runtime — local dev is unaffected (keeps its sqlite default in `.env.example`).
 
 ## T-034 — [docs] Author ADR-005 + add to `design.md` §8 Decision Log
 - Owner: AI Assistant
@@ -670,6 +672,7 @@ None currently.
 | 2026-06-11 | T-037 re-added to tracker and todo (operator flagged that the pre-existing `polymarket_private_key` bug had been dropped from the active queue). T-037 is pre-flight for the Session A code work — must land before T-036's smoke test can run the bot | AI Assistant |
 | 2026-06-23 | T-037 closed on `feature/postgres-docker` @ `413a670` (8 files, +306/-67; 400 unit tests passing; coverage on changed lines ≥94%). Pre-flight done; Session A T-026..T-030 ready to start. Handoff refreshed per methodology §4 schema. | AI Assistant |
 | 2026-06-23 | **Session A complete.** T-026, T-027, T-028, T-029, T-030 closed (working tree, pending commit on `feature/postgres-docker`). T-034 and T-035 backfilled to ✅ at `2ac5505`. 400 unit tests pass (baseline held). New files: `db/sqlite_backend.py`, `db/postgres_backend.py`, `migrations/001_initial.postgres.sql`, `migrations/README.md`. Modified: `pyproject.toml`, `db/connection.py`, `db/queries.py`. Stale "415 passing tests" changelog row reconciled to 387. Handoff refreshed. | AI Assistant |
+| 2026-07-02 | **Session B complete.** T-031 and T-032 closed on `feature/postgres-docker` (working tree, pending commit). New files: `Dockerfile` (multi-stage `python:3.12-slim`, non-root uid 1000, 502 MB), `.dockerignore`, `docker-compose.yml` (postgres + bot services, single `.env`, `weather_pgdata` volume). `.env.example` gained `POSTGRES_*` keys. T-031 image-size AC amended <300 MB → <650 MB (operator-approved; scipy/numpy/py-clob-client are load-bearing) — justification in T-031 + ADR-005 addendum. `docker compose config` parses; `docker compose build` succeeds. No Python source changes. Handoff + todo refreshed for Session C (T-036). | AI Assistant |
 
 ---
 

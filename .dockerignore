@@ -1,0 +1,50 @@
+# .dockerignore — controls what enters the Docker build context.
+#
+# Excludes everything the production image does not need: dev tooling caches,
+# local virtualenv, the SQLite DB + forecast cache, secrets, tests, docs, and
+# VCS history. Keeping the context small speeds up `docker build` and avoids
+# accidentally baking secrets or large data files into a layer.
+#
+# NOTE: `.env` is intentionally excluded (operator decision, 2026-06-11 — a
+# single shared `.env` is bind-mounted / env-file'd into the containers at
+# runtime; it must never be COPY'd into the image).
+
+# --- VCS ---
+.git
+.gitignore
+.gitattributes
+
+# --- Secrets (never bake into an image) ---
+.env
+.env.*
+!.env.example
+
+# --- Local environment / caches ---
+.venv
+__pycache__
+**/__pycache__
+*.py[cod]
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# --- Data (runtime bind-mounts / volumes, not baked in) ---
+data/
+
+# --- Dev-only project files ---
+tests/
+docs/
+.claude/
+.vscode/
+
+# --- Python packaging artifacts ---
+*.egg-info
+build/
+dist/
+
+# --- Misc ---
+.DS_Store
+*.log
