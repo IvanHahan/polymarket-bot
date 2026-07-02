@@ -12,9 +12,12 @@ The query layer is written in a portable dialect that works on both
 SQLite (test path) and PostgreSQL (production path).  Specifically:
 
 1. **Placeholder style.**  SQL uses ``?`` (qmark), translated to ``%s``
-   (pyformat) for psycopg via the internal :func:`_execute` helper.
-   Translation is safe because no string literal in this module
-   contains a literal ``?`` character.
+   (pyformat) for psycopg via the internal :func:`_execute` helper. psycopg
+   also treats a literal ``%`` as its placeholder prefix when params are
+   passed, so a ``%`` inside a string literal (e.g. ``LIKE 'failed%'``) is
+   escaped to ``%%`` first, then ``?`` is translated — order matters so the
+   inserted ``%s`` is not itself doubled. Translation is safe because no
+   string literal in this module contains a literal ``?`` character.
 2. **Auto-increment id.**  The single use of ``cursor.lastrowid``
    (sqlite-only) in :func:`insert_position` is replaced with
    ``INSERT ... RETURNING id``.  ``RETURNING`` is supported by both
@@ -51,19 +54,24 @@ def _execute(
 ) -> sqlite3.Cursor | psycopg.Cursor[Any]:
     """Execute *sql* with *params* on either sqlite3 or psycopg.
 
-    SQLite uses ``?`` (qmark) placeholders natively.  psycopg uses
-    ``%s`` (pyformat).  This helper translates ``?`` to ``%s`` for
-    psycopg; the substitution is safe because the SQL strings in this
-    module contain no ``?`` inside string literals.
+    SQLite uses ``?`` (qmark) placeholders natively.  psycopg uses ``%s``
+    (pyformat); because ``%`` is also psycopg's escape character, a literal
+    ``%`` in the SQL (e.g. a ``LIKE 'failed%'`` pattern, or a date format)
+    must be escaped to ``%%`` whenever params are passed — otherwise psycopg
+    raises ``only '%s'... are allowed as placeholders``.  This helper escapes
+    literal ``%`` first, then translates ``?`` -> ``%s`` (order matters so the
+    inserted ``%s`` is not itself doubled).  SQLite is passed through
+    unchanged.
     """
     if isinstance(conn, sqlite3.Connection):
         if params is None:
             return conn.execute(sql)
         return conn.execute(sql, params)
-    # psycopg: translate ? -> %s
-    pg_sql = sql.replace("?", "%s") if "?" in sql else sql
+    # psycopg (pyformat). Literal '%' is only special when params are passed,
+    # so escape it only then; translate qmark last so it isn't double-escaped.
     if params is None:
-        return conn.execute(pg_sql)
+        return conn.execute(sql.replace("?", "%s"))
+    pg_sql = sql.replace("%", "%%").replace("?", "%s")
     return conn.execute(pg_sql, params)
 
 

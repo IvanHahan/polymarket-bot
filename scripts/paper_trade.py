@@ -20,7 +20,7 @@ import csv
 import json
 import sys
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ sys.path.insert(0, "src")
 
 from weather_forecast.config import get_settings
 from weather_forecast.db.connection import get_connection
+from weather_forecast.db.queries import _execute  # cross-driver placeholder translator
 from weather_forecast.pipeline import run_pipeline
 
 
@@ -136,7 +137,7 @@ def _load_paper_trades(
         ORDER BY t.created_at DESC
     """
 
-    rows = conn.execute(sql, params).fetchall()
+    rows = _execute(conn, sql, params).fetchall()
 
     records: list[PaperTradeRecord] = []
     for row in rows:
@@ -189,7 +190,9 @@ def _build_daily_summary(records: list[PaperTradeRecord]) -> list[DailySummary]:
 
 def _print_summary_table(summaries: list[DailySummary]) -> None:
     """Print a formatted summary table to stdout."""
-    print(f"\n{'Date':<12} {'Preds':>6} {'Signals':>7} {'Avg Edge':>9} {'Win %':>7} {'Hypo PnL':>10}")
+    print(
+        f"\n{'Date':<12} {'Preds':>6} {'Signals':>7} {'Avg Edge':>9} {'Win %':>7} {'Hypo PnL':>10}"
+    )
     print("-" * 60)
     for s in summaries:
         win_pct = f"{s.win_rate * 100:.1f}" if s.win_rate is not None else "N/A"
@@ -263,8 +266,7 @@ async def _run_paper_trade(
     settings = get_settings()
     if not settings.dry_run:
         print(
-            "WARNING: DRY_RUN is disabled in settings. "
-            "Paper trading requires DRY_RUN=true.",
+            "WARNING: DRY_RUN is disabled in settings. Paper trading requires DRY_RUN=true.",
             file=sys.stderr,
         )
         print("Forcing dry-run mode for this execution.", file=sys.stderr)
@@ -274,7 +276,9 @@ async def _run_paper_trade(
 
     total_signals = sum(r.signals_found for r in results)
     total_trades = sum(r.trades_placed for r in results)
-    print(f"Pipeline complete: {len(results)} cities, {total_signals} signals, {total_trades} trades")
+    print(
+        f"Pipeline complete: {len(results)} cities, {total_signals} signals, {total_trades} trades"
+    )
 
     # Load records from DB
     conn = get_connection()
