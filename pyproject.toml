@@ -78,6 +78,14 @@ convention = "google"
 quote-style = "double"
 indent-style = "space"
 
+[tool.ruff.lint.per-file-ignores]
+# The operator_bot/ subpackage uses these imports at runtime in
+# function bodies and constructors, not just in annotations. The
+# type-checking rules (TC001/TC002/TC003) are over-strict for this
+# package — keeping the imports at module scope makes the runtime
+# wiring obvious in a single read.
+"src/weather_forecast/operator_bot/**/*.py" = ["TC001", "TC002", "TC003"]
+
 [tool.mypy]
 python_version = "3.12"
 warn_return_any = true

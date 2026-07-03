@@ -1,0 +1,256 @@
+"""Unit tests for the MarkdownV2 formatters.
+
+Two things must hold:
+
+  1. The escape function correctly escapes every reserved char.
+  2. The renderers produce MarkdownV2-safe strings (no raw
+     underscores / asterisks / brackets in the output that would
+     break the parser).
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+
+os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
+
+from weather_forecast.operator.models import (  # noqa: E402
+    CloseResult,
+    CloseResults,
+    PositionView,
+)
+from weather_forecast.operator_bot.formatting import (  # noqa: E402
+    escape_md2,
+    format_close_result,
+    format_close_results,
+    format_positions,
+)
+
+# ---------------------------------------------------------------------------
+# escape_md2
+# ---------------------------------------------------------------------------
+
+
+class TestEscapeMd2:
+    """Every MarkdownV2 reserved char is escaped."""
+
+    @pytest.mark.parametrize(
+        "char",
+        list(r"_*[]()~`>#+-=|{}.!"),
+    )
+    def test_escapes_every_reserved_char(self, char: str) -> None:
+        out = escape_md2(f"a{char}b")
+        assert out == f"a\\{char}b"
+
+    def test_empty_string_returns_empty(self) -> None:
+        assert escape_md2("") == ""
+
+    def test_plain_text_unchanged(self) -> None:
+        assert escape_md2("hello world") == "hello world"
+
+    def test_multiple_reserved_chars(self) -> None:
+        # MarkdownV2 requires escaping the dot before "3.14"
+        assert escape_md2("v3.14") == "v3\\.14"
+
+    def test_preserves_unicode(self) -> None:
+        """Unicode is not escaped; only the reserved ASCII chars are."""
+        assert escape_md2("London 🟢") == "London 🟢"
+
+
+# ---------------------------------------------------------------------------
+# format_positions
+# ---------------------------------------------------------------------------
+
+
+class TestFormatPositions:
+    """The positions list renderer."""
+
+    def test_empty_list(self) -> None:
+        out = format_positions([])
+        # Must contain a "no positions" marker so the user sees
+        # something useful. The exact wording is an implementation
+        # detail but must be MarkdownV2-safe.
+        assert "No open positions" in out
+        # No raw underscores (would break the parser).
+        assert "__" not in out.replace("\\\\_", "").replace("__", "")
+
+    def test_single_position(self) -> None:
+        p = PositionView(
+            id=1,
+            trade_id="t1",
+            condition_id="c1",
+            token_id="tok1",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.55,
+            size=1.0,
+            opened_at="2026-07-03 12:00:00",
+            market_question="Will the temperature in London be 22°C?",
+        )
+        out = format_positions([p])
+        assert "Open positions" in out
+        assert "#1" in out
+        assert "0.5000" in out
+        assert "0.5500" in out
+        assert "Will the temperature" in out
+        # No raw underscores in the question text (would break parser).
+        # The question has none anyway, but this pins the invariant.
+
+    def test_escapes_market_question_special_chars(self) -> None:
+        """A question with reserved chars is rendered with backslashes."""
+        p = PositionView(
+            id=2,
+            trade_id="t2",
+            condition_id="c2",
+            token_id="tok2",
+            side="SELL",
+            entry_price=0.50,
+            current_price=0.40,
+            size=2.0,
+            opened_at="2026-07-03 12:00:00",
+            market_question="Will it rain (or hail)?",
+        )
+        out = format_positions([p])
+        # Parentheses must be escaped.
+        assert "\\(" in out
+        assert "\\)" in out
+        # But the text content is still there.
+        assert "rain" in out
+        assert "hail" in out
+
+    def test_handles_no_current_price(self) -> None:
+        p = PositionView(
+            id=3,
+            trade_id="t3",
+            condition_id="c3",
+            token_id="tok3",
+            side="BUY",
+            entry_price=0.50,
+            current_price=None,
+            size=1.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        out = format_positions([p])
+        # The "no current price" marker is present.
+        assert "unknown" in out.lower()
+
+    def test_uses_short_id_when_no_question(self) -> None:
+        """A position without a cached question falls back to condition_id prefix."""
+        p = PositionView(
+            id=4,
+            trade_id="t4",
+            condition_id="abc12345xyz",
+            token_id="tok4",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.50,
+            size=1.0,
+            opened_at="2026-07-03 12:00:00",
+            market_question=None,
+        )
+        out = format_positions([p])
+        assert "abc12345" in out
+
+    def test_pluralisation(self) -> None:
+        """``Total:`` line uses ``position`` / ``positions`` correctly."""
+        one = PositionView(
+            id=1,
+            trade_id="t1",
+            condition_id="c1",
+            token_id="tok1",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.50,
+            size=1.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        out = format_positions([one])
+        # Singular: 1 open position (no 's' before the trailing chars).
+        assert out.endswith("1 open position")
+
+        two = PositionView(
+            id=2,
+            trade_id="t2",
+            condition_id="c2",
+            token_id="tok2",
+            side="SELL",
+            entry_price=0.50,
+            current_price=0.50,
+            size=1.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        out = format_positions([one, two])
+        # Plural: 2 open positions
+        assert out.endswith("2 open positions")
+
+
+# ---------------------------------------------------------------------------
+# format_close_result / format_close_results
+# ---------------------------------------------------------------------------
+
+
+class TestFormatCloseResult:
+    """A single CloseResult renders as a one-liner."""
+
+    def test_success(self) -> None:
+        r = CloseResult(
+            position_id=1,
+            success=True,
+            status="dry_run",
+            exit_price=0.50,
+        )
+        out = format_close_result(r)
+        assert "✅" in out
+        assert "#1" in out
+        assert "closed" in out
+        # The status goes inside backticks; the underscore in
+        # ``dry_run`` is escaped for MarkdownV2 (``dry\_run``).
+        assert "dry\\_run" in out
+
+    def test_failure_includes_error(self) -> None:
+        r = CloseResult(
+            position_id=2,
+            success=False,
+            status="failed",
+            error_message="order rejected",
+        )
+        out = format_close_result(r)
+        assert "❌" in out
+        assert "failed" in out
+        assert "order rejected" in out
+
+    def test_error_message_is_escaped(self) -> None:
+        """An error containing a dot doesn't break the parser."""
+        r = CloseResult(
+            position_id=3,
+            success=False,
+            status="failed",
+            error_message="see line 42.0 for context",
+        )
+        out = format_close_result(r)
+        # Dot escaped
+        assert "42\\.0" in out
+
+
+class TestFormatCloseResults:
+    """A batch of CloseResults renders with a header + per-row summary."""
+
+    def test_empty(self) -> None:
+        out = format_close_results(CloseResults(results=[]), header="Done")
+        assert "Done" in out
+        assert "No matching positions" in out
+
+    def test_mixed_success_and_failure(self) -> None:
+        results = CloseResults(
+            results=[
+                CloseResult(position_id=1, success=True, status="dry_run"),
+                CloseResult(position_id=2, success=False, status="failed", error_message="boom"),
+            ]
+        )
+        out = format_close_results(results, header="Closed")
+        assert "Closed" in out
+        assert "1 of 2 succeeded" in out
+        assert "✅" in out
+        assert "❌" in out

@@ -207,9 +207,32 @@ weather-forecast/
 │   │   └── trade.py           # Trade, position models
 │   └── db/
 │       ├── __init__.py
-│       ├── connection.py      # SQLite/PostgreSQL connection
+│       ├── connection.py      # SQLite/PostgreSQL connection (sync)
+│       ├── async_connection.py  # SQLite/PostgreSQL connection (async, T-043)
+│       ├── sqlite_backend.py
+│       ├── sqlite_async_backend.py
+│       ├── postgres_backend.py
+│       ├── postgres_async_backend.py
+│       ├── _sql_translation.py   # Shared qmark->pyformat helper
 │       ├── schema.sql         # Table definitions
-│       └── queries.py         # SQL queries for logging
+│       └── queries.py         # SQL queries for logging (sync)
+│       └── queries_async.py   # Async queries (T-043; 5 queries the operator needs)
+├── operator/                  # UI-agnostic operator service (T-043)
+│   ├── __init__.py
+│   ├── models.py              # Pydantic: PositionView, CloseResult, CloseResults
+│   └── service.py             # OperatorService (async; reads + closes positions)
+├── operator_bot/              # Telegram bot (T-043; aiogram v3)
+│   ├── __init__.py
+│   ├── bot.py                 # Bot + Dispatcher assembly
+│   ├── auth.py                # Chat-id allowlist middleware
+│   ├── callbacks.py           # Typed CallbackData factories
+│   ├── formatting.py          # MarkdownV2 message rendering
+│   ├── keyboards.py           # Inline keyboard builders
+│   └── handlers/
+│       ├── __init__.py
+│       ├── start.py           # /start, /help
+│       ├── positions.py       # /positions + the "list" callback
+│       └── close.py           # Single + batch close, with FSM confirmation
 ├── config/
 │   ├── default.yaml           # Default configuration values
 │   └── cities.yaml            # City coordinates, station mappings

@@ -61,6 +61,9 @@ The system fetches multi-model forecasts, applies bias correction against histor
 - Configuration-driven city/market targeting
 - Wallet setup documentation and one-time approval automation
 - Multi-service container orchestration via Docker Compose (`bot` + `postgres` services, single shared `.env`)
+- **Telegram operator interface (T-043)** — aiogram v3 bot, separate compose
+  service (`operator-bot`), chat-id allowlist, dry-run by default;
+  see [ADR-006](adrs/adr-006-telegram-operator-interface.md)
 
 ---
 
