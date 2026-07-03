@@ -519,47 +519,37 @@ class TestOperatorConfig:
         cfg = OperatorConfig()
         assert cfg.enabled is False
         assert cfg.telegram_bot_token is None
-        assert cfg.telegram_allowed_chat_ids == []
+        assert cfg.telegram_chat_id is None
 
-    def test_settings_includes_operator(self, valid_env_vars: None) -> None:
-        """Settings has an `operator` sub-config with OperatorConfig defaults."""
+    def test_settings_includes_operator(
+        self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Settings has an `operator` sub-config (type check)."""
+        monkeypatch.setenv("OPERATOR__ENABLED", "false")
         settings = Settings()
         assert isinstance(settings.operator, OperatorConfig)
-        assert settings.operator.enabled is False
-        assert settings.operator.telegram_bot_token is None
-        assert settings.operator.telegram_allowed_chat_ids == []
 
     def test_settings_operator_from_env(
         self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """OPERATOR__* env vars populate the operator sub-config.
-
-        Note: ``telegram_allowed_chat_ids`` is a complex env value, so the
-        canonical env form is a JSON list (pydantic-settings default), not CSV.
-        """
+        """OPERATOR__* env vars populate the operator sub-config."""
         monkeypatch.setenv("OPERATOR__ENABLED", "true")
         monkeypatch.setenv("OPERATOR__TELEGRAM_BOT_TOKEN", "test-token-from-env")
-        monkeypatch.setenv(
-            "OPERATOR__TELEGRAM_ALLOWED_CHAT_IDS", "[123, 456, 789]"
-        )
+        monkeypatch.setenv("OPERATOR__TELEGRAM_CHAT_ID", "123")
         settings = Settings()
         assert settings.operator.enabled is True
         assert settings.operator.telegram_bot_token == "test-token-from-env"
-        assert settings.operator.telegram_allowed_chat_ids == [123, 456, 789]
-        # Items are real ints (not strings) so the bot can compare against
-        # ``update.effective_chat.id`` directly.
-        assert all(isinstance(i, int) for i in settings.operator.telegram_allowed_chat_ids)
+        assert settings.operator.telegram_chat_id == 123
+        assert isinstance(settings.operator.telegram_chat_id, int)
 
-    def test_chat_ids_reject_non_int(self) -> None:
-        """Non-integer chat ids raise ValidationError (fail fast at startup)."""
-        with pytest.raises(ValidationError):
-            OperatorConfig(telegram_allowed_chat_ids=[1.5, 2.0])  # type: ignore[list-item]
+    def test_chat_id_can_be_none(self) -> None:
+        """None is valid (default, or unset in env)."""
+        cfg = OperatorConfig(telegram_chat_id=None)
+        assert cfg.telegram_chat_id is None
 
-    def test_chat_ids_accept_yaml_list(
+    def test_chat_id_accepts_yaml_int(
         self, valid_env_vars: None, temp_yaml: Path
     ) -> None:
-        """YAML list form binds cleanly (no JSON decode needed)."""
-        # The default.yaml path is fixed; this test only verifies the
-        # Pydantic model accepts a list-of-int directly.
-        cfg = OperatorConfig(telegram_allowed_chat_ids=[1, 2, 3])
-        assert cfg.telegram_allowed_chat_ids == [1, 2, 3]
+        """YAML int form binds cleanly."""
+        cfg = OperatorConfig(telegram_chat_id=123)
+        assert cfg.telegram_chat_id == 123

@@ -1,9 +1,9 @@
-"""Unit tests for the chat-id allowlist middleware.
+"""Unit tests for the chat-id auth middleware.
 
 The middleware is the single chokepoint between Telegram and the bot's
 handlers. These tests pin three contracts:
 
-  1. Empty allowlist denies everything.
+  1. None chat_id denies everything.
   2. Matching chat id is allowed through.
   3. Non-matching chat id is silently cancelled (no reply).
 """
@@ -42,37 +42,37 @@ async def _noop_handler(event: Any, data: dict[str, Any]) -> str:
 class TestAuthMiddleware:
     """Allow / deny behaviour for the chat-id allowlist."""
 
-    async def test_empty_allowlist_denies_everything(self) -> None:
-        """No chat ids configured -> every update is cancelled."""
-        mw = AuthMiddleware(allowed_chat_ids=[])
+    async def test_none_denies_everything(self) -> None:
+        """No chat id configured -> every update is cancelled."""
+        mw = AuthMiddleware(allowed_chat_id=None)
         event = _make_event(chat_id=12345)
         with pytest.raises(CancelHandler):
             await mw(_noop_handler, event, {})
 
     async def test_matching_chat_id_allowed(self) -> None:
-        """A chat id in the allowlist is passed through to the handler."""
-        mw = AuthMiddleware(allowed_chat_ids=[42, 99])
+        """A matching chat id is passed through to the handler."""
+        mw = AuthMiddleware(allowed_chat_id=42)
         event = _make_event(chat_id=42)
         result = await mw(_noop_handler, event, {})
         assert result == "handler-ran"
 
     async def test_non_matching_chat_id_denied(self) -> None:
-        """A chat id NOT in the allowlist raises CancelHandler."""
-        mw = AuthMiddleware(allowed_chat_ids=[42])
+        """A non-matching chat id raises CancelHandler."""
+        mw = AuthMiddleware(allowed_chat_id=42)
         event = _make_event(chat_id=999)
         with pytest.raises(CancelHandler):
             await mw(_noop_handler, event, {})
 
     async def test_missing_chat_denied(self) -> None:
         """An event without a chat is dropped (defensive)."""
-        mw = AuthMiddleware(allowed_chat_ids=[42])
+        mw = AuthMiddleware(allowed_chat_id=42)
         event = _make_event(chat_id=None)
         with pytest.raises(CancelHandler):
             await mw(_noop_handler, event, {})
 
     async def test_uses_data_event_chat_when_present(self) -> None:
         """If the dispatcher provides ``event_chat`` in data, use it (preferred path)."""
-        mw = AuthMiddleware(allowed_chat_ids=[7])
+        mw = AuthMiddleware(allowed_chat_id=7)
         event = _make_event(chat_id=None)  # event has no chat
         data = {"event_chat": MagicMock(id=7)}
         result = await mw(_noop_handler, event, data)
@@ -80,7 +80,7 @@ class TestAuthMiddleware:
 
     async def test_data_event_chat_does_not_match(self) -> None:
         """A non-matching ``event_chat`` in data overrides the event's own chat."""
-        mw = AuthMiddleware(allowed_chat_ids=[7])
+        mw = AuthMiddleware(allowed_chat_id=7)
         event = _make_event(chat_id=7)  # would be allowed by event.chat
         data = {"event_chat": MagicMock(id=999)}  # but data overrides
         with pytest.raises(CancelHandler):

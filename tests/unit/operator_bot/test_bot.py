@@ -56,7 +56,7 @@ def settings() -> Settings:
                 update={
                     "enabled": True,
                     "telegram_bot_token": "test-token",
-                    "telegram_allowed_chat_ids": [111, 222],
+                    "telegram_chat_id": 111,
                 }
             ),
             "dry_run": True,
@@ -467,12 +467,10 @@ class TestCloseAllFlow:
         assert kwargs.get("show_alert") is True
 
     async def test_confirmed_no_cancels(self) -> None:
-        from weather_forecast.operator_bot.callbacks import ConfirmCallback
         from weather_forecast.operator_bot.handlers.close import on_confirm_no
 
         message = _make_message(text="placeholder")
         callback = _make_callback(chat_id=111, callback_data="confirm:noop:0", message=message)
-        callback_data = ConfirmCallback(action="noop", yes=False)
         state = _make_state()
         await on_confirm_no(callback, state=state)
         # State was cleared and the user was told the action was cancelled.

@@ -9,7 +9,7 @@ Run locally (dry-run by default; set ``DRY_RUN=true`` in ``.env``)::
 
     OPERATOR__ENABLED=true \
     OPERATOR__TELEGRAM_BOT_TOKEN=... \
-    OPERATOR__TELEGRAM_ALLOWED_CHAT_IDS='[123,456]' \
+    OPERATOR__TELEGRAM_CHAT_ID=123 \
     python scripts/operator_bot.py
 
 In the compose stack this is the ``operator-bot`` service.
@@ -61,10 +61,10 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    if not settings.operator.telegram_allowed_chat_ids:
+    if not settings.operator.telegram_chat_id:
         print(
-            "ERROR: OPERATOR__TELEGRAM_ALLOWED_CHAT_IDS is empty. "
-            "Configure at least one chat id to use the bot.",
+            "ERROR: OPERATOR__TELEGRAM_CHAT_ID is not configured. "
+            "Set it in the environment before starting the bot.",
             file=sys.stderr,
         )
         return 1

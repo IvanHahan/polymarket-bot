@@ -1,10 +1,10 @@
-"""Chat-id allowlist middleware for the operator Telegram bot.
+"""Chat-id filter middleware for the operator Telegram bot.
 
 The bot is single-operator. The middleware checks every incoming
-update against ``Settings.operator.telegram_allowed_chat_ids`` and
-silently drops unauth requests. Silently = no reply, no error, so
-unauth callers can't learn anything about the bot's state (no info
-leak via "permission denied" messages).
+update against ``Settings.operator.telegram_chat_id`` and silently
+drops unauth requests. Silently = no reply, no error, so unauth
+callers can't learn anything about the bot's state (no info leak
+via "permission denied" messages).
 
 The middleware is registered as outer-middleware on the dispatcher
 (see :func:`weather_forecast.operator_bot.bot.build_dispatcher`).
@@ -28,17 +28,17 @@ logger = logging.getLogger(__name__)
 
 
 class AuthMiddleware(BaseMiddleware):
-    """Drop updates from chats that aren't on the allowlist.
+    """Drop updates from chats that don't match the operator's chat id.
 
     Args:
-        allowed_chat_ids: The set of Telegram chat ids permitted to
+        allowed_chat_id: The single Telegram chat id permitted to
             interact with the bot. Pass the
-            ``settings.operator.telegram_allowed_chat_ids`` value
-            from :class:`weather_forecast.config.Settings`.
+            ``settings.operator.telegram_chat_id`` value from
+            :class:`weather_forecast.config.Settings`.
     """
 
-    def __init__(self, allowed_chat_ids: list[int]) -> None:
-        self._allowed = set(allowed_chat_ids)
+    def __init__(self, allowed_chat_id: int | None) -> None:
+        self._allowed_chat_id = allowed_chat_id
 
     async def __call__(
         self,
@@ -75,11 +75,9 @@ class AuthMiddleware(BaseMiddleware):
             raise CancelHandler()
 
         chat_id = getattr(chat, "id", None)
-        if chat_id is None or chat_id not in self._allowed:
-            # Log at WARN so the operator can see attempts from
-            # unknown chats in the bot's logs.
+        if chat_id is None or chat_id != self._allowed_chat_id:
             logger.warning(
-                "AuthMiddleware: dropping update from chat_id=%s (not in allowlist)",
+                "AuthMiddleware: dropping update from chat_id=%s (not operator)",
                 chat_id,
             )
             raise CancelHandler()
@@ -92,12 +90,12 @@ def build_auth_middleware(settings: Settings) -> AuthMiddleware:
 
     Args:
         settings: Validated application settings; reads
-            ``settings.operator.telegram_allowed_chat_ids``.
+            ``settings.operator.telegram_chat_id``.
 
     Returns:
         A configured :class:`AuthMiddleware`.
     """
-    return AuthMiddleware(allowed_chat_ids=settings.operator.telegram_allowed_chat_ids)
+    return AuthMiddleware(allowed_chat_id=settings.operator.telegram_chat_id)
 
 
 __all__ = ["AuthMiddleware", "build_auth_middleware"]

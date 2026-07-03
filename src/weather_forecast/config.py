@@ -156,10 +156,8 @@ class OperatorConfig(BaseModel):
 
         OPERATOR__ENABLED                — "true" to enable the operator-bot
         OPERATOR__TELEGRAM_BOT_TOKEN     — bot token from @BotFather
-        OPERATOR__TELEGRAM_ALLOWED_CHAT_IDS
-                                          — JSON list of Telegram chat IDs
-                                            permitted to use the bot
-                                            (e.g. ``"[123,456,789]"``)
+        OPERATOR__TELEGRAM_CHAT_ID         — single Telegram chat ID permitted
+                                            to use the bot (e.g. ``"123"``)
 
     YAML (``config/default.yaml``) defaults to ``enabled: false``; the
     bot token and chat ids are never defaulted (they must be set
@@ -168,10 +166,7 @@ class OperatorConfig(BaseModel):
 
     enabled: bool = False
     telegram_bot_token: str | None = None
-    # pydantic-settings JSON-decodes complex env values; the canonical
-    # env form is therefore a JSON list (``"[123,456,789]"``), not CSV.
-    # In YAML use a plain list (``telegram_allowed_chat_ids: [123, 456]``).
-    telegram_allowed_chat_ids: list[int] = Field(default_factory=list)
+    telegram_chat_id: int | None = None
 
 
 # ---------------------------------------------------------------------------
