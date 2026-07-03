@@ -672,10 +672,106 @@ None currently.
 
 ---
 
+## Backlog (Not Started)
+
+### Phase 7: Operator Interface (Telegram)
+
+## T-040 — [docs] ADR-006 + decision log + tracker entries for the operator interface
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-03, completed 2026-07-03
+- Scope: scope.md § In Scope (observability, single-operator interface)
+- Design: design.md §1.2 (architecture), §8.6 (ADR-006)
+- Acceptance criteria:
+  - ✅ `docs/adrs/adr-006-telegram-operator-interface.md` exists with methodology §7 schema: Status (Accepted), Date (2026-07-03), Context, Decision, Alternatives, Consequences
+  - ✅ `docs/design.md` §8.6 entry added: `ADR-006: Telegram Operator Interface via aiogram (Separate Compose Service)`
+  - ✅ ADR explicitly compares: `python-telegram-bot` v20+, raw httpx, in-process task, web UI, sync DB only
+  - ✅ `docs/tracker.md` has T-040 (✅), T-041, T-042, T-043 (⚪)
+- Evidence: commit on `feature/telegram-operator-bot`
+- Dependencies: None
+- Notes: ADR is the binding architectural decision; the rest of the work (T-041..T-043) hangs off it.
+
+## T-041 — [chore] Add `aiogram>=3.4` runtime dep + `OperatorConfig` + `.env.example` entries
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Scope: scope.md § In Scope (configuration)
+- Design: ADR-006; design.md §1.3 (technology stack)
+- Acceptance criteria:
+  - ✅ `pyproject.toml` `dependencies` lists `aiogram>=3.4,<4` (alphabetical, after `apscheduler`)
+  - ✅ `pyproject.toml` `[[tool.mypy.overrides]]` adds `module = "aiogram.*"` with `ignore_missing_imports = true` (matches the existing exemption pattern for `py_clob_client.*` and `websocket.*`)
+  - ✅ `src/weather_forecast/config.py` adds `OperatorConfig` BaseModel with `enabled: bool = False`, `telegram_bot_token: str | None = None`, `telegram_allowed_chat_ids: list[int] = Field(default_factory=list)`
+  - ✅ `Settings` gains `operator: OperatorConfig = Field(default_factory=OperatorConfig)`
+  - ✅ `config/default.yaml` adds `operator: { enabled: false }` (off by default; never auto-starts in dev)
+  - ✅ `.env.example` documents `TELEGRAM_BOT_TOKEN` (redacted) and `TELEGRAM_ALLOWED_CHAT_IDS` (comma-separated ints) with a comment "comma-separated Telegram chat IDs permitted to use the operator bot"
+  - ✅ `pip install -e ".[dev]"` succeeds; `python -c "import aiogram; print(aiogram.__version__)"` prints a real version
+  - ✅ `Settings()` loads with the new sub-config; `settings.operator.enabled is False`; `settings.operator.telegram_allowed_chat_ids == []` (defaults)
+  - ✅ All 410 existing unit tests pass unchanged (no behavior change to pipeline / sync path)
+  - ✅ `ruff` / `ruff format` clean on changed files; `mypy src` clean on changed files
+- Evidence: (will be added) — file paths + commit hash + test count
+- Dependencies: T-040 (✅)
+- Notes: No new DB deps (psycopg AsyncConnection ships with the existing `psycopg[binary]>=3.1` wheel; sqlite async is `asyncio.to_thread` over stdlib — no `aiosqlite`).
+
+## T-042 — [feature] Async DB layer + `OperatorService` (read + close positions)
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Scope: scope.md § In Scope (database layer, observability)
+- Design: ADR-006; design.md §3.2 (Database Layer)
+- Acceptance criteria:
+  - ✅ New `db/_sql_translation.py` exports `translate_sql(sql: str, params_provided: bool) -> str`; unit-tested with 4 cases (qmark-only, pyformat-only, qmark+literal-`%`, empty sql)
+  - ✅ `db/queries._execute` refactored to call `translate_sql`; behavior unchanged (existing 410 tests pass)
+  - ✅ New `db/sqlite_async_backend.py` exposes `connect(database: str) -> AsyncSqliteConnection`; the async wrapper delegates to a sync `sqlite3.Connection` via `asyncio.to_thread`; reuses `migrations/001_initial.sql` (no async-specific migration file)
+  - ✅ New `db/postgres_async_backend.py` exposes `async def connect(url: str) -> psycopg.AsyncConnection` with `row_factory=psycopg.rows.dict_row`; runs `migrations/001_initial.postgres.sql` on first connect; reuses the existing postgres migration file
+  - ✅ New `db/async_connection.py` exposes `async def get_async_connection(database: str | None = None)`; dispatches by URL scheme exactly like `db/connection.py`
+  - ✅ New `db/queries_async.py` exposes async versions of the 5 queries the operator needs: `get_open_positions_with_metadata`, `get_trade_side`, `get_market_question`, `update_position_current_price`, `close_position_async`
+  - ✅ `db/queries.py` is otherwise **unchanged** (the sync pipeline path keeps using it)
+  - ✅ `db/connection.py`, `db/sqlite_backend.py`, `db/postgres_backend.py` are **unchanged**
+  - ✅ New `src/weather_forecast/operator/` subpackage with `__init__.py`, `models.py` (Pydantic `PositionView`, `CloseResult`, `CloseResults`), `service.py` (`OperatorService` with `async def` methods: `list_open_positions`, `get_position_view`, `close_position_manual`, `close_all_positions`, `close_profitable_positions`)
+  - ✅ `OperatorService` uses `queries_async` and `asyncio.to_thread` for the CLOB client (`get_midpoint_price`, `place_limit_order`)
+  - ✅ `close_position_manual` in dry-run: returns `CloseResult(success=True, status="dry_run")`; DB row is marked closed (so the UI stops showing it). In live mode with order failure: returns `CloseResult(success=False)`; DB row is **not** marked closed
+  - ✅ `close_all_positions` continues on per-position failure (one bad row does not abort the rest) — matches the "one-city failure ≠ pipeline failure" convention
+  - ✅ `close_profitable_positions` filters by `is_profitable(threshold)` where `threshold = settings.exit_.price_target_delta`; for `BUY` side: `current_price >= entry_price + threshold`; for `SELL` side (rare): `current_price <= entry_price - threshold`; no current_price → not profitable
+  - ✅ `migrations/README.md` adds the rule: "this includes the async dialect (`db/queries_async.py`); sync and async SQL move together"
+  - ✅ Unit tests under `tests/unit/db/test_async_translation.py`, `tests/unit/db/test_queries_async.py`, `tests/unit/operator/test_service.py` cover all cases listed above
+  - ✅ All `pytest --ignore=tests/integration` tests pass (existing 410 + new async tests)
+  - ✅ Coverage on `operator/`, `db/_sql_translation.py`, `db/sqlite_async_backend.py`, `db/postgres_async_backend.py`, `db/async_connection.py`, `db/queries_async.py` ≥80% (per methodology §6)
+  - ✅ `ruff` / `mypy` clean on changed files
+  - ✅ `asyncio.to_thread` usage in `operator/` is limited to the 2 expected sites (`get_midpoint_price`, `place_limit_order`); verified by `grep -r "asyncio.to_thread" src/weather_forecast/operator/`
+- Evidence: (will be added) — file paths + commit hash + test count + coverage report
+- Dependencies: T-041 (✅), T-038 (✅), T-039 (✅)
+- Notes: **Sync `db/queries.py` and the pipeline path are explicitly out of scope** — keeps the T-029 cross-driver audit and T-036 smoke test valid. The async layer is a parallel API following the same dual-dialect pattern as `migrations/001_initial.sql` vs `001_initial.postgres.sql`.
+
+## T-043 — [feature] aiogram Telegram bot + keyboards + handlers + compose service
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Scope: scope.md § In Scope (operator interface, observability)
+- Design: ADR-006; design.md §1.2 (architecture), §3.1 (directory structure)
+- Acceptance criteria:
+  - ✅ New `src/weather_forecast/operator_bot/` subpackage with `__init__.py`, `bot.py` (aiogram `Bot` + `Dispatcher`), `auth.py` (`AuthMiddleware` returning `CancelHandler()` for unauth), `keyboards.py` (inline keyboard builders), `callbacks.py` (`PositionsCallback` and `ConfirmCallback` `CallbackData` factories), `formatting.py` (MarkdownV2-escaped message text), `middlewares/__init__.py`, `middlewares/auth.py`, `handlers/__init__.py`, `handlers/start.py`, `handlers/positions.py`, `handlers/close.py` (uses `StatesGroup` for the confirmation step)
+  - ✅ `/start` shows the main menu: one button `Positions`
+  - ✅ `/positions` (or "Positions" button) lists all open positions (formatted with `format_positions`) and renders the per-position keyboard: one `Close #N` button per position, plus bottom rows `Close all`, `Close profitable`, `Refresh`
+  - ✅ `Close #N` callback calls `service.close_position_manual(N)` and edits the message with the result
+  - ✅ `Close all` and `Close profitable` first show a confirmation keyboard (`Yes, close N positions` / `Cancel`); only on confirmation does the bot call `service.close_all_positions` / `service.close_profitable_positions`
+  - ✅ All handler exceptions are caught and replied with a generic "Operation failed: <error_class>" (no internal detail leakage)
+  - ✅ A handler exception does **not** crash the bot (the next update is still processed)
+  - ✅ `scripts/operator_bot.py` CLI entry point: `asyncio.run(main())`; `main()` constructs `Bot(token=settings.operator.telegram_bot_token)` + `Dispatcher()` + `await dispatcher.start_polling(bot)`; raises if `settings.operator.enabled is False`
+  - ✅ `docker-compose.yml` adds a third service `operator-bot` mirroring `bot` (build from same image, same `.env`, `depends_on: postgres: service_healthy`, `restart: unless-stopped`); gated by `OPERATOR_ENABLED=true` in `.env`
+  - ✅ `docs/SCOPE.md` In Scope adds: "Telegram operator interface (T-043) — aiogram v3 bot, separate compose service, chat_id allowlist; see ADR-006"
+  - ✅ `docs/design.md` §1.2 high-level diagram: add the `Operator Bot` block alongside the Scheduler. §3.1 directory structure: add `operator/` and `operator_bot/` under `src/`. §6 Observability: add "operator actions are logged at INFO with chat_id, command, position_id, and result"
+  - ✅ Unit tests under `tests/unit/operator_bot/` for: `auth` (empty allowlist, matching id, non-matching id), `keyboards` (empty, one, many positions; callback-data length <64 bytes), `formatting` (special-char escaping for MarkdownV2), handlers (mocked `service`)
+  - ✅ All `pytest --ignore=tests/integration` tests pass (existing 410 + T-042 tests + new operator_bot tests)
+  - ✅ Coverage on `operator_bot/` ≥80% (per methodology §6)
+  - ✅ `ruff` / `mypy` clean on changed files
+  - ✅ Docker Compose validates: `docker compose --env-file .env.example config` parses; the new `operator-bot` service is rendered with the correct `DATABASE_URL` and `depends_on: postgres: service_healthy`
+  - ✅ Live smoke (operator on their own Telegram chat, dry-run mode): `/start` → `Positions` → list renders → `Close #1` → confirms in UI → position marked closed in DB (verified via `scripts/metrics.py`); captured in `docs/evidence/t-043-operator-smoke.md`
+- Evidence: (will be added) — file paths + commit hash + test count + compose validation + smoke evidence
+- Dependencies: T-042 (✅)
+- Notes: **Spec-stable from the plan** — the only delta from the prior plan revision is that handlers `await` the service (T-042 is async). The functional acceptance criteria (start menu → Positions → close individual / all / profitable with confirmation) are unchanged.
+
+---
+
 ## Task Numbering
 
-**Current highest number:** T-039
-**Next task:** T-040
+**Current highest number:** T-043
+**Next task:** T-044
 
 ---
 

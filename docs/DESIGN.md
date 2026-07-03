@@ -716,6 +716,17 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 
 **Related tasks:** T-026 → T-032, T-034, T-035, T-036
 
+### 8.6 ADR-006: Telegram Operator Interface via aiogram (Separate Compose Service)
+
+**Date:** 2026-07-03
+**Status:** Accepted
+
+**Summary:** Operator-only Telegram interface (`aiogram` v3) for listing and manually closing positions, running as a third service (`operator-bot`) in the Docker Compose stack alongside `bot` and `postgres`. Calls into a new UI-agnostic `OperatorService` that uses a new async DB layer in parallel with the existing sync one (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). Authorization is a `chat_id` allowlist; `DRY_RUN` gates order submission exactly like the existing pipeline.
+
+**Full record:** `docs/adrs/adr-006-telegram-operator-interface.md`
+
+**Related tasks:** T-040, T-041, T-042, T-043
+
 ---
 
 ## 9. Coding Standards
