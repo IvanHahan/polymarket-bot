@@ -46,7 +46,7 @@ class TestBuildServices:
         with (
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
-            patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_mon_cls,
+            patch("weather_forecast.services.position_monitor.PositionMonitorService") as mock_mon_cls,
         ):
             mock_bot = MagicMock()
             mock_bot.service_id = "operator_bot"
@@ -61,7 +61,7 @@ class TestBuildServices:
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.exit_.price_target_delta`` is passed in the config."""
-        with patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_svc_cls:
+        with patch("weather_forecast.services.position_monitor.PositionMonitorService") as mock_svc_cls:
             mock_svc = MagicMock()
             mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc

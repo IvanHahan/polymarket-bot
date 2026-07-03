@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 from weather_forecast.config import get_settings
 from weather_forecast.jobs.scheduler import start_scheduler
 from weather_forecast.services import ServiceRegistry
-from weather_forecast.services.price_monitor import PriceMonitorConfig
+from weather_forecast.services.position_monitor import PriceMonitorConfig
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -43,7 +43,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     before the monitor so the monitor's network thread stops first
     on shutdown.
     """
-    from weather_forecast.services.price_monitor import PriceMonitorService
+    from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.trader.clob import ClobClientWrapper
 
@@ -53,7 +53,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     price_monitor_config = PriceMonitorConfig(
         price_target_delta=settings.exit_.price_target_delta,
     )
-    services.register(PriceMonitorService(price_monitor_config))
+    services.register(PositionMonitorService(price_monitor_config))
     return services
 
 

@@ -175,7 +175,7 @@ def _should_exit(position: PositionWatch, current_price: float) -> bool:
 # ---------------------------------------------------------------------------
 
 
-class PriceMonitorService(Service):
+class PositionMonitorService(Service):
     """WebSocket-based price monitor for open positions, as a Service.
 
     Lifecycle (driven by the base class's default ``start()``):
@@ -347,5 +347,5 @@ __all__ = [
     "ExitSignal",
     "PositionWatch",
     "PriceMonitorConfig",
-    "PriceMonitorService",
+    "PositionMonitorService",
 ]
