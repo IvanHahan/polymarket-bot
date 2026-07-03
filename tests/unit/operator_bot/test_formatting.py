@@ -26,7 +26,9 @@ from weather_forecast.operator_bot.formatting import (  # noqa: E402
     format_close_result,
     format_close_results,
     format_positions,
+    format_scheduler,
 )
+from weather_forecast.scheduler import JobSnapshot  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # escape_md2
@@ -254,3 +256,76 @@ class TestFormatCloseResults:
         assert "1 of 2 succeeded" in out
         assert "✅" in out
         assert "❌" in out
+
+
+# ---------------------------------------------------------------------------
+# format_scheduler
+# ---------------------------------------------------------------------------
+
+
+def _snapshot(
+    *,
+    job_id: str = "trading_pipeline",
+    name: str = "Trading Pipeline",
+    status: str = "idle",
+    is_paused: bool = False,
+    last_error: str | None = None,
+) -> JobSnapshot:
+    """Build a JobSnapshot stand-in for the formatter tests."""
+    return JobSnapshot(
+        job_id=job_id,
+        name=name,
+        status=status,
+        is_paused=is_paused,
+        last_run=None,
+        next_run=None,
+        last_error=last_error,
+        schedule=[(0, 15)],
+    )
+
+
+class TestFormatScheduler:
+    """The scheduler status renderer."""
+
+    def test_empty_list(self) -> None:
+        out = format_scheduler([])
+        assert "Scheduler" in out
+        assert "No registered jobs" in out
+
+    def test_active_job_shows_idle_status(self) -> None:
+        out = format_scheduler([_snapshot(status="idle", is_paused=False)])
+        assert "Trading Pipeline" in out
+        assert "idle" in out
+        # An active idle job gets the green dot.
+        assert "🟢" in out
+
+    def test_paused_job_shows_paused_status(self) -> None:
+        out = format_scheduler([_snapshot(is_paused=True)])
+        # The effective status word is "paused" even though the
+        # underlying execution status is "idle".
+        assert "paused" in out
+        assert "⏸️" in out
+
+    def test_running_job_shows_running_icon(self) -> None:
+        out = format_scheduler([_snapshot(status="running", is_paused=False)])
+        assert "running" in out
+        assert "🔄" in out
+
+    def test_failed_job_shows_error(self) -> None:
+        out = format_scheduler(
+            [_snapshot(status="failed", is_paused=False, last_error="connection refused")]
+        )
+        assert "❌" in out
+        assert "connection refused" in out
+
+    def test_name_with_special_chars_is_escaped(self) -> None:
+        """A job name with a dot / parenthesis is escaped for MarkdownV2."""
+        out = format_scheduler([_snapshot(name="v3.0 (prod)")])
+        assert "v3\\.0" in out
+        assert "\\(" in out
+        assert "\\)" in out
+
+    def test_no_times_render_em_dash(self) -> None:
+        """A job that never ran shows an em dash for last / next run."""
+        out = format_scheduler([_snapshot()])
+        assert "—" in out

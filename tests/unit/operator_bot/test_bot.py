@@ -123,9 +123,27 @@ def mock_service() -> MagicMock:
 
 
 @pytest.fixture
-def dispatcher(settings: Settings, mock_service: MagicMock) -> Any:
+def mock_scheduler() -> MagicMock:
+    """MagicMock standing in for the GlobalScheduler singleton.
+
+    ``get_status()`` returns an empty job list by default; per-job action
+    methods are no-ops. Handler tests pass this directly to handlers.
+    """
+    from weather_forecast.scheduler import GlobalScheduler
+
+    scheduler = MagicMock(spec=GlobalScheduler)
+    scheduler.get_status.return_value = []
+    scheduler.pause_job = MagicMock()
+    scheduler.resume_job = MagicMock()
+    scheduler.run_job_now = MagicMock()
+    scheduler.is_running = True
+    return scheduler
+
+
+@pytest.fixture
+def dispatcher(settings: Settings, mock_service: MagicMock, mock_scheduler: MagicMock) -> Any:
     """Function-scoped dispatcher (one per test) to avoid router double-attach."""
-    return build_dispatcher(settings, mock_service)
+    return build_dispatcher(settings, mock_service, mock_scheduler)
 
 
 # ---------------------------------------------------------------------------
@@ -136,19 +154,27 @@ def dispatcher(settings: Settings, mock_service: MagicMock) -> Any:
 class TestBuildDispatcher:
     """The dispatcher has the right middleware + routers wired in."""
 
-    def test_dispatcher_has_three_routers(self, dispatcher: Any) -> None:
-        """start, positions, close routers are included in that order."""
+    def test_dispatcher_has_four_routers(self, dispatcher: Any) -> None:
+        """start, positions, scheduler, close routers are included in that order."""
         names = [r.name for r in dispatcher.sub_routers]
         assert "operator.start" in names
         assert "operator.positions" in names
+        assert "operator.scheduler" in names
         assert "operator.close" in names
-        # start must come before positions which must come before close.
+        # start < positions < scheduler < close.
         assert names.index("operator.start") < names.index("operator.positions")
-        assert names.index("operator.positions") < names.index("operator.close")
+        assert names.index("operator.positions") < names.index("operator.scheduler")
+        assert names.index("operator.scheduler") < names.index("operator.close")
 
     def test_service_is_in_workflow_data(self, dispatcher: Any, mock_service: MagicMock) -> None:
         """The service is injected so handlers can receive it via param injection."""
         assert dispatcher.workflow_data.get("service") is mock_service
+
+    def test_scheduler_is_in_workflow_data(
+        self, dispatcher: Any, mock_scheduler: MagicMock
+    ) -> None:
+        """The scheduler singleton is injected for the status handlers."""
+        assert dispatcher.workflow_data.get("scheduler") is mock_scheduler
 
     def test_message_middleware_registered(self, dispatcher: Any) -> None:
         """The message observer has middlewares (auth + error)."""

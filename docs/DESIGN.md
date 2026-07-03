@@ -182,7 +182,17 @@ weather-forecast/
 ├── src/
 │   ├── __init__.py
 │   ├── config.py              # Pydantic settings, env vars
-│   ├── scheduler.py           # APScheduler setup, job definitions
+│   ├── main.py                # Process entry point (scheduler + services)
+│   ├── service/               # Service abstraction for long-lived procs (T-047; ADR-008)
+│   │   ├── __init__.py
+│   │   ├── service.py         # Service ABC (async), ServiceStatus, ServiceSnapshot
+│   │   └── registry.py        # ServiceRegistry (async start_all/stop_all/pause/resume/get_status)
+│   ├── scheduler/             # GlobalScheduler + Job base (T-044)
+│   │   ├── __init__.py
+│   │   ├── job.py             # Job ABC, JobStatus, JobResult, JobContext, Schedule
+│   │   ├── scheduler.py       # GlobalScheduler (APScheduler-backed)
+│   │   └── jobs/
+│   │       └── trading_pipeline.py
 │   ├── pipeline.py            # Orchestrates fetch → engine → trade
 │   ├── fetcher/
 │   │   ├── __init__.py
@@ -225,6 +235,7 @@ weather-forecast/
 │   ├── __init__.py
 │   ├── bot.py                 # Bot + Dispatcher assembly
 │   ├── auth.py                # Chat-id allowlist middleware
+│   ├── service.py             # OperatorBotService — Service adapter (T-048)
 │   ├── callbacks.py           # Typed CallbackData factories
 │   ├── formatting.py          # MarkdownV2 message rendering
 │   ├── keyboards.py           # Inline keyboard builders
@@ -232,6 +243,7 @@ weather-forecast/
 │       ├── __init__.py
 │       ├── start.py           # /start, /help
 │       ├── positions.py       # /positions + the "list" callback
+│       ├── scheduler.py       # Scheduler status screen (T-046)
 │       └── close.py           # Single + batch close, with FSM confirmation
 ├── config/
 │   ├── default.yaml           # Default configuration values
@@ -742,13 +754,39 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 ### 8.6 ADR-006: Telegram Operator Interface via aiogram (Separate Compose Service)
 
 **Date:** 2026-07-03
-**Status:** Accepted
+**Status:** Superseded by ADR-007 (2026-07-03)
 
-**Summary:** Operator-only Telegram interface (`aiogram` v3) for listing and manually closing positions, running as a third service (`operator-bot`) in the Docker Compose stack alongside `bot` and `postgres`. Calls into a new UI-agnostic `OperatorService` that uses a new async DB layer in parallel with the existing sync one (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). Authorization is a `chat_id` allowlist; `DRY_RUN` gates order submission exactly like the existing pipeline.
+**Summary:** Operator-only Telegram interface (`aiogram` v3) for listing and manually closing positions, running as a third service (`operator-bot`) in the Docker Compose stack alongside `bot` and `postgres`. Calls into a new UI-agnostic `OperatorService` that uses a new async DB layer in parallel with the existing sync one (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). Authorization is a `chat_id` allowlist; `DRY_RUN` gates order submission exactly like the existing pipeline. **Superseded by ADR-007:** the bot now runs in-process with the scheduler (one `bot` service) so it can read the in-memory `GlobalScheduler` singleton without a DB table.
 
 **Full record:** `docs/adrs/adr-006-telegram-operator-interface.md`
 
 **Related tasks:** T-040, T-041, T-042, T-043
+
+---
+
+### 8.7 ADR-007: Operator Bot Runs In-Process with the Scheduler
+
+**Date:** 2026-07-03
+**Status:** Accepted
+
+**Summary:** Supersedes ADR-006's separate-service decision. The Telegram operator bot runs in the same process as the `GlobalScheduler` (T-044), sharing the `bot` compose service. `weather_forecast.main.main()` (the package entry point) starts the scheduler and, when `settings.operator.enabled`, starts the `OperatorBot` in the main thread's asyncio loop; the bot reads scheduler state directly via `get_global_scheduler()` (no DB table). The `operator-bot` compose service and `scripts/operator_bot.py` are removed; signal handling is owned by `main()`. The scheduler subpackage is a library; bootstrap lives in `weather_forecast/main.py`.
+
+**Full record:** `docs/adrs/adr-007-in-process-operator-bot.md`
+
+**Related tasks:** T-044, T-045, T-046
+
+---
+
+### 8.8 ADR-008: Service Abstraction for Long-Lived Processes
+
+**Date:** 2026-07-03
+**Status:** Accepted
+
+**Summary:** Introduces a `Service` ABC + `ServiceRegistry` as a peer of `Job` + `GlobalScheduler`. The new code lives in `src/weather_forecast/service/` (a new subpackage, sibling of `scheduler/`, not inside it). `Service` is the abstraction for unscheduled, long-lived processes (e.g. the Telegram operator bot, the WebSocket price monitor); `Job` remains the abstraction for scheduled (cron) work. The two are independent: the scheduler owns jobs, the registry owns services, and `main.py` composes them. The `Service` interface is **fully async**: `start()` / `stop()` / `pause()` / `resume()` are `async def`; the base class owns the `asyncio.Task` for asyncio-native loop-owners (subclasses implement `async _run()`), and subclasses with non-asyncio backends (e.g. thread-based workers) override `start()` / `stop()` directly. The registry's `start_all()` / `stop_all()` are `async` — they schedule / cancel + await each service's task and return; service tasks run in the background on the active event loop, and `main.py` waits on a shutdown event. No auto-restart on failure (Docker's `restart: unless-stopped` handles process-level recovery); the registry surfaces failures in `get_status()`. The Telegram operator bot was the first concrete `Service` (via `OperatorBotService` in T-048); the WebSocket price monitor follows in T-049.
+
+**Full record:** `docs/adrs/adr-008-service-abstraction.md`
+
+**Related tasks:** T-047, T-048, T-049
 
 ---
 

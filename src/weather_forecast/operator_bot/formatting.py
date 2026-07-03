@@ -10,11 +10,14 @@ Reserved characters: ``_ * [ ] ( ) ~ ` > # + - = | { } . !``
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
     PositionView,
 )
+from weather_forecast.scheduler import JobSnapshot
 
 #: MarkdownV2 reserved characters (per Telegram Bot API docs).
 _RESERVED = set(r"_*[]()~`>#+-=|{}.!")
@@ -112,9 +115,67 @@ def format_close_results(results: CloseResults, *, header: str) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Scheduler status
+# ---------------------------------------------------------------------------
+
+
+def _fmt_dt(dt: datetime | None) -> str:
+    """Render an optional UTC datetime as an escaped MarkdownV2 stub.
+
+    Returns an escaped em dash when the value is ``None`` (never run /
+    no next run scheduled).
+    """
+    if dt is None:
+        return "—"
+    return escape_md2(dt.strftime("%Y-%m-%d %H:%M UTC"))
+
+
+def format_scheduler(jobs: list[JobSnapshot]) -> str:
+    """Render the scheduler status as a MarkdownV2 message.
+
+    Each registered job is shown with an icon that reflects its effective
+    state (paused / running / failed / completed / idle), its name and
+    status word, the last run time, the next scheduled run time, and —
+    if the last run failed — a short error excerpt.
+
+    Args:
+        jobs: Scheduler snapshots (from ``GlobalScheduler.get_status()``).
+
+    Returns:
+        A MarkdownV2-safe string. An empty list yields a "no jobs" stub
+        so the keyboard still renders.
+    """
+    if not jobs:
+        return "*Scheduler*\n\n_No registered jobs\\._"
+
+    lines: list[str] = ["*Scheduler*", ""]
+    for j in jobs:
+        # Effective status word: a paused job reports "paused" regardless
+        # of its last execution outcome.
+        effective = "paused" if j.is_paused else j.status
+        if j.is_paused:
+            icon = "⏸️"
+        elif j.status == "running":
+            icon = "🔄"
+        elif j.status == "failed":
+            icon = "❌"
+        elif j.status == "completed":
+            icon = "✅"
+        else:
+            icon = "🟢"  # idle
+        lines.append(f"{icon} *{escape_md2(j.name)}* \\({escape_md2(effective)}\\)")
+        lines.append(f"   last: {_fmt_dt(j.last_run)}")
+        lines.append(f"   next: {_fmt_dt(j.next_run)}")
+        if j.last_error:
+            lines.append(f"   error: {escape_md2(j.last_error[:80])}")
+    return "\n".join(lines)
+
+
 __all__ = [
     "escape_md2",
     "format_close_result",
     "format_close_results",
     "format_positions",
+    "format_scheduler",
 ]
