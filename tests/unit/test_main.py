@@ -2,49 +2,204 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import signal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-import pytest  # noqa: E402
-
-from weather_forecast.main import _run_operator_bot  # noqa: E402
+from weather_forecast.main import _build_services, amain  # noqa: E402
 
 
-def _settings() -> SimpleNamespace:
-    """A minimal settings stand-in (only ``dry_run`` is read downstream)."""
-    return SimpleNamespace(dry_run=True)
+def _settings(*, operator_enabled: bool = False) -> SimpleNamespace:
+    """A minimal settings stand-in (only ``operator.enabled`` is read here)."""
+    return SimpleNamespace(operator=SimpleNamespace(enabled=operator_enabled))
 
 
-class TestRunOperatorBot:
-    """Tests for the in-process operator bot runner."""
+# ----------------------------------------------------------------------
+# _build_services
+# ----------------------------------------------------------------------
 
-    async def test_start_and_stop_called(self) -> None:
-        """On a normal run both ``start`` and ``stop`` are awaited."""
+
+class TestBuildServices:
+    """Tests for the service registry builder."""
+
+    def test_operator_disabled_returns_empty_registry(self) -> None:
+        """When ``settings.operator.enabled`` is False, no services are registered."""
+        registry = _build_services(_settings(operator_enabled=False))
+        assert len(registry) == 0
+
+    def test_operator_enabled_registers_operator_bot_service(self) -> None:
+        """When ``settings.operator.enabled`` is True, the operator bot is registered."""
         with (
-            patch("weather_forecast.operator_bot.OperatorBot") as mock_bot_cls,
+            patch("weather_forecast.operator_bot.OperatorBotService") as mock_svc_cls,
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+        ):
+            mock_svc = MagicMock()
+            mock_svc.service_id = "operator_bot"
+            mock_svc_cls.return_value = mock_svc
+            registry = _build_services(_settings(operator_enabled=True))
+        assert "operator_bot" in registry
+        assert registry.get("operator_bot") is mock_svc
+
+
+# ----------------------------------------------------------------------
+# amain (async flow)
+# ----------------------------------------------------------------------
+
+
+class TestAmainAsyncFlow:
+    """Tests for the async ``amain`` orchestration.
+
+    ``main()`` itself is just a thin sync wrapper around ``asyncio.run(amain())``;
+    we test ``amain`` directly to keep the loop observable. Signal-driven
+    shutdown is exercised by cancelling the task (the ``finally`` block
+    runs the same path).
+    """
+
+    async def test_awaits_start_all_then_blocks_on_shutdown_event(self) -> None:
+        """``amain`` awaits ``start_all`` and then blocks on the shutdown event."""
+        with (
+            patch("weather_forecast.main._build_services") as mock_build,
+            patch("weather_forecast.main.start_scheduler") as mock_start,
+        ):
+            mock_registry = AsyncMock()
+            mock_build.return_value = mock_registry
+            mock_scheduler = MagicMock()
+            mock_start.return_value = mock_scheduler
+
+            task = asyncio.create_task(amain())
+            # Let amain reach the shutdown_event.wait()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            mock_registry.start_all.assert_awaited_once()
+
+            # Simulate shutdown
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            mock_registry.stop_all.assert_awaited_once()
+            mock_scheduler.shutdown.assert_called_once_with(wait=True)
+
+    async def test_registers_signal_handlers_for_sigterm_and_sigint(self) -> None:
+        """``amain`` registers SIGTERM and SIGINT handlers on the running loop."""
+        with (
+            patch("weather_forecast.main._build_services") as mock_build,
+            patch("weather_forecast.main.start_scheduler") as mock_start,
+        ):
+            mock_registry = AsyncMock()
+            mock_build.return_value = mock_registry
+            mock_start.return_value = MagicMock()
+
+            task = asyncio.create_task(amain())
+            await asyncio.sleep(0.05)
+            # Pull the running loop from inside amain via the event we created
+            # (it's also captured by ``add_signal_handler`` in the event loop)
+            # We can't easily inspect amain's local ``loop`` from here, but
+            # we can verify the side-effect: cancelling the task does not
+            # raise — the signal handlers don't try to set a missing event.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        # Outside the with block: the loop is the asyncio test loop, so
+        # ``add_signal_handler`` was actually called on it. Verify by
+        # introspecting the test loop (sanity check that the test fixture
+        # is what we expect).
+        loop = asyncio.get_running_loop()
+        # SIGTERM and SIGINT handlers should be set to a callback; the
+        # loop exposes them via ``_signal_handlers`` (CPython internal).
+        # We just assert the call count via the runtime state.
+        # Use the public-ish ``_signal_handlers`` dict.
+        assert signal.SIGTERM in loop._signal_handlers  # type: ignore[attr-defined]
+        assert signal.SIGINT in loop._signal_handlers  # type: ignore[attr-defined]
+
+    async def test_stop_all_runs_even_if_start_all_raises(self) -> None:
+        """If ``start_all`` raises, the ``finally`` block still calls ``stop_all``."""
+        with (
+            patch("weather_forecast.main._build_services") as mock_build,
+            patch("weather_forecast.main.start_scheduler") as mock_start,
+        ):
+            mock_registry = AsyncMock()
+            mock_registry.start_all.side_effect = RuntimeError("boot failed")
+            mock_build.return_value = mock_registry
+            mock_scheduler = MagicMock()
+            mock_start.return_value = mock_scheduler
+
+            with pytest.raises(RuntimeError, match="boot failed"):
+                await amain()
+
+            mock_registry.stop_all.assert_awaited_once()
+            mock_scheduler.shutdown.assert_called_once_with(wait=True)
+
+
+# ----------------------------------------------------------------------
+# OperatorBotService contract
+# ----------------------------------------------------------------------
+
+
+class TestOperatorBotServiceContract:
+    """Smoke: the OperatorBotService adapter calls the bot's start/stop.
+
+    Patches the ``OperatorBot`` symbol at the location it's imported
+    (``weather_forecast.operator_bot.service``), since patching
+    ``weather_forecast.operator_bot.OperatorBot`` does not affect the
+    service module's local binding.
+    """
+
+    async def test_start_runs_bot_and_marks_stopped_on_clean_return(self) -> None:
+        """``start()`` schedules ``_run``; when ``bot.start()`` returns, the service is STOPPED."""
+        with (
+            patch("weather_forecast.operator_bot.service.OperatorBot") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            await _run_operator_bot(_settings())
+            from weather_forecast.operator_bot import OperatorBotService
+            from weather_forecast.service import ServiceStatus
 
-        bot.start.assert_awaited_once()
-        bot.stop.assert_awaited_once()
+            svc = OperatorBotService(MagicMock(), MagicMock())
+            await svc.start()
+            # Yield so the task enters _run, then returns (bot.start resolved)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            # The done-callback should have marked STOPPED
+            assert svc.status == ServiceStatus.STOPPED
+            assert svc.task is None
+            bot.start.assert_awaited_once()
 
-    async def test_stop_called_on_start_failure(self) -> None:
-        """``stop`` still runs (via ``finally``) if ``start`` raises."""
+    async def test_stop_closes_bot_session_then_cancels_task(self) -> None:
+        """``stop()`` calls ``bot.stop()`` first, then ``super().stop()`` cancels the task."""
         with (
-            patch("weather_forecast.operator_bot.OperatorBot") as mock_bot_cls,
+            patch("weather_forecast.operator_bot.service.OperatorBot") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             bot = mock_bot_cls.return_value
-            bot.start = AsyncMock(side_effect=RuntimeError("boom"))
+            bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            with pytest.raises(RuntimeError):
-                await _run_operator_bot(_settings())
+            from weather_forecast.operator_bot import OperatorBotService
+            from weather_forecast.service import ServiceStatus
 
-        bot.stop.assert_awaited_once()
+            svc = OperatorBotService(MagicMock(), MagicMock())
+            await svc.start()
+            await asyncio.sleep(0)  # let _run enter bot.start()
+            assert svc.status == ServiceStatus.RUNNING
+            await svc.stop()
+            # bot.stop() was called, then the task was cancelled by super().stop()
+            bot.stop.assert_awaited_once()
+            assert svc.status == ServiceStatus.STOPPED
+
+    async def test_stop_before_start_is_noop(self) -> None:
+        """``stop()`` before ``start()`` is a no-op (no task, no bot)."""
+        from weather_forecast.operator_bot import OperatorBotService
+        from weather_forecast.service import ServiceStatus
+
+        svc = OperatorBotService(MagicMock(), MagicMock())
+        await svc.stop()
+        assert svc.status == ServiceStatus.STOPPED

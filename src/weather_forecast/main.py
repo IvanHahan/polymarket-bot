@@ -14,11 +14,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
-import time
 from typing import TYPE_CHECKING
 
 from weather_forecast.config import get_settings
 from weather_forecast.scheduler.scheduler import start_scheduler
+from weather_forecast.service import ServiceRegistry
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -26,63 +26,74 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def _run_operator_bot(settings: Settings) -> None:
-    """Start the Telegram operator bot inside the scheduler process.
+def _build_services(settings: Settings) -> ServiceRegistry:
+    """Build the :class:`ServiceRegistry` for the current run.
 
-    Runs ``OperatorBot.start()`` (which blocks on aiogram polling) and
-    guarantees ``stop()`` runs on exit, including when a signal interrupts
-    the asyncio loop. The bot reads the scheduler via
-    :func:`get_global_scheduler`.
-
-    Args:
-        settings: Validated application settings.
+    Registers every long-lived service the process should own. Today
+    that's just the Telegram operator bot (when enabled); the WebSocket
+    price monitor lands in T-049. Order matters for ``start_all`` /
+    ``stop_all`` — first registered starts first, last registered
+    stops first.
     """
-    from weather_forecast.operator_bot import OperatorBot
+    from weather_forecast.operator_bot import OperatorBotService
     from weather_forecast.trader.clob import ClobClientWrapper
 
-    clob = ClobClientWrapper(settings)
-    bot = OperatorBot(settings, clob)
+    services = ServiceRegistry()
+    if settings.operator.enabled:
+        clob = ClobClientWrapper(settings)
+        services.register(OperatorBotService(settings, clob))
+    return services
+
+
+async def amain() -> None:
+    """Async main: drive the event loop, supervise services.
+
+    Sets up the scheduler, builds the service registry, starts all
+    services (each service.start() returns once its task is
+    scheduled — it does not block for the service's lifetime), then
+    blocks on a shutdown event until SIGTERM/SIGINT. The finally block
+    stops all services and shuts down the scheduler.
+    """
+    settings = get_settings()
+    scheduler = start_scheduler()
+    services = _build_services(settings)
+
+    loop = asyncio.get_running_loop()
+    shutdown_event = asyncio.Event()
+
+    def _on_signal(signum: int) -> None:
+        logger.info("Received %s — shutting down", signal.Signals(signum).name)
+        shutdown_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, _on_signal, sig)
+
     try:
-        await bot.start()
+        await services.start_all()
+        logger.info("All services started; awaiting shutdown signal")
+        await shutdown_event.wait()
     finally:
-        await bot.stop()
+        # Best-effort: stop all services regardless of how we got here
+        # (signal, cancellation, or an exception escaping start_all).
+        try:
+            await services.stop_all()
+        except Exception:  # noqa: BLE001
+            logger.exception("Error during service shutdown")
+        scheduler.shutdown(wait=True)
 
 
 def main() -> None:
-    """Run the scheduler as a standalone process.
+    """Run the bot as a standalone process.
 
-    Starts the global scheduler (BackgroundScheduler, runs jobs in its
-    own thread pool). When ``settings.operator.enabled`` is true, also
-    starts the Telegram operator bot in the main thread's asyncio loop
-    so it can read the in-memory scheduler singleton. Otherwise blocks
-    the main thread. Handles SIGTERM (Docker's ``stop``) by raising
-    SystemExit; SIGINT defaults to KeyboardInterrupt. Both trigger a
-    clean scheduler shutdown.
+    Sync entry point: sets up logging, then runs :func:`amain` inside
+    a single ``asyncio.run`` call. ``asyncio.run`` creates a new event
+    loop, drives ``amain`` to completion, and closes the loop on exit.
+    The signal handlers installed in ``amain`` set a shutdown event
+    that ``amain`` awaits; on signal, ``amain`` enters its ``finally``
+    block to stop services and shut down the scheduler.
     """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    settings = get_settings()
-    scheduler = start_scheduler()
-
-    def _on_sigterm(signum: int, _frame: object) -> None:
-        logger.info("Received %s — shutting down", signal.Signals(signum).name)
-        raise SystemExit(0)
-
-    signal.signal(signal.SIGTERM, _on_sigterm)
-
-    try:
-        if settings.operator.enabled:
-            logger.info("Operator bot enabled; starting in-process")
-            asyncio.run(_run_operator_bot(settings))
-        else:
-            while scheduler.is_running:
-                next_run = scheduler.next_run_time
-                if next_run:
-                    logger.info("Next scheduled run at %s UTC", next_run)
-                time.sleep(300)
-    except (KeyboardInterrupt, SystemExit):
-        logger.info("Shutdown signal received")
-    finally:
-        scheduler.shutdown(wait=True)
+    asyncio.run(amain())
