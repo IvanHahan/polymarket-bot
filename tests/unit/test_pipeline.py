@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 import pytest
 
-from weather_forecast.pipeline import PipelineContext, PipelineResult, run_city_pipeline, run_pipeline
-
+from weather_forecast.pipeline import (
+    PipelineContext,
+    PipelineResult,
+    run_city_pipeline,
+    run_pipeline,
+)
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -73,8 +77,12 @@ def mock_ensemble():
         lon=-0.1278,
         model_forecasts={
             "best_match": Forecast(
-                city="London", lat=51.5074, lon=-0.1278,
-                model_name="best_match", temperatures=[21.0], dates=dates,
+                city="London",
+                lat=51.5074,
+                lon=-0.1278,
+                model_name="best_match",
+                temperatures=[21.0],
+                dates=dates,
             ),
         },
     )
@@ -83,8 +91,9 @@ def mock_ensemble():
 @pytest.fixture
 def mock_market():
     """Return a mock Market."""
-    from weather_forecast.models.market import Market
     from datetime import UTC, datetime
+
+    from weather_forecast.models.market import Market
 
     return Market(
         condition_id="cond-123",
@@ -154,8 +163,11 @@ class TestRunCityPipeline:
         clob_mock = MagicMock()
         clob_mock.get_midpoint_price = lambda token_id: 0.20
         clob_mock.place_limit_order = lambda **kwargs: SimpleNamespace(
-            status="dry_run", order_id="", filled_amount=0.0,
-            price=kwargs.get("price", 0), size=kwargs.get("size", 0),
+            status="dry_run",
+            order_id="",
+            filled_amount=0.0,
+            price=kwargs.get("price", 0),
+            size=kwargs.get("size", 0),
         )
 
         gamma_mock = MagicMock()
@@ -169,6 +181,7 @@ class TestRunCityPipeline:
         )
 
         from weather_forecast.trader.sizing import DailyExposureTracker
+
         ctx = PipelineContext(
             run_id="run-test",
             settings=mock_settings,
@@ -193,6 +206,7 @@ class TestRunCityPipeline:
         )
 
         from weather_forecast.trader.sizing import DailyExposureTracker
+
         ctx = PipelineContext(
             run_id="run-test",
             settings=mock_settings,
@@ -208,7 +222,9 @@ class TestRunCityPipeline:
         assert "Forecast" in result.error
 
     @pytest.mark.asyncio
-    async def test_pipeline_no_markets(self, mock_settings, mock_city_config, mock_ensemble, monkeypatch):
+    async def test_pipeline_no_markets(
+        self, mock_settings, mock_city_config, mock_ensemble, monkeypatch
+    ):
         """No markets found → success with zero trades."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
         monkeypatch.setattr(
@@ -235,6 +251,7 @@ class TestRunCityPipeline:
         )
 
         from weather_forecast.trader.sizing import DailyExposureTracker
+
         ctx = PipelineContext(
             run_id="run-test",
             settings=mock_settings,
@@ -252,6 +269,35 @@ class TestRunCityPipeline:
 
 
 # ---------------------------------------------------------------------------
+# Regression: pipeline must call GammaClient's REAL method (T-038)
+# ---------------------------------------------------------------------------
+
+
+class TestGammaMethodContract:
+    """Pin the contract between pipeline.py and GammaClient.
+
+    T-038 root cause: pipeline.py called ``get_weather_markets()`` (non-existent)
+    while ``GammaClient`` implements ``fetch_weather_markets()``. The unit tests
+    missed it because ``MagicMock`` auto-creates any attribute, so the wrong call
+    returned an auto-mock instead of raising. These checks guard the name
+    directly so the drift cannot recur silently.
+    """
+
+    def test_gamma_client_exposes_fetch_not_get(self) -> None:
+        import inspect
+
+        import weather_forecast.pipeline as pipeline_mod
+        from weather_forecast.fetcher.gamma import GammaClient
+
+        assert hasattr(GammaClient, "fetch_weather_markets")
+        assert not hasattr(GammaClient, "get_weather_markets")
+
+        src = inspect.getsource(pipeline_mod)
+        assert "fetch_weather_markets" in src
+        assert "get_weather_markets" not in src
+
+
+# ---------------------------------------------------------------------------
 # run_pipeline
 # ---------------------------------------------------------------------------
 
@@ -265,8 +311,11 @@ class TestRunPipeline:
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
         settings = SimpleNamespace(
             trading=SimpleNamespace(
-                min_edge=0.08, kelly_fraction=0.25, max_position_size=5.0,
-                max_daily_exposure=50.0, min_liquidity=500.0,
+                min_edge=0.08,
+                kelly_fraction=0.25,
+                max_position_size=5.0,
+                max_daily_exposure=50.0,
+                min_liquidity=500.0,
             ),
             models=SimpleNamespace(weights={}),
             schedule=SimpleNamespace(model_update_hours=[0, 6, 12, 18], pipeline_delay_minutes=15),
@@ -307,8 +356,11 @@ class TestRunPipeline:
 
         settings = SimpleNamespace(
             trading=SimpleNamespace(
-                min_edge=0.08, kelly_fraction=0.25, max_position_size=5.0,
-                max_daily_exposure=50.0, min_liquidity=500.0,
+                min_edge=0.08,
+                kelly_fraction=0.25,
+                max_position_size=5.0,
+                max_daily_exposure=50.0,
+                min_liquidity=500.0,
             ),
             models=SimpleNamespace(weights={}),
             schedule=SimpleNamespace(model_update_hours=[0, 6, 12, 18], pipeline_delay_minutes=15),
@@ -329,11 +381,17 @@ class TestRunPipeline:
 
         cities = {
             "london": SimpleNamespace(
-                name="London", lat=51.5, lon=-0.1, active=True,
+                name="London",
+                lat=51.5,
+                lon=-0.1,
+                active=True,
                 station=SimpleNamespace(icao="EGLL", name="Heathrow", id="TEST"),
             ),
             "paris": SimpleNamespace(
-                name="Paris", lat=48.8, lon=2.3, active=True,
+                name="Paris",
+                lat=48.8,
+                lon=2.3,
+                active=True,
                 station=SimpleNamespace(icao="LFPG", name="CDG", id="TEST2"),
             ),
         }
@@ -349,6 +407,7 @@ class TestRunPipeline:
             "weather_forecast.pipeline.queries.update_run_status",
             lambda run_id, status, error=None: None,
         )
+
         # Mock the city pipeline to avoid real API calls
         async def mock_city_pipeline(city_key, city_cfg, ctx):
             return PipelineResult(city=city_cfg.name, run_id=ctx.run_id)
@@ -372,8 +431,11 @@ class TestRunPipeline:
 
         settings = SimpleNamespace(
             trading=SimpleNamespace(
-                min_edge=0.08, kelly_fraction=0.25, max_position_size=5.0,
-                max_daily_exposure=50.0, min_liquidity=500.0,
+                min_edge=0.08,
+                kelly_fraction=0.25,
+                max_position_size=5.0,
+                max_daily_exposure=50.0,
+                min_liquidity=500.0,
             ),
             models=SimpleNamespace(weights={}),
             schedule=SimpleNamespace(model_update_hours=[0, 6, 12, 18], pipeline_delay_minutes=15),
@@ -394,11 +456,17 @@ class TestRunPipeline:
 
         cities = {
             "london": SimpleNamespace(
-                name="London", lat=51.5, lon=-0.1, active=True,
+                name="London",
+                lat=51.5,
+                lon=-0.1,
+                active=True,
                 station=SimpleNamespace(icao="EGLL", name="Heathrow", id="TEST"),
             ),
             "paris": SimpleNamespace(
-                name="Paris", lat=48.8, lon=2.3, active=True,
+                name="Paris",
+                lat=48.8,
+                lon=2.3,
+                active=True,
                 station=SimpleNamespace(icao="LFPG", name="CDG", id="TEST2"),
             ),
         }
@@ -440,8 +508,11 @@ class TestRunPipeline:
 
         settings = SimpleNamespace(
             trading=SimpleNamespace(
-                min_edge=0.08, kelly_fraction=0.25, max_position_size=5.0,
-                max_daily_exposure=50.0, min_liquidity=500.0,
+                min_edge=0.08,
+                kelly_fraction=0.25,
+                max_position_size=5.0,
+                max_daily_exposure=50.0,
+                min_liquidity=500.0,
             ),
             models=SimpleNamespace(weights={}),
             schedule=SimpleNamespace(model_update_hours=[0, 6, 12, 18], pipeline_delay_minutes=15),
@@ -462,7 +533,10 @@ class TestRunPipeline:
 
         cities = {
             "london": SimpleNamespace(
-                name="London", lat=51.5, lon=-0.1, active=True,
+                name="London",
+                lat=51.5,
+                lon=-0.1,
+                active=True,
                 station=SimpleNamespace(icao="EGLL", name="Heathrow", id="TEST"),
             ),
         }

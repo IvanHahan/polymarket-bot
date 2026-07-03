@@ -1,57 +1,59 @@
-# todo.md — Post-cluster: T-038 (Gamma market discovery)
+# todo.md — Next slice: T-039 (Gamma weather-market query)
 
 **Session Date:** (next session)
-**Branch:** `feature/postgres-docker` (Session C landed; pending commit + push per operator)
-**Session Goal:** The Docker+Postgres cluster (ADR-005) is **complete** (T-026..T-036 all ✅).
-The smoke test surfaced a pre-existing, unrelated bug: the Gamma fetcher is missing the
-method the pipeline calls (`get_weather_markets`), so every cycle logs "Market discovery
-failed" and produces 0 markets/trades. **T-038** fixes that — it's the next thing blocking
-real end-to-end value (and T-020 live trading).
+**Branch:** `feature/postgres-docker` (T-038 landed; pending commit + push per operator)
+**Session Goal:** The ADR-005 Postgres/Docker cluster is **complete** (T-026→T-036 ✅) and the
+Gamma method-name bug is fixed (T-038 ✅). The remaining blocker for real pipeline output is
+**T-039**: the Gamma `tag_slug=weather` query returns 100 markets but 0 are weather/temperature.
+Investigate the correct query (or confirm seasonal market absence), so the pipeline discovers
+real weather markets and writes `markets`/`trades` rows.
 
 ---
 
 ## Active Task for This Session
 
-### T-038 — [bugfix] Gamma client `get_weather_markets` missing
+### T-039 — [bugfix] Gamma weather-market query returns non-weather markets
 
 **From tracker.md (acceptance criteria):**
-- `fetcher/gamma.py` exposes the method `pipeline.py` calls (currently `'GammaClient' object has no attribute 'get_weather_markets'`)
-- One pipeline cycle discovers ≥1 weather market per active city (or documents the empty-market case)
-- `markets` and `trades` rows populate on a dry-run cycle
+- `GammaClient.fetch_weather_markets()` returns markets whose questions are actually weather/temperature markets (currently 0/100 mention temperature/weather)
+- One pipeline cycle discovers ≥1 weather market per active city (London/NY/Tokyo), OR the empty-market case is documented with evidence (e.g. weather markets are seasonal and genuinely absent)
+- `markets` and `trades` rows populate on a dry-run cycle (when markets exist)
 - Status: ⚠️ discovered, not started
 
+**Investigation notes (carried from T-038 closure):**
+- Current query: `GET https://gamma-api.polymarket.com/markets?tag_slug=weather&active=true&closed=false&limit=100` → 200, 100 markets, but **0/100 mention temperature** (sample: "New Rihanna Album before GTA VI?", "Will Jesus Christ return...", "Will bitcoin hit $1m..."). 99/100 parse to `city=None`.
+- The `tag_slug=weather` filter appears **ineffective**; `question=<text>` is also ignored (same generic results for "temperature" and "Will it be").
+- Three candidate root causes to distinguish:
+  1. **Seasonal absence** — Polymarket weather markets may only exist certain months. If so, document with a dated snapshot + a scheduled re-check (the pipeline already handles the empty case gracefully).
+  2. **Wrong endpoint/params** — the `/markets` endpoint may need a different tag/event slug, or weather markets live under `/events` or a different `tag_slug`.
+  3. **Query param bug** — the params may be malformed (check `gamma.py::_build_params` + `WEATHER_MARKETS_ENDPOINT`).
+
 **Pre-flight:**
-- [ ] Commit + push Session C (handoff Next Steps #1) if not already done.
-- [ ] Reproduce locally: `docker compose exec bot python scripts/run_once.py` → confirm the `Market discovery failed for {city}: 'GammaClient' object has no attribute 'get_weather_markets'` lines (3 cities).
-- [ ] Read `src/weather_forecast/fetcher/gamma.py` to see what method(s) exist vs what `pipeline.py` calls (`grep -n 'get_weather_markets\|gamma\.' src/weather_forecast/pipeline.py`).
+- [ ] Commit + push T-038 (handoff Next Steps #1).
+- [ ] Reproduce: `docker compose exec bot python -c "from weather_forecast.fetcher.gamma import GammaClient; c=GammaClient(min_liquidity=0); print(len(list(c.fetch_weather_markets(use_cache=False))))"`.
+- [ ] Read `src/weather_forecast/fetcher/gamma.py` (`_build_params`, `WEATHER_MARKETS_ENDPOINT`, `DEFAULT_LIMIT`) + `tests/integration/test_gamma_api.py` (the integration test may already expect a real count).
 
-**Investigation notes:**
-- The error is a method-name/API mismatch, **not** a network or Postgres issue. Either the method was renamed/never implemented, or the pipeline calls a method that doesn't exist on `GammaClient`.
-- Gamma API itself is reachable (the smoke test's other API calls — Open-Meteo, CLOB — returned 200; Gamma discovery failed before/at the method call).
-- Likely a small fix: add/rename the method on `GammaClient`, or fix the call site in `pipeline.py`. Check the unit tests in `tests/unit/fetcher/test_gamma.py` — they may already test a differently-named method (test/code drift).
-
-**Expected progress this session:** T-038 complete (~1–2 h).
+**Expected progress this session:** T-039 resolved (fix or documented absence) — ~1–3 h.
 
 ---
 
 ## Session Priorities
-- **P0 (must):** T-038 — restore market discovery so the pipeline produces trades.
-- **P1 (should):** re-run the T-036 smoke cycle end-to-end and confirm `markets`/`trades` rows appear.
-- **Optional sweep (low priority):** pre-existing mypy errors (~39, incl. `engine/bias.py:94-96`); `TRACKER.md` uppercase casing + stray `**End of tracker.md**` marker; 2 pre-existing `SIM108` nits in `scripts/metrics.py`.
+- **P0 (must):** T-039 — restore real weather-market discovery.
+- **Optional sweep (low priority):** pre-existing mypy errors (~39); `pipeline.py` TC001/F841; `metrics.py` SIM108; `TRACKER.md` casing + stray marker.
 
 ## Context
-- **Last session (Session C, 2026-07-02):** T-036 ✅ — full compose stack validated against real Postgres. Surfaced + fixed 3 cross-driver DB bugs (centralized in `queries._execute`: `?`→`%s` translation adoption in bias/metrics/paper_trade; `row[0]`→dict-safe; literal `%`→`%%` escaping). 404 unit tests. New `scripts/run_once.py`. Evidence in `docs/evidence/t-036-compose-smoke.md`.
-- **Cluster status:** T-026..T-036 all ✅. The Postgres/Docker arc is done.
-- **Refs:** ADR-005, T-038 in `docs/TRACKER.md`, `docs/evidence/t-036-compose-smoke.md` ("Bugs found" #4).
+- **Last session (2026-07-03):** T-038 ✅ — `pipeline.py` method-name fix (`get_weather_markets`→`fetch_weather_markets`); contract regression test; 405 unit tests; verified live (Gamma API 200). Revealed T-039.
+- **Cluster status:** ADR-005 fully done (T-026→T-036 ✅). The Postgres/Docker arc is closed.
+- **Refs:** T-039 in `docs/TRACKER.md`; `src/weather_forecast/fetcher/gamma.py`; `tests/integration/test_gamma_api.py`.
 
 ## Success Criteria for This Session
-- [ ] T-038: pipeline discovers markets; `markets` (and ideally `trades`) rows written on a dry-run cycle.
-- [ ] `docs/TRACKER.md` T-038 → ✅ with evidence.
+- [ ] T-039: either real weather markets discovered (markets/trades rows written) OR seasonal absence documented with dated evidence.
+- [ ] `docs/TRACKER.md` T-039 → ✅ with evidence.
 - [ ] `docs/handoff.md` refreshed (§4).
 
 ## Time Boxing
-- Reproduce + read gamma.py / pipeline.py: 20 min
-- Fix (add/rename method or fix call site): 30–60 min
-- Re-run smoke cycle + verify rows: 20 min
-- Tracker + handoff + commit: 25 min
-- **Total:** ~2 h (≤1 day).
+- Reproduce + read gamma.py / integration test: 20 min
+- Investigate Gamma API (try endpoints/params, check if weather markets exist now): 60–90 min
+- Fix query OR document absence: 30 min
+- Verify cycle + tracker + handoff + commit: 30 min
+- **Total:** ~2.5–3 h (≤1 day).

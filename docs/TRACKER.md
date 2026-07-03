@@ -250,16 +250,28 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 ## T-038 — [bugfix] Gamma client `get_weather_markets` missing
 - Owner: AI Assistant
-- Status: ⚠️ blocked (discovery only; not started) | Dates: discovered 2026-07-02
+- Status: ✅ 100% | Dates: started 2026-07-02, completed 2026-07-03
 - Scope: scope.md § In Scope (market discovery)
 - Design: design.md §3.2 (Fetcher Layer)
 - Acceptance criteria:
-  - `fetcher/gamma.py` exposes the method `pipeline.py` calls (currently `'GammaClient' object has no attribute 'get_weather_markets'`)
-  - One pipeline cycle discovers ≥1 weather market per active city (or documents the empty-market case)
-  - `markets` and `trades` rows populate on a dry-run cycle
-- Evidence: surfaced by T-036 smoke test — `Market discovery failed for {city}: 'GammaClient' object has no attribute 'get_weather_markets'` for all 3 active cities; pipeline completed 0 signals / 0 trades.
+  - ✅ `fetcher/gamma.py` exposes the method `pipeline.py` calls — **fixed**: `pipeline.py:150` now calls the real `fetch_weather_markets()` (was the non-existent `get_weather_markets()`). Verified end-to-end: `docker compose exec bot python scripts/run_once.py` → Gamma API returns `HTTP 200` (`GET https://gamma-api.polymarket.com/markets?tag_slug=weather...`); the `AttributeError` is gone; results are parsed and filtered.
+  - ⚠️ Re-scoped to **T-039** (see below): the method call now succeeds, but the Gamma *query* returns non-weather markets (0/100 mention temperature), so no per-city weather markets are matched. This is a distinct root cause from the method-name bug T-038 was created for.
+- Evidence: `src/weather_forecast/pipeline.py:150` (`get_weather_markets` → `fetch_weather_markets`); regression test `tests/unit/test_pipeline.py::TestGammaMethodContract` (pins the contract: `GammaClient` has `fetch_weather_markets`, not `get_weather_markets`, and pipeline source references the real name — guards against the MagicMock-hides-drift recurrence). 405 unit tests (was 404). Live verification in Docker: Gamma API 200, no AttributeError.
 - Dependencies: None
-- Notes: **Not a Postgres/Docker issue** — a method-name/API mismatch in the Gamma fetcher, pre-existing and independent of the ADR-005 rollout. Surfaced now only because T-036 is the first end-to-end run. Effectively blocks T-020 (live trading) until markets can be discovered. Out of scope for the Docker+Postgres cluster — pick up as its own slice.
+- Notes: **Root cause was test/code drift.** `pipeline.py` called `get_weather_markets()` (wrong) while `GammaClient` implements `fetch_weather_markets()` (right). The unit tests (`test_pipeline.py`) mocked `fetch_weather_markets` (the right name) but used a bare `MagicMock`, which auto-creates any attribute — so the wrong call returned an auto-mock instead of raising, and `_find_relevant_markets`'s try/except swallowed the downstream `list(MagicMock)` `TypeError` into `[]`. Tests passed while the real call failed. The new contract test prevents this class of drift. Fixing T-038 **revealed T-039** (the query-content issue).
+
+## T-039 — [bugfix] Gamma weather-market query returns non-weather markets
+- Owner: AI Assistant
+- Status: ⚠️ blocked (discovery; not started) | Dates: discovered 2026-07-03
+- Scope: scope.md § In Scope (market discovery)
+- Design: design.md §3.2 (Fetcher Layer)
+- Acceptance criteria:
+  - `GammaClient.fetch_weather_markets()` returns markets whose questions are actually weather/temperature markets (currently 0/100 returned markets mention temperature/weather)
+  - One pipeline cycle discovers ≥1 weather market per active city (London/NY/Tokyo), OR the empty-market case is documented with evidence (e.g. weather markets are seasonal and genuinely absent on the queried date)
+  - `markets` and `trades` rows populate on a dry-run cycle (when markets exist)
+- Evidence: discovered while closing T-038. `fetch_weather_markets()` calls `GET https://gamma-api.polymarket.com/markets?tag_slug=weather&active=true&closed=false&limit=100` → returns 200 with 100 markets, but **0/100 mention temperature/degree/weather** (sample: "New Rihanna Album before GTA VI?", "Will Jesus Christ return...", "Will bitcoin hit $1m..."). The `tag_slug=weather` filter appears ineffective; `question=<text>` is also ignored (same generic results). 99/100 parse to `city=None`.
+- Dependencies: None
+- Notes: **Not a code-crash bug — a query/endpoint correctness issue.** Either (a) Polymarket weather markets are seasonal and genuinely absent right now, (b) the `/markets` endpoint needs different params (e.g. a different tag/event slug, or `/events`), or (c) weather markets live under a different `tag_slug`. Investigation needed: read current Polymarket/Gamma API behaviour, find a query that returns temperature markets (or confirm absence with dated evidence). Effectively blocks T-020 (live trading). Independent of the Postgres/Docker cluster.
 
 ---
 
@@ -662,8 +674,8 @@ None currently.
 
 ## Task Numbering
 
-**Current highest number:** T-038
-**Next task:** T-039
+**Current highest number:** T-039
+**Next task:** T-040
 
 ---
 
@@ -687,6 +699,7 @@ None currently.
 | 2026-06-23 | **Session A complete.** T-026, T-027, T-028, T-029, T-030 closed (working tree, pending commit on `feature/postgres-docker`). T-034 and T-035 backfilled to ✅ at `2ac5505`. 400 unit tests pass (baseline held). New files: `db/sqlite_backend.py`, `db/postgres_backend.py`, `migrations/001_initial.postgres.sql`, `migrations/README.md`. Modified: `pyproject.toml`, `db/connection.py`, `db/queries.py`. Stale "415 passing tests" changelog row reconciled to 387. Handoff refreshed. | AI Assistant |
 | 2026-07-02 | **Session B complete.** T-031 and T-032 closed on `feature/postgres-docker` (working tree, pending commit). New files: `Dockerfile` (multi-stage `python:3.12-slim`, non-root uid 1000, 502 MB), `.dockerignore`, `docker-compose.yml` (postgres + bot services, single `.env`, `weather_pgdata` volume). `.env.example` gained `POSTGRES_*` keys. T-031 image-size AC amended <300 MB → <650 MB (operator-approved; scipy/numpy/py-clob-client are load-bearing) — justification in T-031 + ADR-005 addendum. `docker compose config` parses; `docker compose build` succeeds. No Python source changes. Handoff + todo refreshed for Session C (T-036). | AI Assistant |
 | 2026-07-02 | **Session C complete.** T-036 ✅ — all 8 smoke-test ACs pass (build, up, healthy<60s, 6 tables, one cycle writes rows via new `scripts/run_once.py`, `metrics.py` reads back, `down` preserves volume, `down -v` re-bootstraps). **The smoke test surfaced 3 cross-driver bugs** unreachable by the SQLite-only unit suite, all fixed: `engine/bias.py`+`scripts/metrics.py`+`scripts/paper_trade.py` bypassed `queries._execute` (`?` placeholders); `metrics._query_scalar` used `row[0]` (fails on psycopg `dict_row`); `queries._execute` didn't escape literal `%` (pyformat). Fixes centralized in `queries._execute` + 4 regression tests (`TestExecuteDriverTranslation`); 404 unit tests (was 400). Pre-existing **Gamma** bug surfaced (`get_weather_markets` missing) — filed T-038 (unrelated to Postgres). Evidence: `docs/evidence/t-036-compose-smoke.md`. | AI Assistant |
+| 2026-07-03 | **T-038 ✅ + T-039 filed.** T-038 (Gamma `get_weather_markets` AttributeError): fixed — `pipeline.py:150` now calls the real `fetch_weather_markets()`; root cause was test/code drift (bare `MagicMock` hid the wrong method name). Regression test `TestGammaMethodContract` pins the contract (405 unit tests). Verified live in Docker: Gamma API returns 200, no AttributeError. Fixing T-038 **revealed T-039**: the Gamma `tag_slug=weather` query returns 100 markets but 0/100 are weather/temperature (returns generic markets like "Rihanna Album before GTA VI"); `question=` param also ignored. T-039 = query/endpoint correctness (independent root cause). | AI Assistant |
 
 ---
 
