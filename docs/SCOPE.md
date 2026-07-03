@@ -41,6 +41,7 @@ The system fetches multi-model forecasts, applies bias correction against histor
 - **System uptime**: >= 99% during model update windows (00:00, 06:00, 12:00, 18:00 UTC)
 - **API rate limit compliance**: 0 rate-limit violations per week
 - **Order placement latency**: <= 30 seconds from model update fetch to submitted order
+- **Deployment stack readiness**: `docker compose up` reaches a healthy state (both `bot` and `postgres` services report `healthy`) in <60s on a fresh clone with a populated `.env`
 
 ---
 
@@ -54,11 +55,15 @@ The system fetches multi-model forecasts, applies bias correction against histor
 - WebSocket price monitoring for open positions
 - Edge detection engine with configurable threshold
 - Kelly criterion position sizing with fractional multiplier
-- Trade logging database (SQLite or PostgreSQL)
+- Trade logging database — **PostgreSQL via Docker Compose for production deployment; SQLite retained for tests** (see `docs/adrs/adr-005-postgres-deployment.md`)
 - Paper trading / backtesting mode (no real orders)
 - APScheduler or cron-based 6-hour pipeline orchestration
 - Configuration-driven city/market targeting
 - Wallet setup documentation and one-time approval automation
+- Multi-service container orchestration via Docker Compose (`bot` + `postgres` services, single shared `.env`)
+- **Telegram operator interface (T-043)** — aiogram v3 bot, separate compose
+  service (`operator-bot`), chat-id allowlist, dry-run by default;
+  see [ADR-006](adrs/adr-006-telegram-operator-interface.md)
 
 ---
 

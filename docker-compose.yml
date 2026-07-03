@@ -1,0 +1,83 @@
+# docker-compose.yml — production stack for the Weather Forecast Trading Bot.
+# Authority: ADR-005 (docs/adrs/adr-005-postgres-deployment.md).
+#
+# Brings up two services from one shared `.env`:
+#   postgres : postgres:16-alpine, data on named volume `weather_pgdata`,
+#               health via `pg_isready`.
+#   bot      : the multi-stage image from ./Dockerfile, gated on postgres
+#               being healthy, forecast cache bind-mounted, auto-restarts.
+#
+# Quick start (operator):
+#   cp .env.example .env   # then edit POSTGRES_PASSWORD + wallet key
+#   docker compose up -d
+#   docker compose ps                          # both (healthy)
+#   docker compose exec postgres psql -U bot -d weather -c '\dt'
+#
+# Single `.env` strategy (operator decision 2026-06-11): the same file feeds
+# both services. `.env` is excluded from the image by `.dockerignore` and is
+# only ever read at runtime via `env_file`.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # POSTGRES_USER / POSTGRES_PASSWORD / POSTGRES_DB are read from .env.
+      # The official image creates the user + database on first init.
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - weather_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # `$$` escapes the `$` so the container shell expands POSTGRES_*, not compose.
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: weather-forecast:latest
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Override the local-dev sqlite default (`.env.example`) so the containerized
+      # bot talks to the compose postgres service. Creds interpolate from .env.
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    volumes:
+      # Forecast cache survives restarts and is inspectable from the host.
+      # Created as root by Docker if absent; `chown 1000:1000 ./data/forecasts`
+      # on the host if the non-root `app` user should own it.
+      - ./data/forecasts:/app/data/forecasts
+
+  operator-bot:
+    # Telegram operator interface (T-043; see ADR-006). Same image as
+    # `bot`, gated on `OPERATOR__ENABLED=true` in the env. The
+    # `entrypoint` overrides the Dockerfile default to start the
+    # operator bot instead of the 6h pipeline scheduler.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: weather-forecast:latest
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # OPERATOR__ENABLED must be set to "true" in .env to start; the
+      # entrypoint script raises a clear error otherwise. Token and
+      # allowed chat ids are also env-driven.
+    entrypoint: ["python", "scripts/operator_bot.py"]
+
+volumes:
+  weather_pgdata:

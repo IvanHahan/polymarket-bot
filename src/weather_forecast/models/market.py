@@ -96,10 +96,7 @@ class MarketList(BaseModel):
             A new MarketList with matching markets.
         """
         city_lower = city.lower()
-        filtered = [
-            m for m in self.markets
-            if m.city is not None and m.city.lower() == city_lower
-        ]
+        filtered = [m for m in self.markets if m.city is not None and m.city.lower() == city_lower]
         return MarketList(markets=filtered)
 
     def filter_by_bucket_temp(self, temp: float) -> MarketList:
@@ -111,10 +108,7 @@ class MarketList(BaseModel):
         Returns:
             A new MarketList with matching markets.
         """
-        filtered = [
-            m for m in self.markets
-            if m.bucket_temp is not None and m.bucket_temp == temp
-        ]
+        filtered = [m for m in self.markets if m.bucket_temp is not None and m.bucket_temp == temp]
         return MarketList(markets=filtered)
 
     def __len__(self) -> int:
@@ -278,14 +272,25 @@ _KNOWN_CITIES: set[str] = {
 
 # Temperature extraction patterns
 _TEMP_PATTERNS: list[re.Pattern[str]] = [
+    # Polymarket city-temperature markets (real Gamma API format as of 2026-07):
+    # "Will the highest temperature in London be 22°C [or below/above]?"
+    re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s*°\s*[Cc]\b", re.IGNORECASE),
+    # "...be 22 degrees [or below]?"
+    re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s+degrees?\b", re.IGNORECASE),
+    # generic "22°C" (degree sign, with or without a preceding verb)
+    re.compile(r"(-?\d+(?:\.\d+)?)\s*°\s*[Cc]\b", re.IGNORECASE),
     # "will it be 18°C?" or "will it be 18 degrees?"
     re.compile(r"will\s+it\s+be\s+(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?", re.IGNORECASE),
     # "reach 18°C" or "reach 18 degrees"
     re.compile(r"reach\s+(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?", re.IGNORECASE),
     # "above 18°C" or "below 18°C"
-    re.compile(r"(?:above|below|over|under)\s+(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?", re.IGNORECASE),
+    re.compile(
+        r"(?:above|below|over|under)\s+(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?", re.IGNORECASE
+    ),
     # "at least 18°C" or "at most 18°C"
-    re.compile(r"(?:at\s+least|at\s+most)\s+(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?", re.IGNORECASE),
+    re.compile(
+        r"(?:at\s+least|at\s+most)\s+(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?", re.IGNORECASE
+    ),
     # "18°C or higher" or "18°C or lower"
     re.compile(r"(-?\d+(?:\.\d+)?)\s*(?:°[Cc]|degrees?|°)?\s+or\s+(?:higher|lower)", re.IGNORECASE),
     # "temperature of 18°C" or "temp of 18"

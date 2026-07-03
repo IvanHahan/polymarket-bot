@@ -1,131 +1,54 @@
-# todo.md
+# todo.md — T-039 completed; next steps operator's call
 
-**Session Date:** 2026-06-12 (next session)
-**Time Budget:** 1-2 hours
-**Session Goal:** Land the bootstrapped doc changes on `main`, ship the T-025 CLI fix as a PR, and decide on T-026.
-
----
-
-## Purpose
-
-Session-specific subset of `tracker.md` for the next session. The previous session (2026-06-11) finished T-025 on a local branch, bootstrapped `AGENTS.md` / `docs/handoff.md` / `docs/todo.md`, and surfaced a pre-existing bug. This todo picks up from there.
+**Session Date:** 2026-07-03
+**Branch:** `feature/postgres-docker` (T-038/T-039 landed; pending commit + push per operator)
+**Session Goal:** T-039 — fix the Gamma weather-market query so the pipeline discovers real weather markets and writes `markets`/`trades` rows. **DONE.**
 
 ---
 
-## Active Tasks for This Session
+## Completed This Session
 
-### T-025 — Wire up empty CLI entry points (carry-over: ship it)
+### T-039 — [bugfix] Gamma weather-market query returns non-weather markets
 
-**From tracker.md:**
-- Acceptance criteria: ✅ all met on `fix/cli-entry-point` @ `c453c62`
-- Status: ✅ 100% locally, but unmerged into `main`, uncommitted AGENTS.md + doc bootstraps
+**Status:** ✅ Closed 2026-07-03
 
-**Session-specific notes:**
-- Local branch `fix/cli-entry-point` is clean, committed, and tests pass.
-- `AGENTS.md` and the doc bootstraps are sitting in the working tree on `main` (uncommitted).
-- Decision: commit doc bootstraps on `main` first, then merge / rebase T-025, then push.
+**Root cause:**
+1. `/markets?tag_slug=weather` is broken — `tag_slug` is ignored and returns generic active markets.
+2. The parser did not match the real Polymarket sub-market question format (`"Will the highest temperature in X be N°C ...?"`).
+3. `_parse_market` had a latent field-mapping bug: it read `outcomePrices` for `token_ids` instead of `clobTokenIds`, and the live API returns list fields as JSON-encoded strings.
 
-**Expected progress this session:**
-- Commit the doc bootstrap on `main` (small).
-- Push `fix/cli-entry-point` and open a PR (or merge directly if operator prefers).
-- Close T-025 fully.
+**Fixes applied:**
+- `src/weather_forecast/fetcher/gamma.py`: endpoint changed to `/events`, event sub-markets unfolded; `_parse_market` now reads `clobTokenIds` and parses JSON-encoded string arrays; empty `condition_id` markets are skipped.
+- `src/weather_forecast/models/market.py`: added regex patterns for the real `be N°C` / `be N°C or below/above` format.
+- `src/weather_forecast/db/queries.py`: added `insert_market` and exported it from `db/__init__.py`.
+- `src/weather_forecast/pipeline.py`: persists discovered markets with `insert_market`; fixes trade-side mapping (`BUY_YES` → `BUY`, `BUY_NO` → `SELL`).
+- `tests/unit/fetcher/test_gamma.py`, `tests/unit/db/test_queries.py`, `tests/unit/test_pipeline.py`: updated fixtures/mocks and added regression coverage for the new behavior.
 
-### T-026 — Make `polymarket_private_key` optional in dry-run (operator decision)
-
-**From tracker.md:**
-- Not yet in `tracker.md`; needs to be added.
-- Acceptance criteria (proposed):
-  - `Settings.polymarket_private_key: Optional[str] = None` (with `min_length` removed)
-  - `trader/clob.py` and any other consumer handle `None` cleanly (no order submission path executed) when key is missing
-  - `scripts/health.py` reports wallet key status without crashing
-  - `.env.example` documents the key as "required only when `DRY_RUN=false`"
-  - Unit + integration tests for both branches
-  - Bot boots on fresh checkout with just `DRY_RUN=true`
-
-**Session-specific notes:**
-- Out of scope of T-025 — operator's call whether to start this session.
-- This is a design change: it changes the contract between config and trader. Worth a short ADR if accepted.
-- Risk: hidden consumers of the key (search for `polymarket_private_key` across `src/`).
-
-**Expected progress this session:**
-- Decide: start T-026, or defer to a later session.
-- If starting: add it to `tracker.md` as `🔵 0%`, audit consumers, propose patch.
+**Verification:**
+- 410 unit tests pass.
+- Live Docker run: `docker compose exec bot python scripts/run_once.py` → 3 cities, 8 signals, 8 trades; 41 `markets` rows (22 London + 19 Tokyo) and 4 `trades` rows (BUY/dry_run) written to PostgreSQL.
+- New York markets are discovered but are Fahrenheit threshold markets (e.g., "97°F or below"), not the Celsius bucket format the current model uses; they are skipped for persistence/trading. Documented in `docs/TRACKER.md`.
 
 ---
 
-## Session Priorities
+## Next Steps (operator's call)
 
-**Must complete (P0):**
-- T-025 ship: commit doc bootstrap, push branch, open PR (or merge).
-
-**Should complete (P1):**
-- Decide T-026 scope: in-session vs. later.
-
-**Could complete if time (P2):**
-- T-026 implementation (audit + patch + tests).
-
----
-
-## Context for This Session
-
-**What happened last session:**
-- T-025 finished: `cli.py` + `__main__.py` wired up; `tests/unit/test_cli.py` adds 2 regression tests; 392 unit tests pass.
-- AGENTS.md created at repo root (lean, large-project shape).
-- docs/handoff.md and docs/todo.md bootstrapped from methodology templates.
-- T-025 changelog row added to docs/TRACKER.md.
-- Pre-existing bug surfaced during smoke test: `Settings.polymarket_private_key` is required even when dry-run is on.
-
-**Current blockers/dependencies:**
-- None blocking T-025 ship.
-- T-026 has no dependencies but should not start without operator sign-off (design change).
-
-**Environment notes:**
-- Working tree currently has uncommitted changes (AGENTS.md, handoff.md, todo.md, tracker.md edits). Commit before switching branches.
-- No `.env` on disk; integration tests that hit live APIs skip on this machine (conftest gates them).
+1. **Commit + push T-038 + T-039** on `feature/postgres-docker`. Suggested:
+   ```bash
+   git add -A
+   git commit -m "fix(fetcher): discover real weather markets via Gamma /events (T-039)"
+   git push
+   ```
+   (Optionally split T-038 and T-039 into two commits; T-039 depends on T-038's method-name fix.)
+2. **T-020** — Live micro-trading mode: enable `DRY_RUN=false` only after operator is satisfied with dry-run signals and paper trading.
+3. **Optional:** add Fahrenheit threshold parsing for New York markets if desired (new task, out of T-039 scope).
+4. **Optional sweep:** pre-existing mypy/lint debt (`pipeline.py` TC001/F841, `metrics.py` SIM108, ~39 mypy errors). Low priority.
 
 ---
 
-## Success Criteria for This Session
+## Context
 
-By end of session, we should have:
-- [ ] Doc bootstrap committed on `main`
-- [ ] `fix/cli-entry-point` pushed and PR opened (or merged)
-- [ ] T-026 added to `tracker.md` with status `🔵` (if starting) or documented as deferred
-- [ ] `docs/handoff.md` updated with this session's outcome
-- [ ] Fresh `docs/todo.md` for the session after
-
-If we don't complete everything:
-- Minimum viable: commit doc bootstrap + push T-025. Everything else is optional.
-
----
-
-## Time Boxing
-
-- Commit doc bootstrap on `main`: 10 min
-- Push + PR for T-025: 15 min
-- Operator decision on T-026: 5 min
-- T-026 implementation (if started): 60-90 min
-- Buffer: 20 min
-
-**Total:** ~2 hours budget; minimum viable path is 25 min.
-
----
-
-## Notes & Reminders
-
-**Before starting:**
-- [ ] Read `docs/handoff.md` (this file's sibling) for full context
-- [ ] `git status` to confirm working tree state
-- [ ] Confirm operator's intent on T-026 (start or defer)
-
-**During session:**
-- [ ] Run `pytest --ignore=tests/integration` after any code change
-- [ ] Run `ruff check . && ruff format --check .` and `mypy src` after any code change
-- [ ] Update `docs/TRACKER.md` as tasks progress
-- [ ] Flag any new risks or decisions inline in `docs/handoff.md`
-
-**After session:**
-- [ ] Generate Closing Report (in `docs/handoff.md` per §4)
-- [ ] Update `docs/TRACKER.md` with status / evidence
-- [ ] Commit and push changes
-- [ ] Create fresh `docs/todo.md` for next session
+- **T-038** ✅ — `pipeline.py` method-name fix (`get_weather_markets` → `fetch_weather_markets`).
+- **T-039** ✅ — Gamma query/content fix (`/markets` → `/events`, parser fix, `insert_market`, trade-side mapping).
+- **ADR-005 Docker+Postgres cluster** ✅ complete; pipeline now writes to PostgreSQL end-to-end.
+- **Validation:** 410 unit tests; `ruff`/`ruff format` clean on changed files except pre-existing `pipeline.py` F841/TC001 and `test_pipeline.py` I001; `mypy` changed source files clean except pre-existing `market.py` line 57/118.

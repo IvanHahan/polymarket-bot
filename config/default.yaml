@@ -44,3 +44,10 @@ exit:
   price_target_delta: 0.20
   # Hold to resolution if price_target not hit
   hold_to_resolution: true
+
+# Operator interface (Telegram bot, T-043; see ADR-006)
+# Off by default — must be enabled explicitly in the environment.
+operator:
+  enabled: false
+  # telegram_bot_token: <set in .env as OPERATOR__TELEGRAM_BOT_TOKEN>
+  # telegram_allowed_chat_ids: <set in .env as OPERATOR__TELEGRAM_ALLOWED_CHAT_IDS>

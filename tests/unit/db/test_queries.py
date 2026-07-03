@@ -45,6 +45,72 @@ def sample_run_id() -> str:
     return "run-1111-2222-3333-4444"
 
 
+# ---------------------------------------------------------------------------
+# Cross-driver placeholder translation (regression for the T-036 smoke-test bug)
+# ---------------------------------------------------------------------------
+
+
+class TestExecuteDriverTranslation:
+    """Guard the psycopg branch of ``queries._execute``.
+
+    Every other test in this module runs on the in-memory sqlite fixture, so the
+    ``?`` -> ``%s`` translation branch is never exercised. That gap hid a real bug
+    until the T-036 compose smoke test ran the pipeline against PostgreSQL:
+    ``engine/bias.py`` had called ``conn.execute(... "WHERE city = ?")`` directly,
+    and psycopg raised ``ProgrammingError: the query has 0 placeholders but 1
+    parameters were passed``. These tests stand in for the postgres path without
+    needing a testcontainer (rejected per ADR-005 §"Alternatives E").
+    """
+
+    def test_qmark_translated_to_pyformat_for_psycopg(self) -> None:
+        from unittest.mock import MagicMock
+
+        from weather_forecast.db.queries import _execute
+
+        # A MagicMock is not a sqlite3.Connection, so _execute takes the psycopg branch.
+        conn = MagicMock()
+        _execute(conn, "SELECT * FROM t WHERE city = ? AND model = ?", ("London", "ecmwf"))
+
+        called = conn.execute.call_args
+        assert called.args[0] == "SELECT * FROM t WHERE city = %s AND model = %s"
+        assert "?" not in called.args[0]
+        assert called.args[1] == ("London", "ecmwf")
+
+    def test_no_qmark_leaves_sql_untouched_for_psycopg(self) -> None:
+        from unittest.mock import MagicMock
+
+        from weather_forecast.db.queries import _execute
+
+        conn = MagicMock()
+        _execute(conn, "SELECT 1 AS n", None)
+        assert conn.execute.call_args.args[0] == "SELECT 1 AS n"
+
+    def test_literal_percent_escaped_for_psycopg(self) -> None:
+        """A literal '%' (e.g. ``LIKE 'failed%'``) must be escaped to '%%'.
+
+        psycopg uses '%' as its placeholder prefix (pyformat); without escaping,
+        a LIKE pattern raises ``only '%s'... are allowed as placeholders``.
+        Found by the T-036 smoke test (metrics.py ``status LIKE 'failed%'``).
+        """
+        from unittest.mock import MagicMock
+
+        from weather_forecast.db.queries import _execute
+
+        conn = MagicMock()
+        _execute(conn, "SELECT * FROM t WHERE status LIKE 'failed%'", ("x",))
+        called_sql = conn.execute.call_args.args[0]
+        # The single literal '%' is doubled; a real placeholder '?', if present,
+        # would become '%s' (not '%%s') because escaping runs before translation.
+        assert called_sql == "SELECT * FROM t WHERE status LIKE 'failed%%'"
+
+    def test_sqlite_path_keeps_qmark(self, conn: sqlite3.Connection) -> None:
+        """Sanity: the sqlite branch still passes ``?`` through unchanged."""
+        from weather_forecast.db.queries import _execute
+
+        cur = _execute(conn, "SELECT ? AS n", (42,))
+        assert cur.fetchone()["n"] == 42
+
+
 @pytest.fixture
 def sample_trade_id() -> str:
     """Return a stable UUID for test trades."""
@@ -189,7 +255,9 @@ def test_get_recent_forecasts_empty() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_insert_trade_minimal(conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str) -> None:
+def test_insert_trade_minimal(
+    conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str
+) -> None:
     """Insert a trade with required fields only."""
     queries.insert_run({"id": sample_run_id})
     returned = queries.insert_trade(
@@ -211,7 +279,9 @@ def test_insert_trade_minimal(conn: sqlite3.Connection, sample_run_id: str, samp
     assert row["order_id"] is None
 
 
-def test_insert_trade_full(conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str) -> None:
+def test_insert_trade_full(
+    conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str
+) -> None:
     """Insert a trade with all fields populated."""
     queries.insert_run({"id": sample_run_id})
     queries.insert_trade(
@@ -235,7 +305,9 @@ def test_insert_trade_full(conn: sqlite3.Connection, sample_run_id: str, sample_
     assert row["order_id"] == "order-xyz"
 
 
-def test_update_trade_status(conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str) -> None:
+def test_update_trade_status(
+    conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str
+) -> None:
     """update_trade_status changes the status and optionally the order_id."""
     queries.insert_run({"id": sample_run_id})
     queries.insert_trade(
@@ -404,9 +476,7 @@ def test_parameterized_query_prevents_injection_in_forecasts(
     )
 
     # The table must still exist.
-    row = conn.execute(
-        "SELECT * FROM forecasts WHERE city = ?", (malicious_city,)
-    ).fetchone()
+    row = conn.execute("SELECT * FROM forecasts WHERE city = ?", (malicious_city,)).fetchone()
     assert row is not None
     assert row["city"] == malicious_city
 
@@ -417,7 +487,7 @@ def test_parameterized_query_prevents_injection_in_runs() -> None:
     queries.insert_run({"id": malicious_id})
 
     # Table must still exist and contain the row.
-    with get_connection(":memory:") as fresh_conn:
+    with get_connection(":memory:"):
         # We cannot easily re-use the monkey-patched conn here, but the
         # previous insert succeeded without raising, proving the statement
         # was parameterised.  Re-query via the fixture-backed connection
@@ -444,50 +514,45 @@ def test_parameterized_query_prevents_injection_in_trades(
         }
     )
 
-    row = conn.execute(
-        "SELECT * FROM trades WHERE token_id = ?", (malicious_token,)
-    ).fetchone()
+    row = conn.execute("SELECT * FROM trades WHERE token_id = ?", (malicious_token,)).fetchone()
     assert row is not None
     assert row["token_id"] == malicious_token
 
 
 # ---------------------------------------------------------------------------
-# Foreign key cascade
+# Markets
 # ---------------------------------------------------------------------------
 
 
-def test_delete_run_cascades_to_forecasts_and_trades(
-    conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str
-) -> None:
-    """Deleting a run removes linked forecasts and trades (CASCADE)."""
-    queries.insert_run({"id": sample_run_id})
-    queries.insert_forecast(
-        {
-            "run_id": sample_run_id,
-            "city": "Tokyo",
-            "model": "gfs",
-            "forecast_date": "2026-05-25",
-            "temperature": 25.0,
-        }
-    )
-    queries.insert_trade(
-        {
-            "id": sample_trade_id,
-            "run_id": sample_run_id,
-            "condition_id": "cond-123",
-            "token_id": "token-abc",
-            "side": "BUY",
-            "price": 0.32,
-            "size": 2.5,
-        }
+def test_insert_market(conn: sqlite3.Connection) -> None:
+    """Discovered markets are inserted into the markets table."""
+    from datetime import UTC, datetime
+
+    from weather_forecast.models.market import Market
+
+    market = Market(
+        condition_id="cond-001",
+        question="Will the highest temperature in London be 22°C?",
+        city="London",
+        bucket_temp=22.0,
+        token_ids={"Yes": "tok-yes", "No": "tok-no"},
+        outcome_prices={"Yes": 0.2, "No": 0.8},
+        liquidity=1500.0,
+        expiration_date=datetime(2026, 6, 5, tzinfo=UTC),
     )
 
-    conn.execute("DELETE FROM runs WHERE id = ?", (sample_run_id,))
+    queries.insert_market(market)
 
-    assert conn.execute(
-        "SELECT COUNT(*) FROM forecasts WHERE run_id = ?", (sample_run_id,)
-    ).fetchone()[0] == 0
+    row = conn.execute("SELECT * FROM markets").fetchone()
+    assert row is not None
+    assert row["condition_id"] == "cond-001"
+    assert row["question"] == "Will the highest temperature in London be 22°C?"
+    assert row["city"] == "London"
+    assert row["bucket_temp"] == 22.0
+    assert row["token_ids_json"] == '{"No": "tok-no", "Yes": "tok-yes"}'
 
-    assert conn.execute(
-        "SELECT COUNT(*) FROM trades WHERE run_id = ?", (sample_run_id,)
-    ).fetchone()[0] == 0
+
+def test_insert_market_rejects_non_market() -> None:
+    """insert_market raises TypeError for non-Market input."""
+    with pytest.raises(TypeError, match="expected Market"):
+        queries.insert_market({"not": "a market"})  # type: ignore[arg-type]

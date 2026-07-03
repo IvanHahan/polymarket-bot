@@ -71,7 +71,7 @@ Component responsibilities:
 | Blockchain | `py-clob-client` | Latest | Official Polymarket CLOB SDK |
 | Math/Stats | `numpy`, `scipy` | Latest | Probability distributions, ensemble statistics |
 | Scheduling | `APScheduler` | Latest | Cron-like job scheduling with timezone support |
-| Database | `sqlite3` (stdlib) | Built-in | Zero-config for single operator; upgrade path to PostgreSQL |
+| Database | `sqlite3` (stdlib, tests) · `psycopg[binary]>=3.1` (prod) | stdlib / latest | SQLite in-memory for tests (fast, hermetic); PostgreSQL 16 via Docker Compose for production deployment. See ADR-005. |
 | Config | `pydantic-settings` | Latest | Type-safe environment/config management |
 | Testing | `pytest` | Latest | Standard Python testing framework |
 | Lint/Format | `ruff` | Latest | Fast, unified linter and formatter |
@@ -207,9 +207,32 @@ weather-forecast/
 │   │   └── trade.py           # Trade, position models
 │   └── db/
 │       ├── __init__.py
-│       ├── connection.py      # SQLite/PostgreSQL connection
+│       ├── connection.py      # SQLite/PostgreSQL connection (sync)
+│       ├── async_connection.py  # SQLite/PostgreSQL connection (async, T-043)
+│       ├── sqlite_backend.py
+│       ├── sqlite_async_backend.py
+│       ├── postgres_backend.py
+│       ├── postgres_async_backend.py
+│       ├── _sql_translation.py   # Shared qmark->pyformat helper
 │       ├── schema.sql         # Table definitions
-│       └── queries.py         # SQL queries for logging
+│       └── queries.py         # SQL queries for logging (sync)
+│       └── queries_async.py   # Async queries (T-043; 5 queries the operator needs)
+├── operator/                  # UI-agnostic operator service (T-043)
+│   ├── __init__.py
+│   ├── models.py              # Pydantic: PositionView, CloseResult, CloseResults
+│   └── service.py             # OperatorService (async; reads + closes positions)
+├── operator_bot/              # Telegram bot (T-043; aiogram v3)
+│   ├── __init__.py
+│   ├── bot.py                 # Bot + Dispatcher assembly
+│   ├── auth.py                # Chat-id allowlist middleware
+│   ├── callbacks.py           # Typed CallbackData factories
+│   ├── formatting.py          # MarkdownV2 message rendering
+│   ├── keyboards.py           # Inline keyboard builders
+│   └── handlers/
+│       ├── __init__.py
+│       ├── start.py           # /start, /help
+│       ├── positions.py       # /positions + the "list" callback
+│       └── close.py           # Single + batch close, with FSM confirmation
 ├── config/
 │   ├── default.yaml           # Default configuration values
 │   └── cities.yaml            # City coordinates, station mappings
@@ -704,6 +727,28 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 **Alternatives Considered:**
 - **Use py-clob-client for everything**: Gamma/market discovery not covered by this SDK
 - **Implement raw CLOB client**: Too complex, risk of signing bugs
+
+### 8.5 ADR-005: PostgreSQL via Docker Compose for Production Deployment, SQLite Retained for Tests
+
+**Date:** 2026-06-11
+**Status:** Accepted (partially supersedes ADR-002 for production deployment; ADR-002's SQLite choice remains valid for the test environment)
+
+**Summary:** Production deployment moves to PostgreSQL 16 inside a Docker Compose stack; tests continue to use SQLite in-memory. A thin per-driver abstraction in `db/connection.py` dispatches to `sqlite_backend.py` (extracted) or `postgres_backend.py` (new, `psycopg[binary]>=3.1,<4`) by `DATABASE_URL` scheme. Two parallel migration files exist; a `migrations/README.md` documents the rule. No Postgres testcontainers integration test (operator decision 2026-06-11); end-to-end verification via the manual compose smoke test (T-036).
+
+**Full record:** `docs/adrs/adr-005-postgres-deployment.md`
+
+**Related tasks:** T-026 → T-032, T-034, T-035, T-036
+
+### 8.6 ADR-006: Telegram Operator Interface via aiogram (Separate Compose Service)
+
+**Date:** 2026-07-03
+**Status:** Accepted
+
+**Summary:** Operator-only Telegram interface (`aiogram` v3) for listing and manually closing positions, running as a third service (`operator-bot`) in the Docker Compose stack alongside `bot` and `postgres`. Calls into a new UI-agnostic `OperatorService` that uses a new async DB layer in parallel with the existing sync one (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). Authorization is a `chat_id` allowlist; `DRY_RUN` gates order submission exactly like the existing pipeline.
+
+**Full record:** `docs/adrs/adr-006-telegram-operator-interface.md`
+
+**Related tasks:** T-040, T-041, T-042, T-043
 
 ---
 

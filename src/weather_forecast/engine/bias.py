@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime
 
 from weather_forecast.db.connection import get_connection
+from weather_forecast.db.queries import _execute
 from weather_forecast.models.forecast import Forecast, StationData
 
+# ``_execute`` is the DB layer's cross-driver placeholder translator (sqlite ``?``
+# <-> psycopg ``%s``); reused here so the four bias-factor queries below round-trip
+# on PostgreSQL, not just SQLite. Found by the T-036 smoke test: a raw
+# ``conn.execute("... WHERE city = ?")`` raised ``0 placeholders`` on psycopg.
 logger = logging.getLogger(__name__)
 
 # Minimum number of overlapping days needed for a reliable bias estimate.
@@ -120,7 +125,7 @@ def compute_bias(
         bias = sum(overlaps) / sample_size
         # Population std (we have the full overlap period).
         variance = sum((d - bias) ** 2 for d in overlaps) / sample_size
-        std = variance ** 0.5 if variance > 0 else 0.0
+        std = variance**0.5 if variance > 0 else 0.0
 
     return BiasFactor(
         city=forecast.city,
@@ -152,13 +157,10 @@ def apply_bias(
         ValueError: If the city or model_name does not match.
     """
     if forecast.city != bias_factor.city:
-        raise ValueError(
-            f"city mismatch: forecast={forecast.city}, bias={bias_factor.city}"
-        )
+        raise ValueError(f"city mismatch: forecast={forecast.city}, bias={bias_factor.city}")
     if forecast.model_name != bias_factor.model_name:
         raise ValueError(
-            f"model mismatch: forecast={forecast.model_name}, "
-            f"bias={bias_factor.model_name}"
+            f"model mismatch: forecast={forecast.model_name}, bias={bias_factor.model_name}"
         )
 
     corrected_temps = [t + bias_factor.bias for t in forecast.temperatures]
@@ -217,7 +219,8 @@ def store_bias_factor(factor: BiasFactor) -> None:
         factor: The bias factor to persist.
     """
     with get_connection() as conn:
-        conn.execute(
+        _execute(
+            conn,
             """
             INSERT INTO bias_factors
                 (city, model_name, bias, sample_size, std, computed_at)
@@ -250,7 +253,8 @@ def load_bias_factor(city: str, model_name: str) -> BiasFactor | None:
         The latest ``BiasFactor`` or ``None`` if none exists.
     """
     with get_connection() as conn:
-        cursor = conn.execute(
+        cursor = _execute(
+            conn,
             """
             SELECT city, model_name, bias, sample_size, std, computed_at
             FROM bias_factors
@@ -285,7 +289,8 @@ def load_bias_factors_for_city(city: str) -> dict[str, BiasFactor]:
         Mapping from model_name to ``BiasFactor``.
     """
     with get_connection() as conn:
-        cursor = conn.execute(
+        cursor = _execute(
+            conn,
             """
             SELECT city, model_name, bias, sample_size, std, computed_at
             FROM bias_factors
@@ -324,7 +329,8 @@ def delete_bias_factor(city: str, model_name: str) -> None:
         model_name: Weather model name.
     """
     with get_connection() as conn:
-        conn.execute(
+        _execute(
+            conn,
             "DELETE FROM bias_factors WHERE city = ? AND model_name = ?",
             (city, model_name),
         )

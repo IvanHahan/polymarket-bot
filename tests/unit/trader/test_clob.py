@@ -14,6 +14,7 @@ from weather_forecast.models.trade import OrderResult, TradeSignal
 from weather_forecast.trader.clob import (
     ClobClientWrapper,
     OrderValidationError,
+    WalletNotConfiguredError,
 )
 
 
@@ -43,9 +44,30 @@ def live_settings() -> Settings:
 
 
 @pytest.fixture
+def dry_run_no_key_settings() -> Settings:
+    """Return a Settings instance for dry-run mode with no wallet key."""
+    return Settings(
+        polymarket_private_key=None,
+        dry_run=True,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+
+
+@pytest.fixture
+def live_no_key_settings() -> Settings:
+    """Return a Settings instance for live mode with no wallet key (invalid)."""
+    return Settings(
+        polymarket_private_key=None,
+        dry_run=False,
+        _env_file=None,  # type: ignore[call-arg]
+    )
+
+
+@pytest.fixture
 def wrapper(mock_settings: Settings) -> ClobClientWrapper:
     """Return a ClobClientWrapper initialised with dry-run settings."""
-    with patch("weather_forecast.trader.clob.ClobClient"):
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        MockClob.return_value = MagicMock()
         return ClobClientWrapper(mock_settings)
 
 
@@ -54,17 +76,41 @@ def wrapper(mock_settings: Settings) -> ClobClientWrapper:
 # ---------------------------------------------------------------------------
 
 
-def test_init_creates_clob_client(mock_settings: Settings) -> None:
-    """ClobClientWrapper should instantiate py_clob_client.ClobClient."""
+def test_init_creates_clob_client_in_live_mode(live_settings: Settings) -> None:
+    """In live mode ClobClientWrapper should instantiate py_clob_client.ClobClient."""
     with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
-        wrapper = ClobClientWrapper(mock_settings)
+        MockClob.return_value = MagicMock()
+        wrapper = ClobClientWrapper(live_settings)
         MockClob.assert_called_once()
-        assert wrapper._dry_run is True
+        assert wrapper._dry_run is False
 
 
-def test_init_never_logs_private_key(mock_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
+def test_init_skips_sdk_in_dry_run(dry_run_no_key_settings: Settings) -> None:
+    """In dry-run the SDK must not be constructed and no key is required."""
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        wrapper = ClobClientWrapper(dry_run_no_key_settings)
+    MockClob.assert_not_called()
+    assert wrapper._client is None
+    assert wrapper._dry_run is True
+
+
+def test_init_raises_wallet_not_configured_in_live_mode(
+    live_no_key_settings: Settings,
+) -> None:
+    """Live mode without a key must raise WalletNotConfiguredError."""
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        with pytest.raises(WalletNotConfiguredError) as exc_info:
+            ClobClientWrapper(live_no_key_settings)
+    MockClob.assert_not_called()
+    assert "polymarket_private_key" in str(exc_info.value)
+
+
+def test_init_never_logs_private_key(
+    mock_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
     """The private key must never appear in logs."""
-    with patch("weather_forecast.trader.clob.ClobClient"):
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        MockClob.return_value = MagicMock()
         with caplog.at_level("DEBUG"):
             ClobClientWrapper(mock_settings)
     logs = caplog.text
@@ -190,16 +236,16 @@ def test_validation_price_boundary_valid(wrapper: ClobClientWrapper) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_dry_run_does_not_call_post_order(wrapper: ClobClientWrapper) -> None:
-    """In dry-run mode the SDK ``post_order`` must never be invoked."""
-    with patch.object(wrapper._client, "create_order") as mock_create:
-        with patch.object(wrapper._client, "post_order") as mock_post:
-            result = wrapper.place_limit_order("tk", 0.25, 2.0, "BUY_YES")
+def test_dry_run_does_not_instantiate_sdk(mock_settings: Settings) -> None:
+    """In dry-run mode the SDK client is never instantiated and orders are never posted."""
+    with patch("weather_forecast.trader.clob.ClobClient") as MockClob:
+        wrapper = ClobClientWrapper(mock_settings)
+        result = wrapper.place_limit_order("tk", 0.25, 2.0, "BUY_YES")
 
+    MockClob.assert_not_called()
+    assert wrapper._client is None
     assert result.status == "dry_run"
     assert result.order_id == ""
-    mock_create.assert_not_called()
-    mock_post.assert_not_called()
 
 
 def test_live_mode_calls_post_order(live_settings: Settings) -> None:

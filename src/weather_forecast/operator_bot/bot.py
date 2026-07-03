@@ -1,0 +1,189 @@
+"""Telegram bot assembly.
+
+Wires together:
+    - the aiogram ``Bot`` and ``Dispatcher``
+    - the ``OperatorService`` (singletons in dispatcher workflow_data)
+    - the auth middleware (outer)
+    - the routers (start, positions, close)
+    - a top-level error middleware that swallows handler exceptions
+      and replies with a generic message (prevents the bot from
+      crashing on a single bad update)
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from aiogram import BaseMiddleware, Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.dispatcher.event.bases import CancelHandler
+from aiogram.enums import ParseMode
+from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
+
+from weather_forecast.config import Settings  # noqa: TC001  (used at runtime in OperatorBot.__init__)
+from weather_forecast.operator import OperatorService
+from weather_forecast.operator_bot.auth import build_auth_middleware
+from weather_forecast.operator_bot.handlers import (
+    build_close_router,
+    build_positions_router,
+    build_start_router,
+)
+from weather_forecast.trader.clob import ClobClientWrapper  # noqa: TC001  (used at runtime in OperatorBot.__init__)
+
+logger = logging.getLogger(__name__)
+
+
+class ErrorMiddleware(BaseMiddleware):
+    """Catch unhandled exceptions in handlers and reply with a generic message.
+
+    Logs the full traceback at ERROR; sends a one-liner to the user
+    (so internal state isn't leaked). The bot continues running.
+    """
+
+    async def __call__(
+        self,
+        handler: Any,
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        try:
+            return await handler(event, data)
+        except CancelHandler:
+            raise  # let the dispatcher handle cancellation normally
+        except Exception:  # noqa: BLE001
+            logger.exception("Unhandled exception in handler; replying with generic error")
+            # Best-effort reply. We don't know whether the event is a
+            # Message, CallbackQuery, or something else, so we try the
+            # common answer methods.
+            try:
+                if hasattr(event, "answer") and callable(event.answer):
+                    await event.answer("Operation failed: internal error", show_alert=False)
+                elif hasattr(event, "message") and event.message is not None:
+                    await event.message.answer("Operation failed: internal error\\.")
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to send error reply")
+            return None
+
+
+def build_dispatcher(
+    settings: Settings,
+    service: OperatorService,
+) -> Dispatcher:
+    """Build a configured :class:`aiogram.Dispatcher`.
+
+    Wires the service into ``dp.workflow_data`` so handlers can use
+    aiogram's parameter-injection (``service: OperatorService``) to
+    receive it without a global. Registers the auth middleware as
+    outer (so unauth updates are dropped before any router runs) and
+    the error middleware as inner (so any unhandled exception is
+    caught and reported).
+
+    Args:
+        settings: Validated application settings.
+        service: An :class:`OperatorService` instance (constructed
+            by the caller so tests can inject a mock).
+
+    Returns:
+        A configured :class:`Dispatcher` ready for polling.
+    """
+    dp = Dispatcher()
+
+    # Inject the service into the workflow data so handlers can use
+    # ``service: OperatorService`` as a parameter.
+    dp.workflow_data["service"] = service
+
+    # Auth middleware runs first; unauth updates are cancelled before
+    # any router is invoked.
+    dp.message.middleware(build_auth_middleware(settings))
+    dp.callback_query.middleware(build_auth_middleware(settings))
+
+    # Error middleware runs after the handler; unhandled exceptions
+    # are caught and a generic error reply is sent.
+    dp.message.middleware(ErrorMiddleware())
+    dp.callback_query.middleware(ErrorMiddleware())
+
+    # Routers are registered in priority order: start first, then
+    # positions, then close. The order matters only for the matching
+    # priority of commands; aiogram's Command filter resolves
+    # unambiguously regardless of registration order.
+    #
+    # We build *fresh* router instances on every ``build_dispatcher``
+    # call. aiogram raises ``RuntimeError`` if a router is attached
+    # to two dispatchers, so module-level singletons would prevent
+    # the operator-bot service and the test suite from coexisting.
+    dp.include_router(build_start_router())
+    dp.include_router(build_positions_router())
+    dp.include_router(build_close_router())
+
+    return dp
+
+
+class OperatorBot:
+    """High-level wrapper that owns the Bot + Dispatcher lifecycle.
+
+    Usage::
+
+        bot = OperatorBot(settings, clob)
+        await bot.start()    # registers handlers, starts polling
+        # ... bot is running ...
+        await bot.stop()     # graceful shutdown
+
+    The bot is constructed lazily; ``start()`` is the only async
+    entry point. ``stop()`` is idempotent.
+    """
+
+    def __init__(self, settings: Settings, clob: ClobClientWrapper) -> None:
+        self._settings = settings
+        self._clob = clob
+        self._service = OperatorService(settings=settings, clob=clob)
+        self._bot: Bot | None = None
+        self._dispatcher: Dispatcher | None = None
+
+    @property
+    def service(self) -> OperatorService:
+        """The underlying service (exposed for tests)."""
+        return self._service
+
+    async def start(self) -> None:
+        """Construct the Bot, build the dispatcher, and start polling.
+
+        Raises:
+            RuntimeError: If ``settings.operator.telegram_bot_token``
+                is None (the bot can't authenticate).
+        """
+        token = self._settings.operator.telegram_bot_token
+        if not token:
+            raise RuntimeError(
+                "TELEGRAM_BOT_TOKEN is not configured; cannot start the operator bot"
+            )
+        self._bot = Bot(
+            token=token,
+            default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN_V2),
+        )
+        self._dispatcher = build_dispatcher(self._settings, self._service)
+        logger.info("OperatorBot starting polling")
+        # ``dispatch_polling`` is the high-level entry point. The
+        # ``skip_updates`` flag is False: we want to see every message
+        # because the bot is single-operator (no backlog risk).
+        await self._dispatcher.start_polling(self._bot)
+
+    async def stop(self) -> None:
+        """Stop polling and close the bot session.
+
+        Idempotent. Safe to call from a signal handler.
+        """
+        if self._dispatcher is not None:
+            try:
+                await self._dispatcher.stop_polling()
+            except Exception:  # noqa: BLE001
+                logger.exception("Error stopping dispatcher polling")
+        if self._bot is not None:
+            try:
+                await self._bot.session.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("Error closing bot session")
+        logger.info("OperatorBot stopped")
+
+
+__all__ = ["OperatorBot", "build_dispatcher"]

@@ -24,14 +24,20 @@ from weather_forecast.models.market import Market, MarketList, parse_question
 
 @pytest.fixture
 def sample_market_json() -> dict[str, Any]:
-    """Return a single valid weather market from the Gamma API."""
+    """Return a single valid weather market from the Gamma API.
+
+    This matches the shape of a Polymarket event sub-market as of 2026-07:
+    the question is in the real "Will the highest temperature in X be Y°C?"
+    format, and ``clobTokenIds`` is a JSON-encoded string of CLOB token IDs.
+    """
     return {
         "conditionId": "cond-001",
-        "question": "Highest temperature in London on June 5 — will it be 18°C?",
+        "question": "Will the highest temperature in London be 18°C on June 5?",
         "outcomes": ["Yes", "No"],
         "outcomePrices": ["0.18", "0.82"],
+        "clobTokenIds": '["token-yes-001", "token-no-001"]',
         "liquidity": 12500.50,
-        "expirationDate": "2025-06-05T23:59:59Z",
+        "endDate": "2025-06-05T23:59:59Z",
         "active": True,
         "closed": False,
     }
@@ -82,6 +88,20 @@ class TestParseQuestion:
         q = "Highest temperature in New York on June 6 — will it be 22°C?"
         result = parse_question(q)
         assert result.city == "New York"
+
+    def test_extract_polymarket_temperature_format(self) -> None:
+        """Parse the real Polymarket city-temperature bucket format."""
+        q = "Will the highest temperature in London be 22°C or below?"
+        result = parse_question(q)
+        assert result.city == "London"
+        assert result.bucket_temp == 22.0
+
+    def test_extract_polymarket_exact_temperature(self) -> None:
+        """Parse the exact-value form (e.g. 'Will ... be 23°C?')."""
+        q = "Will the highest temperature in London be 23°C on July 3?"
+        result = parse_question(q)
+        assert result.city == "London"
+        assert result.bucket_temp == 23.0
 
     def test_extract_city_tokyo(self) -> None:
         """City 'Tokyo' is extracted from a question."""
@@ -281,6 +301,7 @@ class TestGammaClientParsing:
             "question": "Highest temperature in London on June 5 — will it be 18°C?",
             "outcomes": ["Yes", "No"],
             "outcomePrices": ["0.18", "0.82"],
+            "clobTokenIds": '["tok-yes-001", "tok-no-001"]',
             "liquidity": 12500.50,
             "expirationDate": "2025-06-05T23:59:59Z",
         }
@@ -291,7 +312,21 @@ class TestGammaClientParsing:
         assert market.bucket_temp == 18.0
         assert market.liquidity == 12500.50
         assert market.outcome_prices == {"Yes": 0.18, "No": 0.82}
-        assert market.token_ids == {"Yes": "0.18", "No": "0.82"}
+        assert market.token_ids == {"Yes": "tok-yes-001", "No": "tok-no-001"}
+
+    def test_parse_market_missing_clob_token_ids(self, gamma_client: GammaClient) -> None:
+        """Without clobTokenIds, token_ids is empty but market is still parsed."""
+        raw: dict[str, Any] = {
+            "conditionId": "cond-001",
+            "question": "Highest temperature in London on June 5 — will it be 18°C?",
+            "outcomes": ["Yes", "No"],
+            "outcomePrices": ["0.18", "0.82"],
+            "liquidity": 12500.50,
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        market = gamma_client._parse_market(raw)
+        assert market is not None
+        assert market.token_ids == {}
 
     def test_parse_market_missing_question(self, gamma_client: GammaClient) -> None:
         """Market without question text is skipped."""
@@ -353,6 +388,17 @@ class TestGammaClientParsing:
         assert market is not None
         assert market.liquidity == 1000.0
 
+    def test_parse_market_empty_condition_id(self, gamma_client: GammaClient) -> None:
+        """Market without a condition ID is skipped rather than raising."""
+        raw: dict[str, Any] = {
+            "conditionId": "",
+            "question": "Highest temperature in London — will it be 18°C?",
+            "outcomes": ["Yes", "No"],
+            "liquidity": 1000.0,
+            "expirationDate": "2025-06-05T23:59:59Z",
+        }
+        assert gamma_client._parse_market(raw) is None
+
     def test_parse_market_bad_liquidity(self, gamma_client: GammaClient) -> None:
         """Invalid liquidity falls back to 0.0."""
         raw: dict[str, Any] = {
@@ -385,10 +431,12 @@ class TestGammaClientFetch:
     """Tests for GammaClient.fetch_weather_markets with mocked API."""
 
     @respx.mock
-    def test_fetch_success(self, gamma_client: GammaClient, sample_market_list_json: list[dict[str, Any]]) -> None:
+    def test_fetch_success(
+        self, gamma_client: GammaClient, sample_market_list_json: list[dict[str, Any]]
+    ) -> None:
         """Successful API call returns parsed MarketList."""
-        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=sample_market_list_json)
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": sample_market_list_json}])
         )
 
         result = gamma_client.fetch_weather_markets()
@@ -405,14 +453,20 @@ class TestGammaClientFetch:
         assert result[0].condition_id == "cond-001"
         assert result[0].city == "London"
         assert result[0].bucket_temp == 18.0
+        assert result[0].token_ids == {
+            "Yes": "token-yes-001",
+            "No": "token-no-001",
+        }
         assert result[1].condition_id == "cond-002"
         assert result[1].city == "New York"
 
     @respx.mock
-    def test_fetch_with_custom_limit(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+    def test_fetch_with_custom_limit(
+        self, gamma_client: GammaClient, sample_market_json: dict[str, Any]
+    ) -> None:
         """Custom limit is passed as query parameter."""
-        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=[sample_market_json])
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": [sample_market_json]}])
         )
 
         gamma_client.fetch_weather_markets(limit=50)
@@ -423,7 +477,7 @@ class TestGammaClientFetch:
     @respx.mock
     def test_fetch_api_error(self, gamma_client: GammaClient) -> None:
         """Non-2xx response raises GammaAPIError."""
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
             return_value=httpx.Response(500, text="Internal Server Error")
         )
 
@@ -436,7 +490,7 @@ class TestGammaClientFetch:
     @respx.mock
     def test_fetch_invalid_json(self, gamma_client: GammaClient) -> None:
         """Invalid JSON response raises GammaAPIError."""
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
             return_value=httpx.Response(200, text="not json")
         )
 
@@ -448,7 +502,7 @@ class TestGammaClientFetch:
     @respx.mock
     def test_fetch_non_list_response(self, gamma_client: GammaClient) -> None:
         """Non-list JSON response raises GammaAPIError."""
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
             return_value=httpx.Response(200, json={"error": "bad request"})
         )
 
@@ -460,7 +514,9 @@ class TestGammaClientFetch:
     @respx.mock
     def test_fetch_network_error(self, gamma_client: GammaClient) -> None:
         """Network-level errors raise GammaAPIError."""
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(side_effect=httpx.ConnectError("Connection refused"))
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
+            side_effect=httpx.ConnectError("Connection refused")
+        )
 
         with pytest.raises(GammaAPIError) as exc_info:
             gamma_client.fetch_weather_markets()
@@ -470,8 +526,23 @@ class TestGammaClientFetch:
     @respx.mock
     def test_fetch_skips_non_dict_items(self, gamma_client: GammaClient) -> None:
         """Non-dict items in the response list are skipped."""
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=["not-a-dict", {"conditionId": "c1", "question": "London 18C?", "liquidity": 1000, "expirationDate": "2025-06-05T23:59:59Z"}])
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "markets": [
+                            "not-a-dict",
+                            {
+                                "conditionId": "c1",
+                                "question": "London 18C?",
+                                "liquidity": 1000,
+                                "expirationDate": "2025-06-05T23:59:59Z",
+                            },
+                        ]
+                    }
+                ],
+            )
         )
 
         result = gamma_client.fetch_weather_markets()
@@ -483,10 +554,12 @@ class TestGammaClientCache:
     """Tests for caching behavior."""
 
     @respx.mock
-    def test_cache_hit_avoids_request(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+    def test_cache_hit_avoids_request(
+        self, gamma_client: GammaClient, sample_market_json: dict[str, Any]
+    ) -> None:
         """Second call with cache enabled does not hit the API."""
-        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=[sample_market_json])
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": [sample_market_json]}])
         )
 
         result1 = gamma_client.fetch_weather_markets()
@@ -497,10 +570,12 @@ class TestGammaClientCache:
         assert len(result1) == len(result2)
 
     @respx.mock
-    def test_cache_bypass_with_use_cache_false(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+    def test_cache_bypass_with_use_cache_false(
+        self, gamma_client: GammaClient, sample_market_json: dict[str, Any]
+    ) -> None:
         """use_cache=False forces a fresh API call."""
-        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=[sample_market_json])
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": [sample_market_json]}])
         )
 
         gamma_client.fetch_weather_markets()
@@ -509,10 +584,12 @@ class TestGammaClientCache:
         assert route.call_count == 2
 
     @respx.mock
-    def test_cache_expires_after_ttl(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+    def test_cache_expires_after_ttl(
+        self, gamma_client: GammaClient, sample_market_json: dict[str, Any]
+    ) -> None:
         """Cache expires after TTL and triggers a new request."""
-        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=[sample_market_json])
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": [sample_market_json]}])
         )
 
         # Set a very short TTL for testing
@@ -543,10 +620,12 @@ class TestGammaClientAsync:
     """Tests for async fetch variant."""
 
     @respx.mock
-    async def test_fetch_async_success(self, gamma_client: GammaClient, sample_market_list_json: list[dict[str, Any]]) -> None:
+    async def test_fetch_async_success(
+        self, gamma_client: GammaClient, sample_market_list_json: list[dict[str, Any]]
+    ) -> None:
         """Async fetch returns parsed MarketList."""
-        route = respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=sample_market_list_json)
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": sample_market_list_json}])
         )
 
         result = await gamma_client.fetch_weather_markets_async()
@@ -558,7 +637,7 @@ class TestGammaClientAsync:
     @respx.mock
     async def test_fetch_async_api_error(self, gamma_client: GammaClient) -> None:
         """Async fetch raises GammaAPIError on bad status."""
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
             return_value=httpx.Response(429, text="Rate limited")
         )
 
@@ -608,11 +687,13 @@ class TestGammaClientRateLimit:
     """Tests for rate limiting behavior."""
 
     @respx.mock
-    def test_request_delay_respected(self, gamma_client: GammaClient, sample_market_json: dict[str, Any]) -> None:
+    def test_request_delay_respected(
+        self, gamma_client: GammaClient, sample_market_json: dict[str, Any]
+    ) -> None:
         """Consecutive requests are spaced by request_delay."""
         gamma_client.request_delay = 0.2
-        respx.get(f"{GAMMA_API_BASE}/markets").mock(
-            return_value=httpx.Response(200, json=[sample_market_json])
+        respx.get(f"{GAMMA_API_BASE}/events").mock(
+            return_value=httpx.Response(200, json=[{"markets": [sample_market_json]}])
         )
 
         gamma_client.fetch_weather_markets(use_cache=False)

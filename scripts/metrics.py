@@ -17,13 +17,14 @@ import csv
 import json
 import sys
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, "src")
 
 from weather_forecast.db.connection import get_connection
+from weather_forecast.db.queries import _execute  # cross-driver placeholder translator
 
 
 @dataclass
@@ -47,9 +48,18 @@ class MetricsSummary:
 
 
 def _query_scalar(conn, sql: str, params: tuple = ()) -> Any:
-    """Execute a single-value query and return the result."""
-    row = conn.execute(sql, params).fetchone()
-    return row[0] if row else None
+    """Execute a single-value query and return the result.
+
+    The scalar is the first column of the result. ``sqlite3.Row`` supports
+    integer indexing; psycopg's ``dict_row`` (production) does not, so the
+    first value is taken by key for cross-driver safety.
+    """
+    row = _execute(conn, sql, params).fetchone()
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return next(iter(row.values()))
+    return row[0]
 
 
 def _get_metrics(
@@ -77,60 +87,75 @@ def _get_metrics(
         params.append(end_date.isoformat())
 
     # Pipeline runs
-    pipeline_runs = _query_scalar(
-        conn,
-        f"SELECT COUNT(*) FROM runs WHERE 1=1 {date_filter}",
-        tuple(params),
-    ) or 0
+    pipeline_runs = (
+        _query_scalar(
+            conn,
+            f"SELECT COUNT(*) FROM runs WHERE 1=1 {date_filter}",
+            tuple(params),
+        )
+        or 0
+    )
 
     # Forecasts
-    forecasts = _query_scalar(
-        conn,
-        f"""SELECT COUNT(*) FROM forecasts
+    forecasts = (
+        _query_scalar(
+            conn,
+            f"""SELECT COUNT(*) FROM forecasts
             WHERE run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
-        tuple(params),
-    ) or 0
+            tuple(params),
+        )
+        or 0
+    )
 
     # Trades by status
-    trades_placed = _query_scalar(
-        conn,
-        f"""SELECT COUNT(*) FROM trades
+    trades_placed = (
+        _query_scalar(
+            conn,
+            f"""SELECT COUNT(*) FROM trades
             WHERE run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
-        tuple(params),
-    ) or 0
+            tuple(params),
+        )
+        or 0
+    )
 
-    trades_filled = _query_scalar(
-        conn,
-        f"""SELECT COUNT(*) FROM trades
+    trades_filled = (
+        _query_scalar(
+            conn,
+            f"""SELECT COUNT(*) FROM trades
             WHERE status = 'filled'
             AND run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
-        tuple(params),
-    ) or 0
+            tuple(params),
+        )
+        or 0
+    )
 
-    trades_failed = _query_scalar(
-        conn,
-        f"""SELECT COUNT(*) FROM trades
+    trades_failed = (
+        _query_scalar(
+            conn,
+            f"""SELECT COUNT(*) FROM trades
             WHERE status LIKE 'failed%'
             AND run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
-        tuple(params),
-    ) or 0
+            tuple(params),
+        )
+        or 0
+    )
 
     # Positions
-    open_positions = _query_scalar(
-        conn, "SELECT COUNT(*) FROM positions WHERE status = 'open'"
-    ) or 0
+    open_positions = (
+        _query_scalar(conn, "SELECT COUNT(*) FROM positions WHERE status = 'open'") or 0
+    )
 
-    closed_positions = _query_scalar(
-        conn, "SELECT COUNT(*) FROM positions WHERE status = 'closed'"
-    ) or 0
+    closed_positions = (
+        _query_scalar(conn, "SELECT COUNT(*) FROM positions WHERE status = 'closed'") or 0
+    )
 
     # Edge: average price difference between trades and some baseline
     # (simplified: use trade price as a proxy for "edge captured")
@@ -157,16 +182,19 @@ def _get_metrics(
     """
     wins = _query_scalar(conn, win_query, tuple(params)) or 0
 
-    total_closed = _query_scalar(
-        conn,
-        f"""SELECT COUNT(*) FROM positions p
+    total_closed = (
+        _query_scalar(
+            conn,
+            f"""SELECT COUNT(*) FROM positions p
             JOIN trades t ON p.trade_id = t.id
             WHERE p.status = 'closed'
             AND t.run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
-        tuple(params),
-    ) or 0
+            tuple(params),
+        )
+        or 0
+    )
     win_rate = wins / total_closed if total_closed > 0 else None
 
     # Total PnL (simplified approximation)
@@ -212,7 +240,7 @@ def _get_metrics(
 def _print_table(summary: MetricsSummary) -> None:
     """Print a formatted metrics table to stdout."""
     print(f"\n{'=' * 55}")
-    print(f"Weather Forecast Trading Bot — Metrics Report")
+    print("Weather Forecast Trading Bot — Metrics Report")
     print(f"{'=' * 55}")
     print(f"Period:        {summary.period_start} to {summary.period_end}")
     print(f"{'-' * 55}")

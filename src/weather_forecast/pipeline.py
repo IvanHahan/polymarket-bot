@@ -12,7 +12,6 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import httpx
@@ -89,7 +88,9 @@ async def _fetch_and_correct_forecasts(
         Bias-corrected ensemble forecast, or None on failure.
     """
     logger.info(
-        "[%s] Fetching forecasts for %s", ctx.run_id, city_cfg.name,
+        "[%s] Fetching forecasts for %s",
+        ctx.run_id,
+        city_cfg.name,
     )
 
     try:
@@ -115,7 +116,10 @@ async def _fetch_and_correct_forecasts(
                 corrected[model_name] = apply_bias(forecast, factor)
                 logger.debug(
                     "[%s] Applied bias correction for %s/%s: %.3f°C",
-                    ctx.run_id, city_cfg.name, model_name, factor.bias,
+                    ctx.run_id,
+                    city_cfg.name,
+                    model_name,
+                    factor.bias,
                 )
             else:
                 corrected[model_name] = forecast
@@ -143,14 +147,28 @@ def _find_relevant_markets(
         List of matching markets with sufficient liquidity.
     """
     try:
-        markets = ctx.gamma_client.get_weather_markets()
+        markets = ctx.gamma_client.fetch_weather_markets()
         city_markets = markets.filter_by_city(city_cfg.name)
+        for market in city_markets:
+            if market.bucket_temp is None:
+                continue
+            try:
+                queries.insert_market(market)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[%s] Failed to persist market %s: %s",
+                    ctx.run_id,
+                    market.condition_id[:8],
+                    exc,
+                )
         filtered = city_markets.filter_by_liquidity(ctx.settings.trading.min_liquidity)
         return list(filtered)
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "[%s] Market discovery failed for %s: %s",
-            ctx.run_id, city_cfg.name, exc,
+            ctx.run_id,
+            city_cfg.name,
+            exc,
         )
         return []
 
@@ -175,20 +193,21 @@ def _process_market(
     if market.bucket_temp is None:
         logger.debug(
             "[%s] Skipping market %s: no bucket temperature parsed",
-            ctx.run_id, market.condition_id[:8],
+            ctx.run_id,
+            market.condition_id[:8],
         )
         return False
 
-    target_date = ensemble.model_forecasts[
-        next(iter(ensemble.model_forecasts))
-    ].dates[0]
+    target_date = ensemble.model_forecasts[next(iter(ensemble.model_forecasts))].dates[0]
 
     try:
         ensemble_result = compute_ensemble(ensemble, target_date=target_date)
     except ValueError as exc:
         logger.warning(
             "[%s] Ensemble computation failed for %s: %s",
-            ctx.run_id, city_cfg.name, exc,
+            ctx.run_id,
+            city_cfg.name,
+            exc,
         )
         return False
 
@@ -196,7 +215,9 @@ def _process_market(
     if ensemble_result.confidence == "low":
         logger.info(
             "[%s] Skipping %s: low confidence (std=%.2f)",
-            ctx.run_id, city_cfg.name, ensemble_result.std,
+            ctx.run_id,
+            city_cfg.name,
+            ensemble_result.std,
         )
         return False
 
@@ -212,7 +233,9 @@ def _process_market(
     except ValueError as exc:
         logger.warning(
             "[%s] Bucket mapping failed for %s: %s",
-            ctx.run_id, city_cfg.name, exc,
+            ctx.run_id,
+            city_cfg.name,
+            exc,
         )
         return False
 
@@ -233,7 +256,8 @@ def _process_market(
     if forecast_prob is None:
         logger.debug(
             "[%s] No matching bucket for market temp %.1f",
-            ctx.run_id, market.bucket_temp,
+            ctx.run_id,
+            market.bucket_temp,
         )
         return False
 
@@ -248,7 +272,9 @@ def _process_market(
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[%s] Failed to get market price for %s: %s",
-            ctx.run_id, market.condition_id[:8], exc,
+            ctx.run_id,
+            market.condition_id[:8],
+            exc,
         )
         return False
 
@@ -257,31 +283,43 @@ def _process_market(
     if signal is None:
         logger.debug(
             "[%s] No edge for %s: forecast=%.4f market=%.4f",
-            ctx.run_id, market.condition_id[:8], forecast_prob, market_price,
+            ctx.run_id,
+            market.condition_id[:8],
+            forecast_prob,
+            market_price,
         )
         return False
 
     logger.info(
         "[%s] Edge detected for %s: %s (forecast=%.4f market=%.4f)",
-        ctx.run_id, market.condition_id[:8], signal, forecast_prob, market_price,
+        ctx.run_id,
+        market.condition_id[:8],
+        signal,
+        forecast_prob,
+        market_price,
     )
 
     # Position sizing
     bankroll = ctx.settings.trading.max_daily_exposure  # Use daily limit as proxy bankroll
     pos = size_position_with_exposure(
-        forecast_prob, market_price, bankroll, ctx.exposure_tracker,
+        forecast_prob,
+        market_price,
+        bankroll,
+        ctx.exposure_tracker,
         settings=ctx.settings,
     )
 
     if pos.size <= 0:
         logger.info(
             "[%s] Position sized to zero for %s: %s",
-            ctx.run_id, market.condition_id[:8], pos.reason,
+            ctx.run_id,
+            market.condition_id[:8],
+            pos.reason,
         )
         return True  # Signal found but no position
 
     # Determine side and target price
-    side = str(signal)
+    side = signal.value
     # For BUY_YES, target slightly above market for fill; for BUY_NO, target slightly below
     if side == "BUY_YES":
         target_price = min(market_price + 0.01, 0.99)
@@ -298,7 +336,10 @@ def _process_market(
         )
         logger.info(
             "[%s] Order result for %s: status=%s size=%.2f",
-            ctx.run_id, market.condition_id[:8], result.status, pos.size,
+            ctx.run_id,
+            market.condition_id[:8],
+            result.status,
+            pos.size,
         )
 
         # Record trade in DB
@@ -309,7 +350,7 @@ def _process_market(
                 "run_id": ctx.run_id,
                 "condition_id": market.condition_id,
                 "token_id": yes_token_id,
-                "side": side.replace("BUY_", ""),
+                "side": "BUY" if side == "BUY_YES" else "SELL",
                 "price": target_price,
                 "size": pos.size,
                 "status": result.status,
@@ -320,7 +361,9 @@ def _process_market(
     except Exception as exc:  # noqa: BLE001
         logger.error(
             "[%s] Order placement failed for %s: %s",
-            ctx.run_id, market.condition_id[:8], exc,
+            ctx.run_id,
+            market.condition_id[:8],
+            exc,
         )
         return True  # Signal was found even if order failed
 
@@ -371,7 +414,9 @@ async def run_city_pipeline(
 
     logger.info(
         "[%s] Found %d market(s) for %s",
-        ctx.run_id, len(markets), city_cfg.name,
+        ctx.run_id,
+        len(markets),
+        city_cfg.name,
     )
 
     # Process each market
@@ -383,7 +428,10 @@ async def run_city_pipeline(
 
     logger.info(
         "[%s] Completed pipeline for %s: signals=%d trades=%d",
-        ctx.run_id, city_cfg.name, result.signals_found, result.trades_placed,
+        ctx.run_id,
+        city_cfg.name,
+        result.signals_found,
+        result.trades_placed,
     )
     return result
 
@@ -462,16 +510,19 @@ async def run_pipeline(
     queries.update_run_status(
         run_id,
         "completed" if all_success else "failed",
-        error=None if all_success else "; ".join(
-            f"{r.city}: {r.error}" for r in results if not r.success
-        ),
+        error=None
+        if all_success
+        else "; ".join(f"{r.city}: {r.error}" for r in results if not r.success),
     )
 
     total_signals = sum(r.signals_found for r in results)
     total_trades = sum(r.trades_placed for r in results)
     logger.info(
         "[%s] Pipeline run complete: %d cities, %d signals, %d trades",
-        run_id, len(results), total_signals, total_trades,
+        run_id,
+        len(results),
+        total_signals,
+        total_trades,
     )
 
     return results

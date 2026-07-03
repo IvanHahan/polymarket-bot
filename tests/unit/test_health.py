@@ -23,6 +23,7 @@ from weather_forecast.health import (
     check_clob_api,
     check_database,
     check_open_meteo,
+    check_wallet_key,
     run_all_checks,
 )
 
@@ -30,6 +31,7 @@ from weather_forecast.health import (
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _make_httpx_response(status_code: int = 200) -> MagicMock:
     """Build a minimal mock ``httpx.Response``."""
@@ -54,6 +56,7 @@ def _make_httpx_error_response(status_code: int = 500) -> MagicMock:
 # ---------------------------------------------------------------------------
 # check_database
 # ---------------------------------------------------------------------------
+
 
 class TestCheckDatabase:
     """Tests for :func:`check_database`."""
@@ -106,6 +109,7 @@ class TestCheckDatabase:
 # ---------------------------------------------------------------------------
 # check_open_meteo
 # ---------------------------------------------------------------------------
+
 
 class TestCheckOpenMeteo:
     """Tests for :func:`check_open_meteo`."""
@@ -174,6 +178,7 @@ class TestCheckOpenMeteo:
 # check_clob_api
 # ---------------------------------------------------------------------------
 
+
 class TestCheckClobApi:
     """Tests for :func:`check_clob_api`."""
 
@@ -235,8 +240,71 @@ class TestCheckClobApi:
 
 
 # ---------------------------------------------------------------------------
+# check_wallet_key
+# ---------------------------------------------------------------------------
+
+
+class TestCheckWalletKey:
+    """Tests for :func:`check_wallet_key`."""
+
+    def test_ok_dry_run_no_key(self) -> None:
+        """Dry-run with no key is OK (key is not required)."""
+        mock_settings = MagicMock()
+        mock_settings.polymarket_private_key = None
+        mock_settings.dry_run = True
+        with patch("weather_forecast.config.get_settings", return_value=mock_settings):
+            result = check_wallet_key()
+        assert result.name == "wallet_key"
+        assert result.status == "ok"
+        assert "not configured" in result.detail
+        assert "dry-run" in result.detail
+
+    def test_ok_dry_run_with_key(self) -> None:
+        """Dry-run with a key is OK (no harm)."""
+        mock_settings = MagicMock()
+        mock_settings.polymarket_private_key = "0x" + "ab" * 32
+        mock_settings.dry_run = True
+        with patch("weather_forecast.config.get_settings", return_value=mock_settings):
+            result = check_wallet_key()
+        assert result.status == "ok"
+        assert "configured" in result.detail
+
+    def test_ok_live_with_key(self) -> None:
+        """Live mode with a key is OK."""
+        mock_settings = MagicMock()
+        mock_settings.polymarket_private_key = "0x" + "ab" * 32
+        mock_settings.dry_run = False
+        with patch("weather_forecast.config.get_settings", return_value=mock_settings):
+            result = check_wallet_key()
+        assert result.status == "ok"
+        assert result.detail == "configured"
+
+    def test_fail_live_no_key(self) -> None:
+        """Live mode without a key fails with a clear message."""
+        mock_settings = MagicMock()
+        mock_settings.polymarket_private_key = None
+        mock_settings.dry_run = False
+        with patch("weather_forecast.config.get_settings", return_value=mock_settings):
+            result = check_wallet_key()
+        assert result.status == "fail"
+        assert "not configured" in result.detail
+        assert "DRY_RUN=false" in result.detail
+
+    def test_fail_settings_load_error(self) -> None:
+        """A failure to load Settings is reported as fail with the error."""
+        with patch(
+            "weather_forecast.config.get_settings",
+            side_effect=RuntimeError("env exploded"),
+        ):
+            result = check_wallet_key()
+        assert result.status == "fail"
+        assert "Failed to load settings" in result.detail
+
+
+# ---------------------------------------------------------------------------
 # run_all_checks / overall status computation
 # ---------------------------------------------------------------------------
+
 
 class TestRunAllChecks:
     """Tests for :func:`run_all_checks` and overall status logic."""
@@ -247,11 +315,12 @@ class TestRunAllChecks:
             patch("weather_forecast.health.check_database", return_value=_ok("database")),
             patch("weather_forecast.health.check_open_meteo", return_value=_ok("open_meteo")),
             patch("weather_forecast.health.check_clob_api", return_value=_ok("clob_api")),
+            patch("weather_forecast.health.check_wallet_key", return_value=_ok("wallet_key")),
         ):
             report = run_all_checks()
 
         assert report.overall_status == "ready"
-        assert len(report.checks) == 3
+        assert len(report.checks) == 4
         assert all(c.status == "ok" for c in report.checks)
 
     def test_critical_fail_returns_unhealthy(self) -> None:
@@ -302,6 +371,7 @@ class TestRunAllChecks:
 # HealthReport.to_dict
 # ---------------------------------------------------------------------------
 
+
 class TestHealthReportDict:
     """Tests for :meth:`HealthReport.to_dict`."""
 
@@ -341,6 +411,7 @@ class TestHealthReportDict:
 # ---------------------------------------------------------------------------
 # scripts/health.py entry point
 # ---------------------------------------------------------------------------
+
 
 class TestHealthScript:
     """Tests for the standalone ``scripts/health.py`` script."""
@@ -397,6 +468,7 @@ class TestHealthScript:
 # ---------------------------------------------------------------------------
 # Factory helpers for test data
 # ---------------------------------------------------------------------------
+
 
 def _ok(name: str) -> CheckResult:
     """Return a passing :class:`CheckResult` for *name*."""
