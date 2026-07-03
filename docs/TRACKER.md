@@ -262,16 +262,16 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 ## T-039 — [bugfix] Gamma weather-market query returns non-weather markets
 - Owner: AI Assistant
-- Status: ⚠️ blocked (discovery; not started) | Dates: discovered 2026-07-03
+- Status: ✅ 100% | Dates: started 2026-07-03, completed 2026-07-03
 - Scope: scope.md § In Scope (market discovery)
 - Design: design.md §3.2 (Fetcher Layer)
 - Acceptance criteria:
-  - `GammaClient.fetch_weather_markets()` returns markets whose questions are actually weather/temperature markets (currently 0/100 returned markets mention temperature/weather)
-  - One pipeline cycle discovers ≥1 weather market per active city (London/NY/Tokyo), OR the empty-market case is documented with evidence (e.g. weather markets are seasonal and genuinely absent on the queried date)
-  - `markets` and `trades` rows populate on a dry-run cycle (when markets exist)
-- Evidence: discovered while closing T-038. `fetch_weather_markets()` calls `GET https://gamma-api.polymarket.com/markets?tag_slug=weather&active=true&closed=false&limit=100` → returns 200 with 100 markets, but **0/100 mention temperature/degree/weather** (sample: "New Rihanna Album before GTA VI?", "Will Jesus Christ return...", "Will bitcoin hit $1m..."). The `tag_slug=weather` filter appears ineffective; `question=<text>` is also ignored (same generic results). 99/100 parse to `city=None`.
-- Dependencies: None
-- Notes: **Not a code-crash bug — a query/endpoint correctness issue.** Either (a) Polymarket weather markets are seasonal and genuinely absent right now, (b) the `/markets` endpoint needs different params (e.g. a different tag/event slug, or `/events`), or (c) weather markets live under a different `tag_slug`. Investigation needed: read current Polymarket/Gamma API behaviour, find a query that returns temperature markets (or confirm absence with dated evidence). Effectively blocks T-020 (live trading). Independent of the Postgres/Docker cluster.
+  - ✅ `GammaClient.fetch_weather_markets()` returns markets whose questions are actually weather/temperature markets
+  - ✅ One pipeline cycle discovers weather markets per active city (London/Tokyo) and documents the New York case (Fahrenheit threshold markets not parseable by current Celsius-bucket logic)
+  - ✅ `markets` and `trades` rows populate on a dry-run cycle
+- Evidence: `src/weather_forecast/fetcher/gamma.py` — `WEATHER_MARKETS_ENDPOINT` changed from `/markets` to `/events` (`/markets` ignores `tag_slug`); new `_markets_from_response` helper unfolds event sub-markets; real live query returns ~680 weather markets across ~30 cities. `src/weather_forecast/models/market.py` — new regex patterns for Polymarket's real "Will the highest temperature in X be N°C [or below/above]?" format. `src/weather_forecast/db/queries.py` — new `insert_market`; `src/weather_forecast/pipeline.py` — persists discovered markets and fixes trade side mapping (`BUY_YES` → `BUY`, `BUY_NO` → `SELL`). Live Docker verification: `docker compose exec bot python scripts/run_once.py` → 3 cities, 8 signals, 8 trades, 41 `markets` rows (22 London + 19 Tokyo) and 4 `trades` rows (BUY/dry_run) written to PostgreSQL. New York markets are Fahrenheit "N°F or below/between" threshold markets; they are discovered but skipped for persistence/trading because the current bot model is built around Celsius temperature buckets.
+- Dependencies: T-038
+- Notes: **Root cause was two-fold:** (1) `/markets?tag_slug=weather` is broken — `tag_slug` is ignored and returns generic active markets; the correct endpoint is `/events?tag_slug=weather` which returns weather events whose `markets` array contains the bucket sub-markets. (2) The parser's temperature regex didn't match the real Polymarket sub-market question format ("be N°C"). Additionally, `_parse_market` had a latent bug: it read `outcomePrices` for `token_ids` instead of `clobTokenIds`, and the real API returns `outcomes`/`outcomePrices`/`clobTokenIds` as JSON-encoded strings — all fixed. **Out of scope for T-039:** New York's Fahrenheit markets; a future task can add Fahrenheit→Celsius threshold parsing if the operator wants to trade those.
 
 ---
 

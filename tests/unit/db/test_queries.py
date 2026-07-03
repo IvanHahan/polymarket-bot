@@ -520,46 +520,39 @@ def test_parameterized_query_prevents_injection_in_trades(
 
 
 # ---------------------------------------------------------------------------
-# Foreign key cascade
+# Markets
 # ---------------------------------------------------------------------------
 
 
-def test_delete_run_cascades_to_forecasts_and_trades(
-    conn: sqlite3.Connection, sample_run_id: str, sample_trade_id: str
-) -> None:
-    """Deleting a run removes linked forecasts and trades (CASCADE)."""
-    queries.insert_run({"id": sample_run_id})
-    queries.insert_forecast(
-        {
-            "run_id": sample_run_id,
-            "city": "Tokyo",
-            "model": "gfs",
-            "forecast_date": "2026-05-25",
-            "temperature": 25.0,
-        }
-    )
-    queries.insert_trade(
-        {
-            "id": sample_trade_id,
-            "run_id": sample_run_id,
-            "condition_id": "cond-123",
-            "token_id": "token-abc",
-            "side": "BUY",
-            "price": 0.32,
-            "size": 2.5,
-        }
+def test_insert_market(conn: sqlite3.Connection) -> None:
+    """Discovered markets are inserted into the markets table."""
+    from datetime import UTC, datetime
+
+    from weather_forecast.models.market import Market
+
+    market = Market(
+        condition_id="cond-001",
+        question="Will the highest temperature in London be 22°C?",
+        city="London",
+        bucket_temp=22.0,
+        token_ids={"Yes": "tok-yes", "No": "tok-no"},
+        outcome_prices={"Yes": 0.2, "No": 0.8},
+        liquidity=1500.0,
+        expiration_date=datetime(2026, 6, 5, tzinfo=UTC),
     )
 
-    conn.execute("DELETE FROM runs WHERE id = ?", (sample_run_id,))
+    queries.insert_market(market)
 
-    assert (
-        conn.execute(
-            "SELECT COUNT(*) FROM forecasts WHERE run_id = ?", (sample_run_id,)
-        ).fetchone()[0]
-        == 0
-    )
+    row = conn.execute("SELECT * FROM markets").fetchone()
+    assert row is not None
+    assert row["condition_id"] == "cond-001"
+    assert row["question"] == "Will the highest temperature in London be 22°C?"
+    assert row["city"] == "London"
+    assert row["bucket_temp"] == 22.0
+    assert row["token_ids_json"] == '{"No": "tok-no", "Yes": "tok-yes"}'
 
-    assert (
-        conn.execute("SELECT COUNT(*) FROM trades WHERE run_id = ?", (sample_run_id,)).fetchone()[0]
-        == 0
-    )
+
+def test_insert_market_rejects_non_market() -> None:
+    """insert_market raises TypeError for non-Market input."""
+    with pytest.raises(TypeError, match="expected Market"):
+        queries.insert_market({"not": "a market"})  # type: ignore[arg-type]

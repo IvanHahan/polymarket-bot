@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 import pytest
-
+from weather_forecast.models.market import MarketList
 from weather_forecast.pipeline import (
     PipelineContext,
     PipelineResult,
@@ -155,9 +155,15 @@ class TestRunCityPipeline:
             "weather_forecast.pipeline.queries.insert_forecast",
             lambda f: None,
         )
+        inserted_markets = []
+        monkeypatch.setattr(
+            "weather_forecast.pipeline.queries.insert_market",
+            lambda m: inserted_markets.append(m),
+        )
+        inserted_trades = []
         monkeypatch.setattr(
             "weather_forecast.pipeline.queries.insert_trade",
-            lambda t: None,
+            lambda t: inserted_trades.append(t),
         )
 
         clob_mock = MagicMock()
@@ -171,14 +177,7 @@ class TestRunCityPipeline:
         )
 
         gamma_mock = MagicMock()
-        gamma_mock.fetch_weather_markets.return_value = SimpleNamespace(
-            filter_by_city=lambda c: SimpleNamespace(
-                filter_by_liquidity=lambda m: SimpleNamespace(
-                    __iter__=lambda s: iter([mock_market]),
-                    __len__=lambda s: 1,
-                ),
-            ),
-        )
+        gamma_mock.fetch_weather_markets.return_value = MarketList(markets=[mock_market])
 
         from weather_forecast.trader.sizing import DailyExposureTracker
 
@@ -195,6 +194,10 @@ class TestRunCityPipeline:
 
         assert result.city == "London"
         assert result.success is True
+        assert len(inserted_markets) == 1
+        assert inserted_markets[0].condition_id == "cond-123"
+        assert len(inserted_trades) == 1
+        assert inserted_trades[0]["side"] == "BUY"
 
     @pytest.mark.asyncio
     async def test_pipeline_fetch_failure(self, mock_settings, mock_city_config, monkeypatch):
@@ -241,14 +244,7 @@ class TestRunCityPipeline:
         )
 
         gamma_mock = MagicMock()
-        gamma_mock.fetch_weather_markets.return_value = SimpleNamespace(
-            filter_by_city=lambda c: SimpleNamespace(
-                filter_by_liquidity=lambda m: SimpleNamespace(
-                    __iter__=lambda s: iter([]),
-                    __len__=lambda s: 0,
-                ),
-            ),
-        )
+        gamma_mock.fetch_weather_markets.return_value = MarketList(markets=[])
 
         from weather_forecast.trader.sizing import DailyExposureTracker
 

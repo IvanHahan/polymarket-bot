@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -10,7 +11,7 @@ import httpx
 from weather_forecast.models.market import Market, MarketList, parse_question
 
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
-WEATHER_MARKETS_ENDPOINT = "/markets"
+WEATHER_MARKETS_ENDPOINT = "/events"
 DEFAULT_LIMIT = 100
 REQUEST_DELAY_SECONDS = 0.5  # Polite delay between requests
 CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
@@ -108,26 +109,34 @@ class GammaClient:
 
         parsed = parse_question(question, self._known_cities)
 
-        # Extract token IDs from outcomes
+        def _as_list(value: Any) -> list[Any]:
+            """Coerce a JSON-encoded string or native list into a list."""
+            if isinstance(value, list):
+                return value
+            if isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except (ValueError, TypeError):
+                    return []
+                return parsed if isinstance(parsed, list) else []
+            return []
+
+        outcomes = _as_list(raw.get("outcomes", []))
+        prices = _as_list(raw.get("outcomePrices", []))
+        token_id_list = _as_list(raw.get("clobTokenIds"))
+
         token_ids: dict[str, str] = {}
-        outcomes = raw.get("outcomes", [])
-        outcome_ids = raw.get("outcomePrices", [])
+        for outcome, token_id in zip(outcomes, token_id_list):
+            if isinstance(outcome, str) and isinstance(token_id, str):
+                token_ids[outcome] = token_id
 
-        if isinstance(outcomes, list) and isinstance(outcome_ids, list):
-            for outcome, token_id in zip(outcomes, outcome_ids):
-                if isinstance(outcome, str) and isinstance(token_id, str):
-                    token_ids[outcome] = token_id
-
-        # Extract outcome prices
         outcome_prices: dict[str, float] = {}
-        prices = raw.get("outcomePrices", [])
-        if isinstance(prices, list) and isinstance(outcomes, list):
-            for outcome, price in zip(outcomes, prices):
-                if isinstance(outcome, str):
-                    try:
-                        outcome_prices[outcome] = float(price)
-                    except (ValueError, TypeError):
-                        continue
+        for outcome, price in zip(outcomes, prices):
+            if isinstance(outcome, str):
+                try:
+                    outcome_prices[outcome] = float(price)
+                except (ValueError, TypeError):
+                    continue
 
         # Parse liquidity
         liquidity = 0.0
@@ -137,22 +146,24 @@ class GammaClient:
         except (ValueError, TypeError):
             liquidity = 0.0
 
+        condition_id = str(raw.get("conditionId", raw.get("condition_id", "")))
+        if not condition_id or not question:
+            return None
+
         # Parse expiration date
         exp_raw = raw.get("expirationDate", raw.get("endDate"))
         if not exp_raw:
             return None
 
         try:
-            expiration_date = datetime.fromisoformat(
-                str(exp_raw).replace("Z", "+00:00")
-            )
+            expiration_date = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
             if expiration_date.tzinfo is None:
                 expiration_date = expiration_date.replace(tzinfo=UTC)
         except (ValueError, TypeError):
             return None
 
         return Market(
-            condition_id=str(raw.get("conditionId", raw.get("condition_id", ""))),
+            condition_id=condition_id,
             question=question,
             city=parsed.city,
             bucket_temp=parsed.bucket_temp,
@@ -162,6 +173,31 @@ class GammaClient:
             expiration_date=expiration_date,
         )
 
+    def _markets_from_response(self, raw_json: Any) -> list[Market]:
+        """Unfold the Gamma ``/events`` response into a flat list of markets.
+
+        The Gamma ``/markets`` endpoint ignores ``tag_slug`` and returns
+        generic active markets. The ``/events`` endpoint returns weather events
+        (e.g. "Highest temperature in London on July 3?"), each containing a
+        ``markets`` list of bucket sub-markets ("Will it be 22°C?", etc.).
+        This helper walks those events and parses the sub-markets.
+        """
+        if not isinstance(raw_json, list):
+            msg = f"Expected list of events, got {type(raw_json).__name__}"
+            raise GammaAPIError(msg)
+
+        markets: list[Market] = []
+        for event in raw_json:
+            if not isinstance(event, dict):
+                continue
+            for raw_market in event.get("markets") or []:
+                if not isinstance(raw_market, dict):
+                    continue
+                market = self._parse_market(raw_market)
+                if market is not None:
+                    markets.append(market)
+        return markets
+
     def fetch_weather_markets(
         self,
         limit: int = DEFAULT_LIMIT,
@@ -169,8 +205,9 @@ class GammaClient:
     ) -> MarketList:
         """Fetch active weather markets from the Gamma API.
 
-        Makes a synchronous HTTP GET request to the Gamma API markets endpoint,
-        parses the response into Market objects, and filters by liquidity.
+        Makes a synchronous HTTP GET request to the Gamma ``/events`` endpoint
+        (``/markets`` ignores ``tag_slug`` and returns generic active markets),
+        parses the event sub-markets into Market objects, and filters by liquidity.
 
         Args:
             limit: Maximum number of markets to fetch.
@@ -197,9 +234,7 @@ class GammaClient:
             raise GammaAPIError(msg) from exc
 
         if response.status_code != 200:
-            msg = (
-                f"Gamma API returned {response.status_code}: {response.text[:200]}"
-            )
+            msg = f"Gamma API returned {response.status_code}: {response.text[:200]}"
             raise GammaAPIError(msg, status_code=response.status_code)
 
         try:
@@ -212,13 +247,7 @@ class GammaClient:
             msg = f"Expected list of markets, got {type(raw_markets).__name__}"
             raise GammaAPIError(msg)
 
-        markets: list[Market] = []
-        for raw in raw_markets:
-            if not isinstance(raw, dict):
-                continue
-            market = self._parse_market(raw)
-            if market is not None:
-                markets.append(market)
+        markets = self._markets_from_response(raw_markets)
 
         market_list = MarketList(markets=markets)
         filtered = market_list.filter_by_liquidity(self.min_liquidity)
@@ -236,15 +265,8 @@ class GammaClient:
     ) -> MarketList:
         """Async variant of fetch_weather_markets.
 
-        Args:
-            limit: Maximum number of markets to fetch.
-            use_cache: If True, return cached results when available.
-
-        Returns:
-            A MarketList of parsed and filtered markets.
-
-        Raises:
-            GammaAPIError: If the API returns a non-2xx status or invalid JSON.
+        Fetches from the Gamma ``/events`` endpoint and returns parsed,
+        liquidity-filtered event sub-markets.
         """
         if use_cache and self._is_cache_valid() and self._cache is not None:
             return self._cache
@@ -265,10 +287,7 @@ class GammaClient:
                 raise GammaAPIError(msg) from exc
 
             if response.status_code != 200:
-                msg = (
-                    f"Gamma API returned {response.status_code}: "
-                    f"{response.text[:200]}"
-                )
+                msg = f"Gamma API returned {response.status_code}: {response.text[:200]}"
                 raise GammaAPIError(msg, status_code=response.status_code)
 
             try:
@@ -278,18 +297,10 @@ class GammaClient:
                 raise GammaAPIError(msg) from exc
 
             if not isinstance(raw_markets, list):
-                msg = (
-                    f"Expected list of markets, got {type(raw_markets).__name__}"
-                )
+                msg = f"Expected list of markets, got {type(raw_markets).__name__}"
                 raise GammaAPIError(msg)
 
-            markets: list[Market] = []
-            for raw in raw_markets:
-                if not isinstance(raw, dict):
-                    continue
-                market = self._parse_market(raw)
-                if market is not None:
-                    markets.append(market)
+            markets = self._markets_from_response(raw_markets)
 
             market_list = MarketList(markets=markets)
             filtered = market_list.filter_by_liquidity(self.min_liquidity)

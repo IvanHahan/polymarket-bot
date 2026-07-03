@@ -33,8 +33,12 @@ unit suite exercises the sqlite path only by design (per ADR-005
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from weather_forecast.models.market import Market
 
 from weather_forecast.db.connection import get_connection
 
@@ -212,8 +216,39 @@ def insert_forecast(forecast: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Trades
+# Markets
 # ---------------------------------------------------------------------------
+
+
+def insert_market(market: Market) -> None:
+    """Insert a discovered Polymarket market into the ``markets`` table.
+
+    Args:
+        market: A populated Market model from the Gamma fetcher.
+    """
+    from weather_forecast.models.market import Market as MarketModel
+
+    if not isinstance(market, MarketModel):
+        msg = f"insert_market expected Market, got {type(market).__name__}"
+        raise TypeError(msg)
+
+    token_ids_json = json.dumps(market.token_ids, sort_keys=True)
+
+    with get_connection() as conn:
+        _execute(
+            conn,
+            """
+            INSERT INTO markets (condition_id, question, city, bucket_temp, token_ids_json)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                market.condition_id,
+                market.question,
+                market.city or "",
+                market.bucket_temp,
+                token_ids_json,
+            ),
+        )
 
 
 def insert_trade(trade: dict[str, Any]) -> str:

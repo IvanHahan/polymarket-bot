@@ -149,6 +149,18 @@ def _find_relevant_markets(
     try:
         markets = ctx.gamma_client.fetch_weather_markets()
         city_markets = markets.filter_by_city(city_cfg.name)
+        for market in city_markets:
+            if market.bucket_temp is None:
+                continue
+            try:
+                queries.insert_market(market)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[%s] Failed to persist market %s: %s",
+                    ctx.run_id,
+                    market.condition_id[:8],
+                    exc,
+                )
         filtered = city_markets.filter_by_liquidity(ctx.settings.trading.min_liquidity)
         return list(filtered)
     except Exception as exc:  # noqa: BLE001
@@ -307,7 +319,7 @@ def _process_market(
         return True  # Signal found but no position
 
     # Determine side and target price
-    side = str(signal)
+    side = signal.value
     # For BUY_YES, target slightly above market for fill; for BUY_NO, target slightly below
     if side == "BUY_YES":
         target_price = min(market_price + 0.01, 0.99)
@@ -338,7 +350,7 @@ def _process_market(
                 "run_id": ctx.run_id,
                 "condition_id": market.condition_id,
                 "token_id": yes_token_id,
-                "side": side.replace("BUY_", ""),
+                "side": "BUY" if side == "BUY_YES" else "SELL",
                 "price": target_price,
                 "size": pos.size,
                 "status": result.status,

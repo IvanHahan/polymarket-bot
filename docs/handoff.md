@@ -4,35 +4,59 @@
 > `docs/TRACKER.md`; decisions live in ADRs / `docs/DESIGN.md` / module docstrings.
 
 ## Context Snapshot
-- **ADR-005 Docker+Postgres cluster is fully complete and validated** (T-026→T-036, all ✅). The bot writes to real PostgreSQL end-to-end. T-036 also surfaced + fixed 3 cross-driver DB bugs.
-- **T-038 (Gamma `get_weather_markets` AttributeError) is fixed and verified** — `pipeline.py:150` now calls the real `fetch_weather_markets()`; Gamma API returns HTTP 200 live in Docker. Root cause was test/code drift hidden by a bare `MagicMock`. New contract test (`TestGammaMethodContract`) prevents recurrence. 405 unit tests.
-- **Fixing T-038 revealed T-039** — a distinct, deeper issue: the Gamma `tag_slug=weather` query returns 100 markets but **0/100 are weather/temperature** markets (returns generic markets). The method call works; the *discovery query* doesn't retrieve weather markets. This is the new blocker for real market/trade rows (and T-020 live trading).
-- **Nothing committed this session yet** — 2 source/test files + 3 docs are uncommitted. Branch clean at `40284eb` (Session C), up to date with origin. Docker stack still up (healthy).
+- **ADR-005 Docker+Postgres cluster is fully complete and validated** (T-026→T-036, all ✅). The bot writes to real PostgreSQL end-to-end.
+- **T-038 (Gamma `get_weather_markets` AttributeError) is fixed and verified** — `pipeline.py` now calls the real `fetch_weather_markets()`. Root cause was test/code drift hidden by a bare `MagicMock`.
+- **T-039 (Gamma weather-market query) is fixed and verified** — `GammaClient` now queries the correct `/events?tag_slug=weather` endpoint and parses the real Polymarket sub-market format (`"Will the highest temperature in X be N°C ...?"`). The pipeline discovers real weather markets, persists them to the `markets` table, and writes dry-run `trades` rows to PostgreSQL.
+- **Latent bugs fixed as part of T-039's verification**:
+  - `_parse_market` read `outcomePrices` for `token_ids` instead of `clobTokenIds`.
+  - The live API returns `outcomes`, `outcomePrices`, and `clobTokenIds` as JSON-encoded strings; `_parse_market` now coerces them.
+  - `pipeline.py` passed `str(signal)` to the trader, but `SignalDirection(str, Enum)`'s `__str__` returns `"SignalDirection.BUY_YES"`, not `"BUY_YES"`. Changed to `signal.value` and fixed the trade-record side mapping (`YES`/`NO` → `BUY`/`SELL`).
+  - The `markets` table had no writer; added `queries.insert_market` and called it from the pipeline.
+- **New York caveat:** markets are discovered, but they are Fahrenheit threshold markets (e.g., "97°F or below") rather than the Celsius buckets the current model expects. They are skipped for persistence/trading; a future task can add Fahrenheit support if desired.
+- **Nothing committed this session** — source/test/doc changes are uncommitted. Branch clean at `40284eb` (Session C), up to date with origin. Docker stack still up (healthy).
 
 ## Active Task(s)
-- **T-039** — [bugfix] Gamma weather-market query returns non-weather markets. ⚠️ discovered, not started. The pipeline now calls the API correctly but gets non-weather results. Needs investigation of the correct Gamma endpoint/params (or confirmation that weather markets are seasonally absent). Blocks T-020 (live trading).
+- None currently in progress. T-039 is closed; next planned task is T-020 (live micro-trading) pending operator approval and paper-trading validation.
 
 ## Changes Since Last Session
-- `src/weather_forecast/pipeline.py:150` — `get_weather_markets()` → `fetch_weather_markets()` (one-line fix; aligns pipeline with the real `GammaClient` method and the existing test mocks). Also dropped pre-existing unused imports (`UTC`, `datetime`) via `ruff --fix`.
-- `tests/unit/test_pipeline.py` — new `TestGammaMethodContract` class: asserts `GammaClient` has `fetch_weather_markets` (not `get_weather_markets`) and that pipeline source references the real name. Guards against the MagicMock-hides-drift recurrence. Pre-existing import-sort/unused-import fixed via `ruff --fix`.
-- `docs/TRACKER.md` — T-038 → ✅ (refined AC: method-name bug fixed; AC 2/3 re-scoped to T-039); new T-039 with precise diagnosis; task numbering T-039/T-040; changelog.
-- `docs/handoff.md` + `docs/todo.md` — this refresh.
+- `src/weather_forecast/fetcher/gamma.py`:
+  - `WEATHER_MARKETS_ENDPOINT` changed from `/markets` to `/events` (the `/markets` endpoint ignores `tag_slug`).
+  - Added `_markets_from_response()` to unfold weather events into their sub-markets.
+  - Updated `_parse_market()` to read `clobTokenIds` for token IDs, parse JSON-encoded string lists, and skip markets with empty `condition_id`.
+- `src/weather_forecast/models/market.py`:
+  - Added regex patterns for Polymarket's real temperature-bucket format: `"be N°C"`, `"be N°C or below"`, `"be N°C or above"`.
+- `src/weather_forecast/db/queries.py`:
+  - Added `insert_market()` to persist discovered markets.
+  - Imported `json` and `Market` (under `TYPE_CHECKING`).
+- `src/weather_forecast/db/__init__.py`:
+  - Exported `insert_market`.
+- `src/weather_forecast/pipeline.py`:
+  - Calls `queries.insert_market()` for each discovered city market (with `bucket_temp` not `None`).
+  - Fixed trade-side mapping: `BUY_YES` → `"BUY"`, `BUY_NO` → `"SELL"` (was `"YES"`/`"NO"`, violating the DB check constraint).
+- `tests/unit/fetcher/test_gamma.py`:
+  - Updated fixtures and mocks to the `/events` response shape and the real question format.
+  - Added tests for `parse_question` on the real Polymarket format, clobTokenIds parsing, and empty condition_id handling.
+- `tests/unit/db/test_queries.py`:
+  - Added `test_insert_market` and `test_insert_market_rejects_non_market`.
+- `tests/unit/test_pipeline.py`:
+  - Updated mocks to use real `MarketList` instead of non-iterable `SimpleNamespace` fakes.
+  - Added assertions that `insert_market` and `insert_trade` are called with the correct side (`"BUY"`).
 
 ## Validation & Evidence
-- `pytest --ignore=tests/integration` → **405 passed** (+1 `TestGammaMethodContract`; the existing pipeline tests now actually exercise the market path instead of silently falling through to empty-markets).
-- `ruff check` / `ruff format` clean on changed files (2 pre-existing unsafe-fix items in `pipeline.py` excepted — TC001 `Market`→TYPE_CHECKING, F841 dead `prob_key`; documented debt, not introduced here).
-- `mypy src/weather_forecast/pipeline.py` → clean.
-- **Live verification (Docker):** `docker compose exec bot python scripts/run_once.py` → Gamma API `GET .../markets?tag_slug=weather... HTTP 200`; no `AttributeError`; pipeline completes ("3 cities, 0 signals, 0 trades"). The 0-trade outcome is now due to T-039 (query content), not the method call.
+- `pytest --ignore=tests/integration` → **410 passed** (+5 over T-038 baseline: `insert_market`, `empty condition_id`, two `parse_question` format tests, pipeline market/trade assertions).
+- `ruff check` / `ruff format` clean on changed files; pre-existing debt left documented: `pipeline.py` F841 (`prob_key`) and TC001; `test_pipeline.py` I001 (import block split by `os.environ` assignment, pre-existing pattern).
+- `mypy` on changed source files: only pre-existing `market.py:57` (no-any-return) and `market.py:118` (no-untyped-def) remain; no new errors introduced by these changes.
+- **Live verification (Docker):** `docker compose exec bot python scripts/run_once.py` → Gamma API `GET .../events?tag_slug=weather... HTTP 200`; pipeline completes ("3 cities, 8 signals, 8 trades"); PostgreSQL contains 41 `markets` rows (22 London + 19 Tokyo) and 4 `trades` rows (BUY/dry_run).
 - **No commit made this session** — operator's call.
 - External sync: N/A (no `## Jira` block).
 
 ## Risks & Unknowns
-- **T-039 blocks real trading value.** Until weather markets are actually discoverable, every cycle yields forecasts but 0 markets/trades. The pipeline is now *correct* (no crashes); the gap is purely "does the Gamma query return weather markets, and do they exist right now?" — owner: AI Assistant — review: next slice.
-- **Session work is uncommitted** — 2 source/test files + 3 docs live only locally. — owner: operator — review: at commit time.
-- **Pre-existing tooling drift (unchanged):** ~39 mypy errors; `pipeline.py` TC001/F841; `metrics.py` SIM108; `TRACKER.md` casing + stray `**End of tracker.md**` marker. — owner: AI Assistant — review: next sweep.
+- **Session work is uncommitted** — 4 source + 3 test + 3 docs files live only locally. — owner: operator — review: at commit time.
+- **New York markets are Fahrenheit thresholds** and not currently traded. If the operator wants to trade them, a new task is needed to parse °F ranges and convert them to the model's Celsius bucket semantics. — owner: AI Assistant — review: next planning.
+- **Pre-existing tooling drift (unchanged):** ~39 mypy errors; `pipeline.py` F841/TC001; `metrics.py` SIM108; `TRACKER.md` casing + stray marker. — owner: AI Assistant — review: next sweep.
 - **Docker stack left running** (healthy). — owner: operator — review: `docker compose down` when done.
 
 ## Next Steps
-1. **Commit T-038** (operator's call). Suggested: `git add src/weather_forecast/pipeline.py tests/unit/test_pipeline.py docs/` then `git commit -m "fix(fetcher): call correct Gamma method name (T-038)"` and `git push`. ~5 min.
-2. **T-039** — investigate the Gamma query: read current Polymarket/Gamma API behaviour; find a query (endpoint/params/tag) that returns temperature markets, or confirm seasonal absence with dated evidence. ~1–3 h, its own slice.
+1. **Commit T-038 + T-039** (operator's call). Suggested single commit: `git add -A && git commit -m "fix(fetcher): discover real weather markets via Gamma /events (T-039)"` and `git push`. Optionally split into a T-038 commit and a T-039 commit on `feature/postgres-docker`.
+2. **T-020 — Live micro-trading mode** once the operator is satisfied with dry-run signals and paper-trading results. Requires `DRY_RUN=false` and a funded wallet.
 3. **Optional sweep:** pre-existing mypy/lint debt, `TRACKER.md` casing/marker. Low priority.
