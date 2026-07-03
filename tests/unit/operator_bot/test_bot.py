@@ -54,7 +54,6 @@ def settings() -> Settings:
         update={
             "operator": s.operator.model_copy(
                 update={
-                    "enabled": True,
                     "telegram_bot_token": "test-token",
                     "telegram_chat_id": 111,
                 }
@@ -143,7 +142,11 @@ def mock_scheduler() -> MagicMock:
 @pytest.fixture
 def dispatcher(settings: Settings, mock_service: MagicMock, mock_scheduler: MagicMock) -> Any:
     """Function-scoped dispatcher (one per test) to avoid router double-attach."""
-    return build_dispatcher(settings, mock_service, mock_scheduler)
+    return build_dispatcher(
+        allowed_chat_id=settings.operator.telegram_chat_id,
+        service=mock_service,
+        scheduler=mock_scheduler,
+    )
 
 
 # ---------------------------------------------------------------------------

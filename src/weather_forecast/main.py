@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from weather_forecast.config import get_settings
 from weather_forecast.jobs.scheduler import start_scheduler
 from weather_forecast.services import ServiceRegistry
+from weather_forecast.services.price_monitor import PriceMonitorConfig
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -31,8 +32,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
 
     Registers every long-lived service the process should own:
 
-    - The Telegram operator bot (when ``settings.operator.enabled`` is
-      True).
+    - The Telegram operator bot (always enabled).
     - The WebSocket price monitor (always). It self-gates on
       open positions: if the DB has no open positions when ``start()``
       is called, the service stays ``STOPPED`` and the WS thread is
@@ -48,10 +48,12 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
-    if settings.operator.enabled:
-        clob = ClobClientWrapper(settings)
-        services.register(OperatorBotService(settings, clob))
-    services.register(PriceMonitorService(price_target_delta=settings.exit_.price_target_delta))
+    clob = ClobClientWrapper(settings)
+    services.register(OperatorBotService(settings.operator_bot_config, clob))
+    price_monitor_config = PriceMonitorConfig(
+        price_target_delta=settings.exit_.price_target_delta,
+    )
+    services.register(PriceMonitorService(price_monitor_config))
     return services
 
 

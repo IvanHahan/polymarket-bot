@@ -17,13 +17,19 @@ from weather_forecast.main import _build_services, amain  # noqa: E402
 
 def _settings(
     *,
-    operator_enabled: bool = False,
     price_target_delta: float = 0.20,
 ) -> SimpleNamespace:
     """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
+    from weather_forecast.services.operator_bot_config import OperatorBotConfig
+
     return SimpleNamespace(
-        operator=SimpleNamespace(enabled=operator_enabled),
+        dry_run=True,
         exit_=SimpleNamespace(price_target_delta=price_target_delta),
+        operator_bot_config=OperatorBotConfig(
+            telegram_bot_token="test-token",
+            telegram_chat_id=111,
+            price_target_delta=price_target_delta,
+        ),
     )
 
 
@@ -35,20 +41,8 @@ def _settings(
 class TestBuildServices:
     """Tests for the service registry builder."""
 
-    def test_operator_disabled_registers_price_monitor(self) -> None:
-        """When operator is disabled, only the price monitor is registered."""
-        with patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_svc_cls:
-            mock_svc = MagicMock()
-            mock_svc.service_id = "price_monitor"
-            mock_svc_cls.return_value = mock_svc
-            registry = _build_services(_settings(operator_enabled=False))
-        assert "price_monitor" in registry
-        assert registry.get("price_monitor") is mock_svc
-        assert "operator_bot" not in registry
-        assert len(registry) == 1
-
-    def test_operator_enabled_registers_both_services(self) -> None:
-        """When operator is enabled, both the bot and the price monitor are registered."""
+    def test_registers_both_services(self) -> None:
+        """The operator bot and price monitor are always registered."""
         with (
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
@@ -60,21 +54,21 @@ class TestBuildServices:
             mock_mon = MagicMock()
             mock_mon.service_id = "price_monitor"
             mock_mon_cls.return_value = mock_mon
-            registry = _build_services(_settings(operator_enabled=True))
+            registry = _build_services(_settings())
         assert "operator_bot" in registry
         assert "price_monitor" in registry
         assert len(registry) == 2
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
-        """``settings.exit_.price_target_delta`` is passed to ``PriceMonitorService``."""
+        """``settings.exit_.price_target_delta`` is passed in the config."""
         with patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_svc_cls:
             mock_svc = MagicMock()
             mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc
-            _build_services(
-                _settings(operator_enabled=False, price_target_delta=0.42),
-            )
-        mock_svc_cls.assert_called_once_with(price_target_delta=0.42)
+            _build_services(_settings(price_target_delta=0.42))
+        args, _ = mock_svc_cls.call_args
+        config = args[0]
+        assert config.price_target_delta == 0.42
 
 
 # ----------------------------------------------------------------------

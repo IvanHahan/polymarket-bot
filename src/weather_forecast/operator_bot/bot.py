@@ -21,9 +21,6 @@ from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.enums import ParseMode
 from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
 
-from weather_forecast.config import (
-    Settings,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
-)
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator_bot.auth import build_auth_middleware
 from weather_forecast.operator_bot.handlers import (
@@ -33,6 +30,9 @@ from weather_forecast.operator_bot.handlers import (
     build_start_router,
 )
 from weather_forecast.jobs import GlobalScheduler
+from weather_forecast.services.operator_bot_config import (  # noqa: TC001
+    OperatorBotConfig,
+)
 from weather_forecast.trader.clob import (
     ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
 )
@@ -73,7 +73,7 @@ class ErrorMiddleware(BaseMiddleware):
 
 
 def build_dispatcher(
-    settings: Settings,
+    allowed_chat_id: int | None,
     service: OperatorService,
     scheduler: GlobalScheduler,
 ) -> Dispatcher:
@@ -87,7 +87,8 @@ def build_dispatcher(
     reported).
 
     Args:
-        settings: Validated application settings.
+        allowed_chat_id: The single Telegram chat id permitted to
+            interact with the bot.
         service: An :class:`OperatorService` instance (constructed by the
             caller so tests can inject a mock).
         scheduler: The in-process :class:`GlobalScheduler` singleton (passed in
@@ -106,8 +107,8 @@ def build_dispatcher(
 
     # Auth middleware runs first; unauth updates are cancelled before
     # any router is invoked.
-    dp.message.middleware(build_auth_middleware(settings))
-    dp.callback_query.middleware(build_auth_middleware(settings))
+    dp.message.middleware(build_auth_middleware(allowed_chat_id))
+    dp.callback_query.middleware(build_auth_middleware(allowed_chat_id))
 
     # Error middleware runs after the handler; unhandled exceptions
     # are caught and a generic error reply is sent.
@@ -145,10 +146,13 @@ class OperatorBot:
     entry point. ``stop()`` is idempotent.
     """
 
-    def __init__(self, settings: Settings, clob: ClobClientWrapper) -> None:
-        self._settings = settings
+    def __init__(self, config: OperatorBotConfig, clob: ClobClientWrapper) -> None:
+        self._config = config
         self._clob = clob
-        self._service = OperatorService(settings=settings, clob=clob)
+        self._service = OperatorService(
+            price_target_delta=config.price_target_delta,
+            clob=clob,
+        )
         self._bot: Bot | None = None
         self._dispatcher: Dispatcher | None = None
 
@@ -161,12 +165,12 @@ class OperatorBot:
         """Construct the Bot, build the dispatcher, and start polling.
 
         Raises:
-            RuntimeError: If ``settings.operator.telegram_bot_token``
+            RuntimeError: If ``config.telegram_bot_token``
                 is None (the bot can't authenticate), or if the global
                 scheduler singleton has not been initialised (the bot
                 runs in-process with the scheduler per ADR-007).
         """
-        token = self._settings.operator.telegram_bot_token
+        token = self._config.telegram_bot_token
         if not token:
             raise RuntimeError(
                 "TELEGRAM_BOT_TOKEN is not configured; cannot start the operator bot"
@@ -179,7 +183,11 @@ class OperatorBot:
             token=token,
             default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN_V2),
         )
-        self._dispatcher = build_dispatcher(self._settings, self._service, get_global_scheduler())
+        self._dispatcher = build_dispatcher(
+            self._config.telegram_chat_id,
+            self._service,
+            get_global_scheduler(),
+        )
         logger.info("OperatorBot starting polling")
         # ``dispatch_polling`` is the high-level entry point. The
         # ``skip_updates`` flag is False: we want to see every message

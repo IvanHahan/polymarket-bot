@@ -30,7 +30,6 @@ from weather_forecast.operator.models import (
 )
 
 if TYPE_CHECKING:
-    from weather_forecast.config import Settings
     from weather_forecast.trader.clob import ClobClientWrapper
 
 logger = logging.getLogger(__name__)
@@ -82,7 +81,7 @@ class OperatorService:
 
     Example::
 
-        service = OperatorService(settings=get_settings(), clob=ClobClientWrapper(settings))
+        service = OperatorService(price_target_delta=0.20, clob=ClobClientWrapper(settings))
         positions = await service.list_open_positions()
         for p in positions:
             print(p.label, p.entry_price, p.current_price)
@@ -91,20 +90,20 @@ class OperatorService:
     def __init__(
         self,
         *,
-        settings: Settings,
+        price_target_delta: float,
         clob: ClobClientWrapper,
     ) -> None:
         """Initialise the service.
 
         Args:
-            settings: Validated application settings (used for the
-                profitability threshold from ``exit_.price_target_delta``).
+            price_target_delta: Price improvement threshold required to
+                consider a position profitable (``exit_.price_target_delta``).
             clob: A configured :class:`ClobClientWrapper`. The wrapper is
                 sync; the service wraps its calls in
                 :func:`asyncio.to_thread` when invoked from the async
                 methods.
         """
-        self._settings = settings
+        self._price_target_delta = price_target_delta
         self._clob = clob
 
     # ------------------------------------------------------------------
@@ -319,7 +318,7 @@ class OperatorService:
             Positions that were not profitable are silently skipped and
             do not appear in ``results``.
         """
-        threshold = self._settings.exit_.price_target_delta
+        threshold = self._price_target_delta
         positions = await self.list_open_positions()
         profitable = [p for p in positions if p.is_profitable(threshold)]
         if not profitable:

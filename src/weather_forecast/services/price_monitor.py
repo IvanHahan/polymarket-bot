@@ -50,6 +50,8 @@ import logging
 from dataclasses import dataclass
 
 import websockets
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from websockets.exceptions import ConnectionClosed
 
 from weather_forecast.db import async_connection, queries_async
@@ -57,6 +59,25 @@ from weather_forecast.operator.service import _row_to_position_view
 from weather_forecast.services.service import Service
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
+class PriceMonitorConfig(BaseSettings):
+    """Configuration for the WebSocket price monitor service.
+
+    Attributes:
+        price_target_delta: The price improvement required to trigger
+            an exit signal (default 0.20, matching
+            ``Settings.exit_.price_target_delta``).
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", env_prefix="PRICE_MONITOR__")
+
+    price_target_delta: float = Field(default=0.20, ge=0.0, le=1.0)
 
 
 # Polymarket CLOB WebSocket endpoint
@@ -175,18 +196,14 @@ class PriceMonitorService(Service):
     actually closes the position when the signal fires.
     """
 
-    def __init__(self, *, price_target_delta: float = 0.20) -> None:
+    def __init__(self, config: PriceMonitorConfig) -> None:
         """Initialise the service.
 
         Args:
-            price_target_delta: The price improvement required to
-                trigger an exit signal. Defaults to 0.20 (matches
-                ``Settings.exit_.price_target_delta``). Injected from
-                ``main._build_services`` so the live config drives
-                the threshold.
+            config: Validated configuration for the price monitor.
         """
         super().__init__("price_monitor", "WebSocket Price Monitor")
-        self._price_target_delta = price_target_delta
+        self._config = config
         self._positions: dict[str, PositionWatch] = {}
 
     async def _run(self) -> None:
@@ -214,7 +231,7 @@ class PriceMonitorService(Service):
                 entry_price=view.entry_price,
                 size=view.size,
                 direction="BUY_YES" if view.side == "BUY" else "BUY_NO",
-                target_delta=self._price_target_delta,
+                target_delta=self._config.price_target_delta,
             )
 
         self._mark_running()
@@ -329,5 +346,6 @@ class PriceMonitorService(Service):
 __all__ = [
     "ExitSignal",
     "PositionWatch",
+    "PriceMonitorConfig",
     "PriceMonitorService",
 ]

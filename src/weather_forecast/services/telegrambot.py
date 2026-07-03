@@ -24,10 +24,15 @@ from weather_forecast.operator_bot.bot import OperatorBot
 from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
-    from weather_forecast.config import Settings
+    from weather_forecast.services.operator_bot_config import OperatorBotConfig
     from weather_forecast.trader.clob import ClobClientWrapper
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
 
 
 class OperatorBotService(Service):
@@ -55,16 +60,16 @@ class OperatorBotService(Service):
           cancellation) or ``FAILED`` (any other exception).
     """
 
-    def __init__(self, settings: Settings, clob: ClobClientWrapper) -> None:
+    def __init__(self, config: OperatorBotConfig, clob: ClobClientWrapper) -> None:
         """Initialise the service.
 
         Args:
-            settings: Validated application settings.
+            config: Validated operator-bot configuration.
             clob: A :class:`ClobClientWrapper` instance (used by the
                 bot to close positions).
         """
         super().__init__("operator_bot", "Telegram Operator Bot")
-        self._settings = settings
+        self._config = config
         self._clob = clob
         self._bot: OperatorBot | None = None
 
@@ -75,7 +80,7 @@ class OperatorBotService(Service):
         enabled and ``start()`` is called. Idempotent.
         """
         if self._bot is None:
-            self._bot = OperatorBot(self._settings, self._clob)
+            self._bot = OperatorBot(self._config, self._clob)
         return self._bot
 
     async def _run(self) -> None:

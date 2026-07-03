@@ -145,26 +145,21 @@ class ExitConfig(BaseModel):
 class OperatorConfig(BaseModel):
     """Operator interface configuration (Telegram bot, T-043).
 
-    The bot is off by default. To enable it, set ``OPERATOR__ENABLED=true``
-    in the environment (or ``.env``) **and** provide both the bot token
-    and at least one allowed chat id — the entry-point script raises a
-    clear error if any of these is missing when ``enabled`` is true.
+    The bot is always enabled when the process is running; to disable
+    it, simply don't deploy the process.
 
     Env vars (highest priority; ``__`` is the pydantic-settings nested
     delimiter and matches the project's existing convention — see
     ``TRADING__MIN_EDGE`` etc.):
 
-        OPERATOR__ENABLED                — "true" to enable the operator-bot
         OPERATOR__TELEGRAM_BOT_TOKEN     — bot token from @BotFather
         OPERATOR__TELEGRAM_CHAT_ID         — single Telegram chat ID permitted
                                             to use the bot (e.g. ``"123"``)
 
-    YAML (``config/default.yaml``) defaults to ``enabled: false``; the
-    bot token and chat ids are never defaulted (they must be set
+    The bot token and chat id are never defaulted (they must be set
     explicitly in the environment or a private YAML override).
     """
 
-    enabled: bool = False
     telegram_bot_token: str | None = None
     telegram_chat_id: int | None = None
 
@@ -228,6 +223,21 @@ class Settings(BaseSettings):
 
     # Operator interface (Telegram bot, T-043; see ADR-006)
     operator: OperatorConfig = Field(default_factory=OperatorConfig)
+
+    @property
+    def operator_bot_config(self) -> Any:
+        """Return an :class:`OperatorBotConfig` built from the current settings.
+
+        Uses a lazy import to avoid a circular dependency between
+        ``config.py`` and ``services/telegrambot.py``.
+        """
+        from weather_forecast.services.operator_bot_config import OperatorBotConfig
+
+        return OperatorBotConfig(
+            telegram_bot_token=self.operator.telegram_bot_token,
+            telegram_chat_id=self.operator.telegram_chat_id,
+            price_target_delta=self.exit_.price_target_delta,
+        )
 
     @classmethod
     def settings_customise_sources(

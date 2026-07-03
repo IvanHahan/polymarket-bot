@@ -256,11 +256,10 @@ class TestServiceNotFoundPaths:
     """Early-return paths: no DB row means no CLOB call, no DB write."""
 
     async def test_close_unknown_position_returns_failure(
-        self, settings: Settings, mock_clob: MagicMock
+        self, mock_clob: MagicMock
     ) -> None:
         """A non-existent position id returns a failure result (not an exception)."""
-        s = settings.model_copy(update={"database_url": "sqlite:///:memory:"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         result = await service.close_position_manual(9999)
         assert result.success is False
         assert "not found" in (result.error_message or "").lower()
@@ -268,10 +267,9 @@ class TestServiceNotFoundPaths:
         assert mock_clob.place_limit_order.call_count == 0
 
     async def test_list_open_on_empty_db_returns_empty(
-        self, settings: Settings, mock_clob: MagicMock
+        self, mock_clob: MagicMock
     ) -> None:
-        s = settings.model_copy(update={"database_url": "sqlite:///:memory:"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         assert await service.list_open_positions() == []
 
 
@@ -309,7 +307,6 @@ class TestCloseWithSharedDb:
 
     async def test_dry_run_close_marks_position_closed(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -326,8 +323,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         result = await service.close_position_manual(1)
         assert result.success is True
@@ -353,7 +349,6 @@ class TestCloseWithSharedDb:
 
     async def test_order_failure_leaves_position_open(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -377,8 +372,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         result = await service.close_position_manual(2)
         assert result.success is False
@@ -396,7 +390,6 @@ class TestCloseWithSharedDb:
 
     async def test_midpoint_out_of_bounds_uses_cached_price(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -414,8 +407,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         result = await service.close_position_manual(3)
         assert result.success is True
@@ -425,7 +417,6 @@ class TestCloseWithSharedDb:
 
     async def test_close_all_continues_on_failure(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -471,8 +462,7 @@ class TestCloseWithSharedDb:
 
         mock_clob.place_limit_order.side_effect = _side_effect
 
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         batch = await service.close_all_positions()
         assert batch.total == 3
@@ -491,7 +481,6 @@ class TestCloseWithSharedDb:
 
     async def test_close_profitable_filters_by_threshold(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -529,8 +518,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         batch = await service.close_profitable_positions()
         # Only 20 and 22 are profitable (default threshold 0.20).
