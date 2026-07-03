@@ -16,10 +16,10 @@ the same logical migration. The `.postgres.sql` suffix is the only difference.
 
 ## Which file applies to which backend
 
-| Backend | File | Loaded by |
-|---------|------|-----------|
-| `sqlite:///...` (and `:memory:`) | `001_initial.sql` | `db/sqlite_backend.py::_ensure_schema` |
-| `postgresql://...` / `postgres://...` | `001_initial.postgres.sql` | `db/postgres_backend.py::_ensure_schema` |
+| Backend | File | Loaded by (sync) | Loaded by (async) |
+|---------|------|------------------|------------------|
+| `sqlite:///...` (and `:memory:`) | `001_initial.sql` | `db/sqlite_backend.py::_ensure_schema` | `db/sqlite_async_backend.py::_ensure_schema` |
+| `postgresql://...` / `postgres://...` | `001_initial.postgres.sql` | `db/postgres_backend.py::_ensure_schema` | `db/postgres_async_backend.py::connect` |
 
 The backend is selected by URL scheme in `db/connection.py::get_connection`.
 The `database_url` setting is read from `Settings.database_url` (which
@@ -32,7 +32,13 @@ inherits `DATABASE_URL` from the environment, `.env`, or `config/default.yaml`).
    To change the schema, write a new migration (`002_…`).
 2. **Both dialects move together.** Any new migration **must** add a
    `.postgres.sql` sibling in the same commit, unless the change is
-   deliberately SQLite-only (rare — discuss in the PR first).
+   deliberately SQLite-only (rare — discuss in the PR first). This
+   rule extends to the **async** SQL layer: if a migration adds or
+   changes a column, ``db/queries.py`` (sync) and
+   ``db/queries_async.py`` (async) must both be updated in the same
+   commit, and the placeholder-translation contract (qmark `?` → `?` for
+   sqlite, `?` → `%s` with literal-`%` escaping for psycopg) must hold in
+   both — see ``db/_sql_translation.py`` for the shared helper.
 3. **Tests verify the SQLite side.** The unit suite exercises
    `001_initial.sql` via `tests/unit/db/test_queries.py`. The PostgreSQL
    migration is validated at T-036 (end-to-end compose smoke test) and is

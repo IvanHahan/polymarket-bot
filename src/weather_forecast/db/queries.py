@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from weather_forecast.models.market import Market
 
+from weather_forecast.db._sql_translation import translate_sql
 from weather_forecast.db.connection import get_connection
 
 if TYPE_CHECKING:
@@ -58,24 +59,18 @@ def _execute(
 ) -> sqlite3.Cursor | psycopg.Cursor[Any]:
     """Execute *sql* with *params* on either sqlite3 or psycopg.
 
-    SQLite uses ``?`` (qmark) placeholders natively.  psycopg uses ``%s``
-    (pyformat); because ``%`` is also psycopg's escape character, a literal
-    ``%`` in the SQL (e.g. a ``LIKE 'failed%'`` pattern, or a date format)
-    must be escaped to ``%%`` whenever params are passed — otherwise psycopg
-    raises ``only '%s'... are allowed as placeholders``.  This helper escapes
-    literal ``%`` first, then translates ``?`` -> ``%s`` (order matters so the
-    inserted ``%s`` is not itself doubled).  SQLite is passed through
-    unchanged.
+    The placeholder translation lives in
+    :func:`weather_forecast.db._sql_translation.translate_sql` so the sync
+    and async query layers can share one source of truth.
     """
     if isinstance(conn, sqlite3.Connection):
         if params is None:
             return conn.execute(sql)
         return conn.execute(sql, params)
-    # psycopg (pyformat). Literal '%' is only special when params are passed,
-    # so escape it only then; translate qmark last so it isn't double-escaped.
+    # psycopg (pyformat). Translation is shared with the async path.
+    pg_sql = translate_sql(sql, params_provided=params is not None)
     if params is None:
-        return conn.execute(sql.replace("?", "%s"))
-    pg_sql = sql.replace("%", "%%").replace("?", "%s")
+        return conn.execute(pg_sql)
     return conn.execute(pg_sql, params)
 
 
