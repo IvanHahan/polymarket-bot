@@ -28,6 +28,31 @@ class PositionsCallback(CallbackData, prefix="pos"):
     id: int = 0  # only set when action == "close"
 
 
+class StatusCallback(CallbackData, prefix="status"):
+    """Callback data for the Status submenu navigation.
+
+    Variants:
+        ``status:main``       — return to the top-level menu
+        ``status:menu``       — open the Status submenu (Scheduler …)
+        ``status:scheduler``  — open the Scheduler view (job list)
+    """
+
+    action: str  # "main" | "menu" | "scheduler"
+
+
+class SchedulerJobCallback(CallbackData, prefix="sched"):
+    """Callback data for per-job scheduler actions.
+
+    Variants:
+        ``sched:pause:<job_id>``  — pause a job
+        ``sched:resume:<job_id>`` — resume a paused job
+        ``sched:run:<job_id>``    — trigger a job immediately
+    """
+
+    action: str  # "pause" | "resume" | "run"
+    job_id: str
+
+
 class ConfirmCallback(CallbackData, prefix="confirm"):
     """Callback data for the destructive-action confirmation.
 
@@ -40,4 +65,9 @@ class ConfirmCallback(CallbackData, prefix="confirm"):
     yes: bool = True
 
 
-__all__ = ["ConfirmCallback", "PositionsCallback"]
+__all__ = [
+    "ConfirmCallback",
+    "PositionsCallback",
+    "SchedulerJobCallback",
+    "StatusCallback",
+]

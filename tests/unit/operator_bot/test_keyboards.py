@@ -16,12 +16,17 @@ from weather_forecast.operator.models import PositionView  # noqa: E402
 from weather_forecast.operator_bot.callbacks import (  # noqa: E402
     ConfirmCallback,
     PositionsCallback,
+    SchedulerJobCallback,
+    StatusCallback,
 )
 from weather_forecast.operator_bot.keyboards import (  # noqa: E402
     confirm_keyboard,
     main_menu_keyboard,
     positions_keyboard,
+    scheduler_keyboard,
+    status_menu_keyboard,
 )
+from weather_forecast.scheduler import JobSnapshot  # noqa: E402
 
 
 def _make_view(pid: int, *, market_question: str | None = None, cond: str = "c1") -> PositionView:
@@ -40,22 +45,33 @@ def _make_view(pid: int, *, market_question: str | None = None, cond: str = "c1"
 
 
 class TestMainMenuKeyboard:
-    """The top-level menu has exactly one button: Positions."""
+    """The top-level menu has two buttons: Positions and Status."""
 
-    def test_one_button(self) -> None:
+    def test_two_buttons(self) -> None:
         kb = main_menu_keyboard()
-        assert len(kb.inline_keyboard) == 1
+        assert len(kb.inline_keyboard) == 2
         assert len(kb.inline_keyboard[0]) == 1
+        assert len(kb.inline_keyboard[1]) == 1
 
-    def test_button_text_is_positions(self) -> None:
+    def test_positions_button(self) -> None:
         kb = main_menu_keyboard()
         assert "Positions" in kb.inline_keyboard[0][0].text
 
-    def test_callback_data_round_trips(self) -> None:
-        """The packed callback decodes back to action='list'."""
+    def test_status_button(self) -> None:
+        kb = main_menu_keyboard()
+        assert "Status" in kb.inline_keyboard[1][0].text
+
+    def test_positions_callback_round_trips(self) -> None:
+        """The Positions packed callback decodes back to action='list'."""
         kb = main_menu_keyboard()
         cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
         assert cb.action == "list"
+
+    def test_status_callback_round_trips(self) -> None:
+        """The Status packed callback decodes back to action='menu'."""
+        kb = main_menu_keyboard()
+        cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert cb.action == "menu"
 
 
 class TestPositionsKeyboard:
@@ -164,3 +180,98 @@ class TestConfirmKeyboard:
         cb = ConfirmCallback.unpack(cancel_button.callback_data)
         assert cb.action == "noop"
         assert cb.yes is False
+
+
+def _make_snapshot(
+    *,
+    job_id: str = "trading_pipeline",
+    name: str = "Trading Pipeline",
+    is_paused: bool = False,
+    status: str = "idle",
+) -> JobSnapshot:
+    """Build a JobSnapshot stand-in for keyboard tests."""
+    return JobSnapshot(
+        job_id=job_id,
+        name=name,
+        status=status,
+        is_paused=is_paused,
+        last_run=None,
+        next_run=None,
+        last_error=None,
+        schedule=[(0, 15)],
+    )
+
+
+class TestStatusMenuKeyboard:
+    """The Status submenu: Scheduler + back to the main menu."""
+
+    def test_two_rows(self) -> None:
+        kb = status_menu_keyboard()
+        assert len(kb.inline_keyboard) == 2
+        assert len(kb.inline_keyboard[0]) == 1
+        assert len(kb.inline_keyboard[1]) == 1
+
+    def test_scheduler_button(self) -> None:
+        kb = status_menu_keyboard()
+        assert "Scheduler" in kb.inline_keyboard[0][0].text
+        cb = StatusCallback.unpack(kb.inline_keyboard[0][0].callback_data)
+        assert cb.action == "scheduler"
+
+    def test_back_button(self) -> None:
+        kb = status_menu_keyboard()
+        assert "Main menu" in kb.inline_keyboard[1][0].text
+        cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert cb.action == "main"
+
+
+class TestSchedulerKeyboard:
+    """The per-job scheduler keyboard: Pause/Resume + Run now + Refresh + Back."""
+
+    def test_empty_jobs_has_only_nav_rows(self) -> None:
+        """No jobs -> just Refresh + Status menu (2 rows)."""
+        kb = scheduler_keyboard([])
+        assert len(kb.inline_keyboard) == 2
+
+    def test_active_job_shows_pause_and_run(self) -> None:
+        kb = scheduler_keyboard([_make_snapshot(is_paused=False)])
+        row = kb.inline_keyboard[0]
+        assert len(row) == 2
+        assert "Pause" in row[0].text
+        assert "Run now" in row[1].text
+        pause_cb = SchedulerJobCallback.unpack(row[0].callback_data)
+        assert pause_cb.action == "pause"
+        assert pause_cb.job_id == "trading_pipeline"
+        run_cb = SchedulerJobCallback.unpack(row[1].callback_data)
+        assert run_cb.action == "run"
+
+    def test_paused_job_shows_resume(self) -> None:
+        kb = scheduler_keyboard([_make_snapshot(is_paused=True)])
+        row = kb.inline_keyboard[0]
+        assert "Resume" in row[0].text
+        resume_cb = SchedulerJobCallback.unpack(row[0].callback_data)
+        assert resume_cb.action == "resume"
+
+    def test_two_jobs_two_rows(self) -> None:
+        jobs = [
+            _make_snapshot(job_id="a", is_paused=False),
+            _make_snapshot(job_id="b", is_paused=True),
+        ]
+        kb = scheduler_keyboard(jobs)
+        # 2 per-job rows + Refresh + Back = 4 rows
+        assert len(kb.inline_keyboard) == 4
+
+    def test_refresh_and_back_rows(self) -> None:
+        kb = scheduler_keyboard([_make_snapshot()])
+        # Last two rows are Refresh (action=scheduler) and Back (action=menu).
+        refresh_cb = StatusCallback.unpack(kb.inline_keyboard[-2][0].callback_data)
+        assert refresh_cb.action == "scheduler"
+        back_cb = StatusCallback.unpack(kb.inline_keyboard[-1][0].callback_data)
+        assert back_cb.action == "menu"
+
+    def test_all_callback_data_under_64_bytes(self) -> None:
+        """Every callback_data is under Telegram's 64-byte limit."""
+        jobs = [_make_snapshot(job_id=f"job_{i}") for i in range(10)]
+        kb = scheduler_keyboard(jobs)
+        for row in kb.inline_keyboard:
+            for button in row:
+                assert len(button.callback_data.encode("utf-8")) <= 64

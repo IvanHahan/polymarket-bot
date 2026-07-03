@@ -14,6 +14,8 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.operator_bot.callbacks import (  # noqa: E402
     ConfirmCallback,
     PositionsCallback,
+    SchedulerJobCallback,
+    StatusCallback,
 )
 
 
@@ -84,3 +86,55 @@ class TestConfirmCallback:
         for action in ("close_all", "close_profitable", "noop"):
             packed = ConfirmCallback(action=action, yes=True).pack()
             assert len(packed.encode("utf-8")) <= 64, f"{packed!r} is {len(packed)} bytes (> 64)"
+
+
+class TestStatusCallback:
+    """StatusCallback: navigation action (main / menu / scheduler)."""
+
+    def test_main_action(self) -> None:
+        assert StatusCallback(action="main").pack().startswith("status:main")
+
+    def test_menu_action(self) -> None:
+        assert StatusCallback(action="menu").pack().startswith("status:menu")
+
+    def test_scheduler_action(self) -> None:
+        assert StatusCallback(action="scheduler").pack().startswith("status:scheduler")
+
+    def test_unpack_round_trip(self) -> None:
+        original = StatusCallback(action="scheduler")
+        unpacked = StatusCallback.unpack(original.pack())
+        assert unpacked.action == "scheduler"
+
+    def test_packed_size_under_telegram_limit(self) -> None:
+        for action in ("main", "menu", "scheduler"):
+            packed = StatusCallback(action=action).pack()
+            assert len(packed.encode("utf-8")) <= 64
+
+
+class TestSchedulerJobCallback:
+    """SchedulerJobCallback: per-job action + job_id."""
+
+    def test_pause(self) -> None:
+        cb = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        packed = cb.pack()
+        assert packed.startswith("sched:pause:trading_pipeline")
+
+    def test_resume(self) -> None:
+        cb = SchedulerJobCallback(action="resume", job_id="trading_pipeline")
+        assert cb.pack().startswith("sched:resume:trading_pipeline")
+
+    def test_run(self) -> None:
+        cb = SchedulerJobCallback(action="run", job_id="backup")
+        assert cb.pack().startswith("sched:run:backup")
+
+    def test_unpack_round_trip(self) -> None:
+        original = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        unpacked = SchedulerJobCallback.unpack(original.pack())
+        assert unpacked.action == "pause"
+        assert unpacked.job_id == "trading_pipeline"
+
+    def test_packed_size_under_telegram_limit(self) -> None:
+        """A long job_id still stays under 64 bytes."""
+        long_id = "a" * 50
+        packed = SchedulerJobCallback(action="resume", job_id=long_id).pack()
+        assert len(packed.encode("utf-8")) <= 64

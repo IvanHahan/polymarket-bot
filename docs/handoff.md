@@ -4,44 +4,42 @@
 > `docs/tracker.md`; decisions live in ADRs / `docs/design.md` / module docstrings.
 
 ## Context Snapshot
-- Direction this session: a **global scheduler + Job base class** (T-044), then the **operator bot moved in-process** so it can read the in-memory scheduler singleton (T-045). The operator explicitly rejected a `jobs` DB table.
-- Branch `feature/global-scheduler`. T-044 ✅ committed (`f36b929`); **T-045 ✅ complete and uncommitted in the working tree** (pending operator sign-off to commit).
-- New entry point: `weather_forecast.main.main()` (top-level `main.py`) owns SIGTERM/SIGINT + the asyncio loop. The `scheduler/` subpackage is now a pure library — no `main`, no signal handlers. `cli.py` / `__main__.py` import from `weather_forecast.main`.
-- The operator bot (aiogram) from T-040..T-043 now runs in the same process as the scheduler when `settings.operator.enabled`; the separate `operator-bot` compose service and `scripts/operator_bot.py` are gone.
-- ADR-006 (separate service) is **Superseded**; ADR-007 (in-process) is Accepted.
-- 587 unit tests pass (was 585; +2). Pipeline and async DB layers untouched.
+- Direction this session: finish the **global scheduler + Job base class** series (T-044), move the **operator bot in-process** so it can read the in-memory scheduler singleton (T-045), then add the **scheduler status screen in Telegram** (T-046). The operator explicitly rejected a `jobs` DB table.
+- Branch `feature/global-scheduler`. T-044 ✅ committed (`f36b929`); T-045 ✅ complete and uncommitted; **T-046 ✅ complete and uncommitted** (pending operator sign-off to commit both).
+- The operator bot (aiogram) now runs in the same process as the scheduler and exposes scheduler status inline. Main menu → `📊 Status` → `🤖 Scheduler` → per-job pause/resume/run-now. All scheduler reads go through the in-process `GlobalScheduler` singleton.
+- ADR-006 (separate service) **Superseded**; ADR-007 (in-process) Accepted. No new ADRs needed for T-046.
+- 632 unit tests pass (was 569 baseline pre-T-044). Pipeline and async DB layers untouched.
 
 ## Active Task(s)
-- **T-046 — [feature] Scheduler status in Telegram bot.** Main menu `Status → Scheduler`; list jobs with status / last-run / next-run / paused; per-job Pause / Resume / Run-now buttons. All reads come from `get_global_scheduler()` (in-process). ruff + mypy clean on new handler code.
+- *(none open)* — the global-scheduler series (T-044 / T-045 / T-046) is complete pending commit. Open the next task in `docs/tracker.md` (likely a live smoke or a follow-up observability / safety feature).
 
 ## Changes Since Last Session
-- **`src/weather_forecast/main.py`** (new): package entry point. `main()` (logging, `start_scheduler()`, SIGTERM→SystemExit, asyncio bot loop or blocking sleep, clean shutdown) + `_run_operator_bot()` (constructs `OperatorBot`, `try/finally` → `stop()`).
-- **`src/weather_forecast/scheduler/scheduler.py`** (slimmed): `_run_operator_bot`, `main`, and `_install_signal_handlers` removed; `signal`/`time`/`Settings` imports dropped. Now a pure library (`GlobalScheduler`, singleton accessors, `start_scheduler`).
-- **`src/weather_forecast/scheduler/__init__.py`**: no longer re-exports `main` (it's not in the scheduler package anymore).
-- **`src/weather_forecast/cli.py`**, **`src/weather_forecast/__main__.py`**: import `main` from `weather_forecast.main`.
-- **`scripts/operator_bot.py`** (deleted): superseded by the in-process runner.
-- **`docker-compose.yml`**: `operator-bot` service removed; header updated to cite ADR-005 + ADR-007; `bot` service runs scheduler + bot when `OPERATOR__ENABLED=true`. `docker compose config` parses.
-- **`docs/adrs/adr-007-in-process-operator-bot.md`** (new); **`docs/adrs/adr-006-…`** status → `Superseded by ADR-007`; **`docs/design.md`** §8.6 (superseded) + §8.7 (ADR-007).
-- **`src/weather_forecast/operator_bot/__init__.py`** docstring: ADR-006 → ADR-007.
-- **`tests/unit/test_main.py`** (new, 2 tests: `_run_operator_bot` start/stop + stop-on-failure); **`tests/unit/test_cli.py`** updated to assert identity with `weather_forecast.main.main`.
-- **`docs/tracker.md`**: T-045 ✅, changelog rows for T-044 + T-045.
+- **T-045 (in-process operator bot)** — bootstrap moved to `weather_forecast/main.py`; `scheduler/` slimmed to a library; `scripts/operator_bot.py` + the `operator-bot` compose service removed; ADR-007 created; ADR-006 superseded; design.md §8.6/§8.7 updated. Tests: `tests/unit/test_main.py` (2 new), `test_cli.py` updated. 587 tests pass.
+- **T-046 (scheduler status in Telegram)** —
+  - `handlers/scheduler.py` (new): 6 handlers (`on_status_main`, `on_status_menu`, `on_scheduler_view`, `on_pause_job`, `on_resume_job`, `on_run_job_now`) + `_render_scheduler` / `_safe_edit` helpers. Pause/resume are instant; `run_job_now` runs in a worker thread via `asyncio.to_thread` and re-renders the view on completion.
+  - `callbacks.py`: new `StatusCallback` (action: main/menu/scheduler) and `SchedulerJobCallback` (action + job_id); all packed payloads ≤ 64 bytes.
+  - `keyboards.py`: `main_menu_keyboard` gains a `📊 Status` button; new `status_menu_keyboard` (Scheduler + back) and `scheduler_keyboard` (one row per job with Pause/Resume + Run now, then Refresh + Status menu).
+  - `formatting.py`: new `format_scheduler(jobs)` with an icon per effective status (⏸️ paused, 🔄 running, ❌ failed, ✅ completed, 🟢 idle) + em dash for `None` times.
+  - `bot.py`: `build_dispatcher` now takes the scheduler as a third param; `dp.workflow_data["scheduler"]` is injected; the new router is registered between positions and close. `OperatorBot.start()` reads the singleton via `get_global_scheduler()`.
+  - `scheduler/__init__.py`: re-exports `JobSnapshot` (used by the formatter + handlers).
+  - Tests: `test_scheduler_handlers.py` (16 new), `test_callbacks.py` (+10), `test_keyboards.py` (+13), `test_formatting.py` (+7), `test_bot.py` updated for 4 routers + scheduler in workflow_data. 632 tests pass.
 
 ## Validation & Evidence
-- `pytest --ignore=tests/integration` → **587 passed** in ~22s (was 585; +2 `test_main.py`).
-- `ruff check` on changed source (`main.py`, `cli.py`, `__main__.py`, `scheduler/`, `operator_bot/__init__.py`) and `tests/unit/test_main.py` / `test_cli.py` → clean. (57 pre-existing ruff errors remain in unrelated files — documented in prior handoffs.)
-- `ruff format --check` on changed files → clean.
-- `mypy` on changed source files → "Success: no issues found in 8 source files".
+- `pytest --ignore=tests/integration` → **632 passed** in ~22s (was 569; +63 across T-044 + T-045 + T-046).
+- `ruff check` / `ruff format --check` / `mypy` on all changed source files → clean.
 - `docker compose --env-file .env.example config -q` → parses OK (no `operator-bot` service).
-- Entry-point smoke: `cli.main is weather_forecast.main.main` and `__main__.main is weather_forecast.main.main` → True; `scheduler` package no longer exposes `main`.
-- Coverage: `main.py` 43% (`_run_operator_bot` covered; `main()` bootstrap is signal/asyncio-blocking and smoke-covered — same precedent as T-043's `OperatorBot.start`).
+- Coverage on `operator_bot/`: `callbacks.py` 100%, `formatting.py` 98%, `keyboards.py` 96%, `handlers/scheduler.py` 94%, `handlers/close.py` 96%, `handlers/positions.py` 91%, `bot.py` 43% (smoke-covered, same precedent as T-043/T-045).
+- Scheduler singleton reaches the bot via `dp.workflow_data["scheduler"]` (set in `build_dispatcher` from the same `get_global_scheduler()` the scheduler's jobs use), so handlers read the live state and stay fully mockable in tests.
+- Navigation test: `main_menu_keyboard()` → 2 rows (`📋 Positions` + `📊 Status`); `status_menu_keyboard()` → `🤖 Scheduler` + `↩️ Main menu`; `scheduler_keyboard(jobs)` → one row per job `[Pause|Resume] [Run now]` + `🔁 Refresh` + `↩️ Status menu`.
 
 ## Risks & Unknowns
-- **R1. `main.py` coverage 43%.** `main()` blocks on the asyncio loop / sleep and installs real signals, so it isn't unit-testable without heavy fakes; `_run_operator_bot` (the testable wiring) is covered. Owner: operator. Review: at the live smoke (which exercises this path end-to-end).
-- **R2. T-045 is uncommitted.** Working tree on `feature/global-scheduler` has the entry-point move, scheduler slim-down, script/compose removal, ADR-007, docs, tests. Awaiting operator sign-off. Suggested message: `refactor(operator-bot): run in-process with the scheduler (T-045)`.
-- **R3. Pause/resume lost on restart (by design).** In-memory only; revisit only if operationally painful.
-- **R4. Live in-process smoke deferred.** The bot wiring + in-process start is unit-tested; the real `Bot(token)` → Telegram API → dispatcher round-trip with the scheduler running is a one-off operator action. Owner: operator. Review: first live deploy.
+- **R1. `bot.py` coverage 43% / `main.py` coverage 43%.** The dispatcher/operator-bot construction and the main() bootstrap are signal/asyncio-blocking, hard to unit-test, and smoke-covered. Owner: operator. Review: at the live smoke.
+- **R2. T-045 and T-046 are uncommitted.** Working tree on `feature/global-scheduler` has both tasks. Awaiting operator sign-off. Suggested commits: (a) `refactor(operator-bot): run in-process with the scheduler (T-045)`; (b) `feat(operator-bot): scheduler status screen in Telegram (T-046)`.
+- **R3. `run_job_now` UX during long pipelines.** The handler answers with a "running" toast and re-renders once the run completes, so a multi-minute pipeline run keeps the same message; the operator sees the spinner dismiss immediately. If a run takes > Telegram's `editMessageText` keepalive, the edit may fail — the handler falls back to a fresh message. Owner: operator. Review: first live run-now in production.
+- **R4. Pause/resume lost on restart (by design).** In-memory only; revisit only if operationally painful.
+- **R5. Live in-process smoke deferred.** Unit tests cover the wiring; the real `Bot(token)` → Telegram API → dispatcher round-trip with the scheduler running is a one-off operator action. Owner: operator. Review: first live deploy with `OPERATOR__ENABLED=true`.
 
 ## Next Steps
-1. **Commit T-045** on `feature/global-scheduler` (operator sign-off needed).
-2. **T-046** — add the scheduler status screen: main-menu `Status` button → `Scheduler` submenu → job list with status / last-run / next-run / paused + Pause/Resume/Run-now buttons, all reading `get_global_scheduler()`.
-3. (Optional) live in-process smoke: set `OPERATOR__ENABLED=true` + token + chat id, `docker compose up -d bot`, `/start` on phone.
+1. **Commit T-045 + T-046** on `feature/global-scheduler` (operator sign-off needed).
+2. **Live in-process smoke**: set `OPERATOR__ENABLED=true` + token + chat id, `docker compose up -d bot`, tap `📊 Status` → `🤖 Scheduler` on the phone, pause a job, run a job, refresh.
+3. Pick the next task from `docs/tracker.md` (likely a safety / observability follow-up; e.g. add a `/logs` command or a health check for the scheduler).

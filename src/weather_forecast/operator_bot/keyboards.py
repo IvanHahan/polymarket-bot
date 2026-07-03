@@ -21,15 +21,19 @@ from weather_forecast.operator.models import PositionView
 from weather_forecast.operator_bot.callbacks import (
     ConfirmCallback,
     PositionsCallback,
+    SchedulerJobCallback,
+    StatusCallback,
 )
+from weather_forecast.scheduler import JobSnapshot
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
-    """Top-level menu: a single "Positions" button.
+    """Top-level menu: "Positions" and "Status" buttons.
 
     Returns:
-        An :class:`InlineKeyboardMarkup` with one button that fires
-        the "list positions" action.
+        An :class:`InlineKeyboardMarkup` with two stacked buttons: one
+        that fires the "list positions" action and one that opens the
+        Status submenu.
     """
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -38,7 +42,13 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                     text="📋 Positions",
                     callback_data=PositionsCallback(action="list").pack(),
                 )
-            ]
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📊 Status",
+                    callback_data=StatusCallback(action="menu").pack(),
+                )
+            ],
         ]
     )
 
@@ -106,6 +116,81 @@ def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def status_menu_keyboard() -> InlineKeyboardMarkup:
+    """Status submenu: "Scheduler" + back to the main menu."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🤖 Scheduler",
+                    callback_data=StatusCallback(action="scheduler").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="↩️ Main menu",
+                    callback_data=StatusCallback(action="main").pack(),
+                )
+            ],
+        ]
+    )
+
+
+def scheduler_keyboard(jobs: list[JobSnapshot]) -> InlineKeyboardMarkup:
+    """Build the scheduler status keyboard.
+
+    Layout:
+        - one row per job: ``[Pause|Resume] [Run now]``
+        - one row: "🔁 Refresh"  (re-renders the view)
+        - one row: "↩️ Status menu"  (back to the Status submenu)
+
+    A paused job shows a "Resume" button; an active job shows "Pause".
+    ``Run now`` triggers the job immediately regardless of state.
+
+    Args:
+        jobs: Scheduler snapshots (from ``GlobalScheduler.get_status()``).
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` ready to attach to the
+        scheduler status message.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    for j in jobs:
+        if j.is_paused:
+            toggle = InlineKeyboardButton(
+                text="▶️ Resume",
+                callback_data=SchedulerJobCallback(action="resume", job_id=j.job_id).pack(),
+            )
+        else:
+            toggle = InlineKeyboardButton(
+                text="⏸️ Pause",
+                callback_data=SchedulerJobCallback(action="pause", job_id=j.job_id).pack(),
+            )
+        run_now = InlineKeyboardButton(
+            text="⚡ Run now",
+            callback_data=SchedulerJobCallback(action="run", job_id=j.job_id).pack(),
+        )
+        rows.append([toggle, run_now])
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🔁 Refresh",
+                callback_data=StatusCallback(action="scheduler").pack(),
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="↩️ Status menu",
+                callback_data=StatusCallback(action="menu").pack(),
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     """Confirmation keyboard for destructive batch actions.
 
@@ -133,4 +218,10 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     )
 
 
-__all__ = ["confirm_keyboard", "main_menu_keyboard", "positions_keyboard"]
+__all__ = [
+    "confirm_keyboard",
+    "main_menu_keyboard",
+    "positions_keyboard",
+    "scheduler_keyboard",
+    "status_menu_keyboard",
+]

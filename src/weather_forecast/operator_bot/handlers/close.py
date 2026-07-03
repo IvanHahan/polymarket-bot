@@ -216,7 +216,5 @@ async def on_confirm_no(callback: CallbackQuery, state: FSMContext) -> None:
             "Cancelled\\. No positions were closed\\."
         )
     except Exception:  # noqa: BLE001
-        await callback.message.answer(
-            "Cancelled\\. No positions were closed\\."
-        )
+        await callback.message.answer("Cancelled\\. No positions were closed\\.")
     await callback.answer()

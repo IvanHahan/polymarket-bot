@@ -807,20 +807,20 @@ None currently.
 
 ## T-046 — [feature] Scheduler status in Telegram operator bot
 - Owner: AI Assistant
-- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Status: ✅ 100% | Dates: started 2026-07-03, completed 2026-07-03
 - Scope: scope.md § In Scope (observability, operator interface)
 - Design: design.md §6 (Observability); uses the in-process `GlobalScheduler` singleton
 - Acceptance criteria:
-  - Main menu (`/start`) gains a `Status` button alongside `Positions`
-  - Status submenu includes a `Scheduler` button
-  - Scheduler view lists registered jobs with: name, status (idle/running/paused), last run time, next run time
-  - Each job row has `Pause` / `Resume` and `Run now` buttons
-  - Paused jobs are visually distinct (e.g., ⏸️ prefix)
-  - Handler tests cover: status menu navigation, pause/resume, run now, refresh
-  - `mypy` / `ruff` clean on new handler code
-- Evidence: (will be added)
-- Dependencies: T-044, T-045
-- Notes: No DB table needed; all state comes from the in-memory `GlobalScheduler` singleton.
+  - ✅ Main menu (`/start`) gains a `Status` button alongside `Positions` (two-row keyboard)
+  - ✅ Status submenu includes a `Scheduler` button (plus back to main menu)
+  - ✅ Scheduler view lists registered jobs with name, effective status (idle/running/paused/failed/completed), last run time, next run time, and truncated last error if any
+  - ✅ Each job row has `Pause` / `Resume` (toggles based on `is_paused`) and `Run now` buttons
+  - ✅ Paused jobs are visually distinct: ⏸️ icon + `paused` status word in the message; button toggles to `▶️ Resume`
+  - ✅ Handler tests cover: status menu navigation, pause/resume, run now, refresh, no-message short-circuit, edit-text failure fallback, service exceptions → alert
+  - ✅ `mypy` / `ruff` clean on new handler code
+- Evidence: branch `feature/global-scheduler`. New `src/weather_forecast/operator_bot/handlers/scheduler.py` (router + 6 handlers: `on_status_main`, `on_status_menu`, `on_scheduler_view`, `on_pause_job`, `on_resume_job`, `on_run_job_now`; pause/resume/run act then re-render; `run_job_now` runs in a worker thread via `asyncio.to_thread`). `callbacks.py` gains `StatusCallback` + `SchedulerJobCallback` factories (all packed payloads ≤ 64 bytes). `keyboards.py` gains `status_menu_keyboard` + `scheduler_keyboard`; `main_menu_keyboard` gains the `📊 Status` button. `formatting.py` gains `format_scheduler` with icon per effective status. `bot.py` injects the scheduler singleton into `dp.workflow_data` and registers the scheduler router (4 routers total: start < positions < scheduler < close). `scheduler/__init__.py` re-exports `JobSnapshot` for the bot. Tests: `tests/unit/operator_bot/test_scheduler_handlers.py` (16 new), `test_callbacks.py` (+10), `test_keyboards.py` (+13), `test_formatting.py` (+7), `test_bot.py` updated for 4 routers + scheduler in workflow_data. **632 unit tests pass** (was 587, +45). ruff + mypy clean on changed files. Coverage: `handlers/scheduler.py` 94%, `callbacks.py` 100%, `formatting.py` 98%, `keyboards.py` 96%.
+- Dependencies: T-044 (✅), T-045 (✅)
+- Notes: Scheduler is read from `dp.workflow_data['scheduler']` (the same object as the `get_global_scheduler()` singleton), so handlers never reach for a global and remain fully mockable in tests. `run_job_now` answers the callback immediately with a "running" toast (dismisses the spinner) and re-renders once the run completes, so a long pipeline run does not block the bot's asyncio loop.
 
 ---
 
@@ -855,6 +855,7 @@ None currently.
 | 2026-07-03 | **T-040 ✅ + T-041 ✅ + T-042 ✅ + T-043 ✅ — Telegram operator interface complete.** Four-task series on `feature/telegram-operator-bot`. ADR-006 (binding the architecture: aiogram v3, separate compose service, async DB layer, chat_id allowlist, DRY_RUN gating) + `aiogram>=3.4,<4` runtime dep + `OperatorConfig` (`OPERATOR__*` env vars) + parallel async DB layer (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests; the sync `db/queries.py` and pipeline path are untouched) + UI-agnostic async `OperatorService` + aiogram bot with `AuthMiddleware` + MarkdownV2 formatters + inline keyboards (one ``Positions`` button on the main menu; per-position `Close #N` + `Close all` / `Close profitable` with FSM confirmation) + `scripts/operator_bot.py` CLI entry-point + `operator-bot` compose service. 569 unit tests pass (was 410, +159 new); ruff + mypy clean on the new code. 4 commits on `feature/telegram-operator-bot` (T-040..T-043). Live Docker smoke + final ruff cleanup are deferred to a follow-up. Full handoff refreshed per methodology §4 schema. | AI Assistant |
 | 2026-07-03 | **T-044 🔵→✅ — Global scheduler + Job base class.** New `src/weather_forecast/scheduler/` package: `job.py` (`Job` ABC, `JobStatus` StrEnum, `JobResult`, `JobContext`, `Schedule`; `run()` wrapper tracks status + catches exceptions), `jobs/trading_pipeline.py` (`TradingPipelineJob` wraps `run_pipeline()`), `scheduler.py` (`GlobalScheduler` over APScheduler with register/deregister/start/shutdown/pause/resume/run-now/get-status; module-level singleton `get_global_scheduler`/`set_global_scheduler`/`reset_global_scheduler`; in-memory pause/resume, no DB table). Old `src/weather_forecast/scheduler.py` removed; entry points (`python -m weather_forecast`, `weather-bot`) unchanged via `__init__.py` re-export. `pyproject.toml` gains `apscheduler.*` mypy override. 585 unit tests pass (was 569, +31 new / -16 migrated scheduler tests); ruff + mypy clean; 89% coverage on the package. Foundation for T-045 (in-process operator bot) + T-046 (scheduler status in Telegram). | AI Assistant |
 | 2026-07-03 | **T-045 ⚪→✅ — Operator bot in-process (ADR-007 supersedes ADR-006).** Moved bootstrap out of the scheduler into `src/weather_forecast/main.py` (`main()` owns SIGTERM/SIGINT + asyncio loop; `_run_operator_bot()` starts the `OperatorBot` in-process so it can read `get_global_scheduler()`). Scheduler subpackage slimmed to a pure library (no `main`, no signal handlers). `cli.py`/`__main__.py` import from `weather_forecast.main`. Removed `scripts/operator_bot.py` + the `operator-bot` compose service (`docker compose config` parses). Authored ADR-007; marked ADR-006 `Superseded`; design.md §8.6/§8.7 updated. 587 unit tests pass (was 585, +2); ruff + mypy clean on changed files. Sets up T-046 (scheduler status screen). | AI Assistant |
+| 2026-07-03 | **T-046 ⚪→✅ — Scheduler status in Telegram bot.** Main menu gains a `📊 Status` button → Status submenu (Scheduler + back) → Scheduler view listing each registered job with name, effective status (idle/running/paused/failed/completed), last/next run times, and a truncated last error. Per-job buttons: `⏸️ Pause` / `▶️ Resume` (toggles) + `⚡ Run now`. New `handlers/scheduler.py` (6 handlers, scheduler injected via `dp.workflow_data`); `run_job_now` runs in a worker thread (`asyncio.to_thread`) and re-renders the view on completion. New `StatusCallback` / `SchedulerJobCallback` factories; new `status_menu_keyboard` / `scheduler_keyboard`; new `format_scheduler` renderer. 632 unit tests pass (was 587, +45); ruff + mypy clean on changed files. Coverage: `handlers/scheduler.py` 94%, `callbacks.py` 100%, `formatting.py` 98%, `keyboards.py` 96%. | AI Assistant |
 
 ---
 

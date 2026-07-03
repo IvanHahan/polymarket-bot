@@ -17,6 +17,7 @@ from weather_forecast.scheduler.job import (
 from weather_forecast.scheduler.jobs.trading_pipeline import TradingPipelineJob
 from weather_forecast.scheduler.scheduler import (
     GlobalScheduler,
+    JobSnapshot,
     get_global_scheduler,
     reset_global_scheduler,
     set_global_scheduler,
@@ -28,6 +29,7 @@ __all__ = [
     "Job",
     "JobContext",
     "JobResult",
+    "JobSnapshot",
     "JobStatus",
     "Schedule",
     "TradingPipelineJob",

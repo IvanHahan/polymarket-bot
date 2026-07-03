@@ -4,7 +4,7 @@ Wires together:
     - the aiogram ``Bot`` and ``Dispatcher``
     - the ``OperatorService`` (singletons in dispatcher workflow_data)
     - the auth middleware (outer)
-    - the routers (start, positions, close)
+    - the routers (start, positions, scheduler, close)
     - a top-level error middleware that swallows handler exceptions
       and replies with a generic message (prevents the bot from
       crashing on a single bad update)
@@ -21,15 +21,21 @@ from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.enums import ParseMode
 from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
 
-from weather_forecast.config import Settings  # noqa: TC001  (used at runtime in OperatorBot.__init__)
+from weather_forecast.config import (
+    Settings,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
+)
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator_bot.auth import build_auth_middleware
 from weather_forecast.operator_bot.handlers import (
     build_close_router,
     build_positions_router,
+    build_scheduler_router,
     build_start_router,
 )
-from weather_forecast.trader.clob import ClobClientWrapper  # noqa: TC001  (used at runtime in OperatorBot.__init__)
+from weather_forecast.scheduler import GlobalScheduler
+from weather_forecast.trader.clob import (
+    ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,29 +75,34 @@ class ErrorMiddleware(BaseMiddleware):
 def build_dispatcher(
     settings: Settings,
     service: OperatorService,
+    scheduler: GlobalScheduler,
 ) -> Dispatcher:
     """Build a configured :class:`aiogram.Dispatcher`.
 
-    Wires the service into ``dp.workflow_data`` so handlers can use
-    aiogram's parameter-injection (``service: OperatorService``) to
-    receive it without a global. Registers the auth middleware as
-    outer (so unauth updates are dropped before any router runs) and
-    the error middleware as inner (so any unhandled exception is
-    caught and reported).
+    Wires the service and scheduler into ``dp.workflow_data`` so handlers can use
+    aiogram's parameter-injection (``service: OperatorService`` / ``scheduler:
+    GlobalScheduler``) to receive them without a global. Registers the auth
+    middleware as outer (so unauth updates are dropped before any router runs)
+    and the error middleware as inner (so any unhandled exception is caught and
+    reported).
 
     Args:
         settings: Validated application settings.
-        service: An :class:`OperatorService` instance (constructed
-            by the caller so tests can inject a mock).
+        service: An :class:`OperatorService` instance (constructed by the
+            caller so tests can inject a mock).
+        scheduler: The in-process :class:`GlobalScheduler` singleton (passed in
+            by the caller so the scheduler status handlers can read / mutate
+            it and tests can inject a mock).
 
     Returns:
         A configured :class:`Dispatcher` ready for polling.
     """
     dp = Dispatcher()
 
-    # Inject the service into the workflow data so handlers can use
-    # ``service: OperatorService`` as a parameter.
+    # Inject the service + scheduler into the workflow data so handlers
+    # can use them as injected parameters.
     dp.workflow_data["service"] = service
+    dp.workflow_data["scheduler"] = scheduler
 
     # Auth middleware runs first; unauth updates are cancelled before
     # any router is invoked.
@@ -114,6 +125,7 @@ def build_dispatcher(
     # the operator-bot service and the test suite from coexisting.
     dp.include_router(build_start_router())
     dp.include_router(build_positions_router())
+    dp.include_router(build_scheduler_router())
     dp.include_router(build_close_router())
 
     return dp
@@ -150,18 +162,24 @@ class OperatorBot:
 
         Raises:
             RuntimeError: If ``settings.operator.telegram_bot_token``
-                is None (the bot can't authenticate).
+                is None (the bot can't authenticate), or if the global
+                scheduler singleton has not been initialised (the bot
+                runs in-process with the scheduler per ADR-007).
         """
         token = self._settings.operator.telegram_bot_token
         if not token:
             raise RuntimeError(
                 "TELEGRAM_BOT_TOKEN is not configured; cannot start the operator bot"
             )
+        # The scheduler singleton is initialised by start_scheduler() in
+        # weather_forecast.main before the bot starts (ADR-007: in-process).
+        from weather_forecast.scheduler import get_global_scheduler
+
         self._bot = Bot(
             token=token,
             default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN_V2),
         )
-        self._dispatcher = build_dispatcher(self._settings, self._service)
+        self._dispatcher = build_dispatcher(self._settings, self._service, get_global_scheduler())
         logger.info("OperatorBot starting polling")
         # ``dispatch_polling`` is the high-level entry point. The
         # ``skip_updates`` flag is False: we want to see every message
