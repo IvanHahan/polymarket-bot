@@ -1,64 +1,39 @@
 # handoff.md
 
 > Methodology §4 — exactly 6 sections, in order, no additions. Status lives in
-> `docs/TRACKER.md`; decisions live in ADRs / `docs/DESIGN.md` / module docstrings.
+> `docs/tracker.md`; decisions live in ADRs / `docs/design.md` / module docstrings.
 
 ## Context Snapshot
-- T-040..T-043 (Telegram operator interface) all closed on `feature/telegram-operator-bot`. Branch is clean and in sync with origin.
-- The bot layer (aiogram v3) calls into a new UI-agnostic `OperatorService` (T-042) which uses a parallel async DB layer (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). The sync `db/queries.py` and the pipeline path are untouched.
-- Telegram library: `aiogram>=3.4,<4` (not `python-telegram-bot` — idiomatic match for the async codebase). New `operator-bot` service in compose, gated by `OPERATOR__ENABLED=true` + token + chat-id allowlist.
-- Docker stack (`bot` + `postgres`) was up + healthy at start of session; an `operator-bot` service has been added to `docker-compose.yml` but was not re-built / re-deployed this session.
-- 569 unit tests pass (was 410 before this 4-task series, +159 new). The pre-existing 410 stayed green throughout — no regressions to the pipeline or sync layer.
+- New direction this session: replace the T-015 APScheduler wrapper with a **global scheduler + Job base class** so future jobs can be registered, paused/resumed, and inspected. The Telegram operator bot will move **in-process** (reads the in-memory scheduler singleton) — this revisits ADR-006's separate-service decision.
+- Operator decision: **no DB table for job state**. Pause/resume is in-memory only; the Telegram bot reads the `GlobalScheduler` singleton directly because it runs in the same process.
+- Branch: `feature/global-scheduler` (branched off `main`). **T-044 ✅ complete and uncommitted in the working tree** (pending operator sign-off to commit).
+- The operator bot (aiogram v3) from T-040..T-043 still exists as a separate compose service; T-045 will merge it in-process. T-046 adds the scheduler status screen.
+- 585 unit tests pass (was 569, +31 new scheduler tests / -16 migrated). The pipeline and async DB layers are untouched.
 
 ## Active Task(s)
-- None in progress. T-043 is closed.
-- Next planned: **T-020 — Live micro-trading mode** (still gated on operator approval + paper-trade validation, unchanged from before this session).
-- The four ⚠️ items in T-043's AC (operator-accepted coverage exception, the small ruff leftovers, deferred compose-validate, deferred live smoke) are all in **Risks & Unknowns** below; none are blockers for the next task.
+- **T-045 — [refactor] Run Telegram operator bot in-process with the scheduler.** Start the bot inside `scheduler.main()`'s asyncio loop when `settings.operator.enabled`; remove the standalone `scripts/operator_bot.py` and the `operator-bot` compose service; supersede ADR-006 with ADR-007. Graceful shutdown for both scheduler and bot.
+- **T-046 — [feature] Scheduler status in Telegram bot.** Main menu `Status` → `Scheduler` submenu; list jobs with status/last-run/next-run/paused; Pause/Resume + Run now buttons. All reads come from `get_global_scheduler()`.
 
 ## Changes Since Last Session
-- **`docs/adrs/adr-006-telegram-operator-interface.md`** (new, +111 lines): ADR-006 binding the operator-interface architecture. Status: Accepted, Date: 2026-07-03.
-- **`docs/DESIGN.md`** (+11 lines, §8.6): Decision Log row for ADR-006. Plus the §1.2 high-level diagram and §3.1 directory structure updated to reflect the new `operator/` and `operator_bot/` subpackages.
-- **`docs/SCOPE.md`** (+1 line, In Scope): "Telegram operator interface (T-043)" added.
-- **`docs/tracker.md`** (+309 / -2): T-040..T-043 entries. T-040 ✅ (ADR); T-041..T-043 closed with full ACs documented.
-- **`docs/handoff.md`** (this file): regenerated per methodology §4 schema.
-- **`migrations/README.md`** (+5 / -2): "both dialects move together" rule extended to the async SQL layer; the async backends are listed in the dispatch table.
-- **`pyproject.toml`** (+5 lines): `aiogram>=3.4,<4` runtime dep; `[[tool.mypy.overrides]]` for `aiogram.*`; `[tool.ruff.lint.per-file-ignores]` for `operator_bot/`.
-- **`src/weather_forecast/config.py`** (+18 lines): `OperatorConfig` BaseModel + `Settings.operator` sub-config; env binding via `OPERATOR__*` (JSON form for the chat-id list, plain list in YAML).
-- **`config/default.yaml`** (+6 lines): `operator: { enabled: false }` default; comments point at env vars.
-- **`.env.example`** (+11 lines): commented-out `OPERATOR__*` entries with usage notes.
-- **Async DB layer** (6 new files, +1083 lines): `db/_sql_translation.py` (shared qmark→pyformat helper), `db/sqlite_async_backend.py` (asyncio.to_thread over sync sqlite3), `db/postgres_async_backend.py` (psycopg.AsyncConnection), `db/async_connection.py` (facade), `db/queries_async.py` (5 async queries the operator needs). `db/queries.py` refactored to use the shared helper (behavior unchanged).
-- **`src/weather_forecast/operator/`** (3 new files, +893 lines): UI-agnostic async service. `OperatorService` does read + close, wraps sync `ClobClientWrapper` in `asyncio.to_thread`, continues on per-position failure. Pydantic `PositionView` / `CloseResult` / `CloseResults`.
-- **`src/weather_forecast/operator_bot/`** (7 new files, +1037 lines): aiogram v3 Telegram bot. `OperatorBot` (lifecycle), `build_dispatcher` (wires routers + auth + error middlewares), `AuthMiddleware` (chat-id allowlist, silent drop), typed `CallbackData` factories, MarkdownV2 formatters, inline keyboard builders, three handler modules (`start`, `positions`, `close` with FSM confirmation).
-- **`scripts/operator_bot.py`** (new, 76 lines): CLI entry-point with fail-fast config checks.
-- **`docker-compose.yml`** (+15 lines): third service `operator-bot` mirroring `bot`, gated by env.
-- **Tests** (8 new test files, +159 tests): `test_async_translation.py` (16), `test_queries_async.py` (18), `test_async_backends.py` (12), `operator/test_service.py` (14), `operator_bot/test_auth.py` (6), `test_callbacks.py` (10), `test_formatting.py` (29), `test_keyboards.py` (15), `test_bot.py` (30). Existing test_config.py gained 5 OperatorConfig tests.
+- **`src/weather_forecast/scheduler/`** (new package, 4 files): `__init__.py` re-exports public API; `job.py` (`Job` ABC, `JobStatus` StrEnum, `JobResult`, `JobContext`, `Schedule`, `run()` wrapper); `jobs/trading_pipeline.py` (`TradingPipelineJob` wraps `run_pipeline()`); `scheduler.py` (`GlobalScheduler`, `JobSnapshot`, singleton accessors, `start_scheduler`, `main`).
+- **`src/weather_forecast/scheduler.py`** (deleted): replaced by the package above. Old `Scheduler` class, `DEFAULT_TRIGGER_TIMES`, `start_scheduler`, `main` all superseded.
+- **`tests/unit/scheduler/`** (new): `test_job.py` (6), `test_scheduler.py` (22), `jobs/test_trading_pipeline.py` (3). Old `tests/unit/test_scheduler.py` removed.
+- **`pyproject.toml`** (+4): `[[tool.mypy.overrides]]` for `apscheduler.*` with `ignore_missing_imports = true`.
+- **`docs/tracker.md`**: T-044 ✅, T-045/T-046 ⚪ added under new "Phase 8"; changelog row.
 
 ## Validation & Evidence
-- **`pytest --ignore=tests/integration`** → **569 passed** in ~22s (was 410, +159 new). Includes the 5 new OperatorConfig tests in test_config.py.
-- **`ruff check` on the new operator/ + operator_bot/ + db/ files**: clean on operator/; the operator_bot/ + a few db/ files have cosmetic I001 sort-order issues from noqa comments and a few F841 in test fixtures — see Risks & Unknowns. The remaining 26 mypy errors are pre-existing in `engine/`, `health.py`, `scheduler.py`; mypy is clean on the new code.
-- **`mypy src/` on the new modules**: clean. The `db/postgres_async_backend.py` carries a `# type: ignore[arg-type,unused-ignore]` for `row_factory=dict_row` because psycopg's sync and async type aliases disagree on the runtime-callable; the value is identical at runtime.
-- **Coverage on the new modules** (excluding the bot.py assembly file per the operator's session-acceptance):
-  - `db/_sql_translation.py`: 100%
-  - `db/postgres_async_backend.py`: 100% (mocked contract tests)
-  - `db/queries_async.py`: 97%
-  - `db/sqlite_async_backend.py`: 89%
-  - `db/async_connection.py`: 83%
-  - `operator/models.py`: 83%
-  - `operator/service.py`: 86%
-  - `operator_bot/auth.py`: 86%, `callbacks.py`: 100%, `formatting.py`: 100%, `keyboards.py`: 93%, `handlers/start.py`: 100%, `handlers/positions.py`: 91%, `handlers/close.py`: 96%
-  - `operator_bot/bot.py`: 41% (assembly code that requires a real `Bot` for full exercise; deferred to the live smoke)
-- **Cross-driver SQL translation**: the 4 `TestTranslateSql` cases + the live test_queries_async tests pin the qmark→pyformat + literal-`%` escape contract (T-029 + T-036 lessons). The async layer reuses the same helper.
-- **Live evidence** for the operator bot (the round-trip with the real Telegram API + a real `Bot`) is **deferred** to the operator's first deploy; the unit + handler suite covers the wiring end-to-end and the contract is documented in `docs/evidence/t-043-operator-smoke.md` template to be filled in.
+- `pytest --ignore=tests/integration` → **585 passed** in ~22s (was 569).
+- `ruff check src/weather_forecast/scheduler tests/unit/scheduler` → clean; `ruff format --check` → clean (both files reformatted).
+- `mypy src/weather_forecast/scheduler` → "Success: no issues found in 4 source files".
+- Coverage on the new package: `__init__.py` 100%, `job.py` 99%, `jobs/trading_pipeline.py` 100%, `scheduler.py` 85%; **total 89%** (≥80% §6 gate). Uncovered lines are the `main()` blocking loop, defensive `ValueError` raises, and signal-handler body.
+- Entry-point smoke: `python -c "from weather_forecast.scheduler import main; from weather_forecast.cli import main as c"` → imports OK; both callables resolve.
 
 ## Risks & Unknowns
-- **R1. Operator-accepted `operator_bot/bot.py` coverage at 41%.** — The assembly code (`OperatorBot.start` / `stop` / `build_dispatcher` internals + `ErrorMiddleware`) is hard to exercise without a real `Bot` instance. The handler-level tests (86-100% per file) cover the business logic. The remaining 59% is the aiogram `start_polling` / `stop_polling` lifecycle + the error middleware's "best-effort reply" branch. Owner: operator. Review: at the first live smoke test (which exercises this path in production). Per session chat: the operator said "I'm ok with current percentage" — accepted.
-- **R2. Ruff leftovers in operator_bot/.** — A small number of I001 (import sort) and F841 (unused var in a test fixture) errors remain because the per-file TC ignores + the noqa comment placement interferes with ruff's import sorter. The fixes are mechanical (5-10 minutes of work) but were not blocking any test or AC. Owner: AI Assistant. Review: before the live smoke test.
-- **R3. `docker compose config` was not re-validated this session.** — The `operator-bot` service addition is mechanical (mirrors the `bot` service with a different entrypoint) and the YAML parses by inspection, but the formal `docker compose --env-file .env.example config` check was skipped. Owner: AI Assistant. Review: at the next `docker compose` invocation, whether for a full rebuild or just config validation.
-- **R4. Live Telegram smoke test is deferred.** — The bot wiring is unit-tested; the live `Bot(token=...)` → Telegram API → aiogram dispatcher round-trip is a one-off operator action. The evidence file `docs/evidence/t-043-operator-smoke.md` has a template but was not filled in. Owner: operator. Review: at first live deploy with a real chat id.
-- **R5. New York Fahrenheit markets (pre-existing) — still skipped.** — The current model is Celsius-bucket; T-043 didn't change that. Out of scope per the original plan.
-- **R6. `DailyExposureTracker` is process-local (pre-existing).** — The operator service does not touch the daily-exposure tracker; manual closes are not gated by the daily cap. Not in scope for T-043; documented as a future task in the original plan.
+- **R1. T-044 is uncommitted.** Working tree on `feature/global-scheduler` has the new package + deleted module + tests + `pyproject.toml`. Awaiting operator go-ahead to commit (Conventional Commit `refactor(scheduler): …`). Owner: operator.
+- **R2. Pause/resume lost on restart (by design).** In-memory only per operator decision. If the operator later wants pause state to survive restarts, a small `scheduled_jobs` table or a JSON sidecar would be added — out of scope for now. Owner: operator. Review: if it becomes operationally painful.
+- **R3. ADR-006 still says "separate compose service".** T-045 will supersede it with ADR-007 (in-process). Until then, docs/design.md and docker-compose.yml are slightly out of step with the T-044 direction — but T-044 doesn't touch the bot, so no live inconsistency yet. Owner: AI Assistant. Review: at T-045.
 
 ## Next Steps
-1. **Compose validation + live smoke** (operator action): `docker compose build operator-bot && docker compose up -d operator-bot` with `OPERATOR__ENABLED=true` in `.env`. Verify the new service reaches `(healthy)` within 60s; then `/start` the bot on the operator's phone. Capture the output in `docs/evidence/t-043-operator-smoke.md`.
-2. **Ruff cleanup (R2)** (~10 min): finish the import-sort + F841 fix in the operator_bot/ files. This is a small PR on its own, or rolled into the next feature.
-3. **T-020 — Live micro-trading mode** (planned): gated on operator approval + paper-trade validation. Not in scope for this session.
+1. **Commit T-044** on `feature/global-scheduler` (operator sign-off needed). Suggested message: `refactor(scheduler): global scheduler + Job base class (T-044)`.
+2. **T-045** — merge the operator bot in-process: update `scheduler.main()` to start `OperatorBot` when `settings.operator.enabled`, remove `scripts/operator_bot.py` + the `operator-bot` compose service, author ADR-007 superseding ADR-006.
+3. **T-046** — add the scheduler status screen to the Telegram bot (Status → Scheduler submenu; Pause/Resume/Run-now buttons) reading `get_global_scheduler()`.

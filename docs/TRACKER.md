@@ -769,10 +769,65 @@ None currently.
 
 ---
 
+## Phase 8: Global Scheduler & In-Process Operator Bot
+
+## T-044 — [refactor] Global scheduler with Job base class
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-03, completed 2026-07-03
+- Scope: scope.md § In Scope (6-hour pipeline orchestration); new global scheduler + job/command abstraction
+- Design: design.md §3.2 (Scheduler); supersedes the T-015 APScheduler wrapper with a Job-based registry
+- Acceptance criteria:
+  - ✅ `src/weather_forecast/scheduler/` package created with `__init__.py`, `job.py`, `scheduler.py`, and `jobs/trading_pipeline.py`
+  - ✅ Base `Job` class defines: `job_id`, `name`, `schedule`, `execute()`, `pause()`, `resume()`, `is_paused`, `status`, `last_run`, `next_run`, plus a `run()` wrapper that tracks status + catches exceptions
+  - ✅ `TradingPipelineJob` wraps `run_pipeline()` and preserves the 6-hourly 00:15/06:15/12:15/18:15 UTC schedule
+  - ✅ `GlobalScheduler` uses APScheduler internally, supports `register()` / `deregister()` / `start()` / `shutdown()` / `get_status()` / `pause_job()` / `resume_job()` / `run_job_now()`
+  - ✅ Module-level singleton accessors: `get_global_scheduler()`, `set_global_scheduler()`, `reset_global_scheduler()`
+  - ✅ Pause/resume is in-memory only (no DB table); paused jobs skip future scheduled runs until resumed
+  - ✅ Existing entry points (`weather-bot` console script, `python -m weather_forecast`) still boot and schedule the pipeline
+  - ✅ All existing scheduler tests migrated to the new API; new unit tests cover `GlobalScheduler`, `Job`, and `TradingPipelineJob`
+- Evidence: branch `feature/global-scheduler`; new package `src/weather_forecast/scheduler/` (`__init__.py`, `job.py`, `scheduler.py`, `jobs/trading_pipeline.py`); old `src/weather_forecast/scheduler.py` removed; tests `tests/unit/scheduler/{test_job,test_scheduler}.py` + `tests/unit/scheduler/jobs/test_trading_pipeline.py`. **585 unit tests pass** (was 569, +31 new / -16 migrated). `ruff` + `mypy` clean on the new package; coverage 89% (`job.py` 99%, `scheduler.py` 85%, `jobs/trading_pipeline.py` 100%, `__init__.py` 100%).
+- Dependencies: T-015 (✅), T-043 (✅)
+- Notes: Pause/resume is in-memory only (lost on restart) — acceptable per operator decision ("we don't need the table"). The singleton is set explicitly in `start_scheduler()` / `main()`, not auto-created on import, so tests can reset it. Foundation for T-045 (in-process operator bot) and T-046 (scheduler status in Telegram).
+
+## T-045 — [refactor] Run Telegram operator bot in-process with the scheduler
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Scope: scope.md § In Scope (operator interface); ADR-006 revisit
+- Design: ADR-006 will be superseded by a new ADR: Telegram bot runs in the same process as the scheduler so it can access the in-memory singleton
+- Acceptance criteria:
+  - `weather_forecast.scheduler.main()` starts the `GlobalScheduler` and, if `settings.operator.enabled`, starts the `OperatorBot` in the same asyncio loop
+  - `scripts/operator_bot.py` standalone entry point is removed or deprecated (no longer needed)
+  - `docker-compose.yml` no longer defines a separate `operator-bot` service
+  - Graceful shutdown stops both the scheduler and the bot cleanly
+  - ADR-006 status updated to `Superseded by ADR-007` and `docs/adrs/adr-007-in-process-operator-bot.md` created
+  - `docs/design.md` updated to reflect the in-process operator bot architecture
+- Evidence: (will be added)
+- Dependencies: T-044
+- Notes: This reverses the separate-service decision in ADR-006 because the operator wants the Telegram bot to read the in-memory scheduler singleton.
+
+## T-046 — [feature] Scheduler status in Telegram operator bot
+- Owner: AI Assistant
+- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Scope: scope.md § In Scope (observability, operator interface)
+- Design: design.md §6 (Observability); uses the in-process `GlobalScheduler` singleton
+- Acceptance criteria:
+  - Main menu (`/start`) gains a `Status` button alongside `Positions`
+  - Status submenu includes a `Scheduler` button
+  - Scheduler view lists registered jobs with: name, status (idle/running/paused), last run time, next run time
+  - Each job row has `Pause` / `Resume` and `Run now` buttons
+  - Paused jobs are visually distinct (e.g., ⏸️ prefix)
+  - Handler tests cover: status menu navigation, pause/resume, run now, refresh
+  - `mypy` / `ruff` clean on new handler code
+- Evidence: (will be added)
+- Dependencies: T-044, T-045
+- Notes: No DB table needed; all state comes from the in-memory `GlobalScheduler` singleton.
+
+---
+
 ## Task Numbering
 
-**Current highest number:** T-043
-**Next task:** T-044
+**Current highest number:** T-046
+**Next task:** T-047
 
 ---
 
@@ -798,6 +853,7 @@ None currently.
 | 2026-07-02 | **Session C complete.** T-036 ✅ — all 8 smoke-test ACs pass (build, up, healthy<60s, 6 tables, one cycle writes rows via new `scripts/run_once.py`, `metrics.py` reads back, `down` preserves volume, `down -v` re-bootstraps). **The smoke test surfaced 3 cross-driver bugs** unreachable by the SQLite-only unit suite, all fixed: `engine/bias.py`+`scripts/metrics.py`+`scripts/paper_trade.py` bypassed `queries._execute` (`?` placeholders); `metrics._query_scalar` used `row[0]` (fails on psycopg `dict_row`); `queries._execute` didn't escape literal `%` (pyformat). Fixes centralized in `queries._execute` + 4 regression tests (`TestExecuteDriverTranslation`); 404 unit tests (was 400). Pre-existing **Gamma** bug surfaced (`get_weather_markets` missing) — filed T-038 (unrelated to Postgres). Evidence: `docs/evidence/t-036-compose-smoke.md`. | AI Assistant |
 | 2026-07-03 | **T-038 ✅ + T-039 filed.** T-038 (Gamma `get_weather_markets` AttributeError): fixed — `pipeline.py:150` now calls the real `fetch_weather_markets()`; root cause was test/code drift (bare `MagicMock` hid the wrong method name). Regression test `TestGammaMethodContract` pins the contract (405 unit tests). Verified live in Docker: Gamma API returns 200, no AttributeError. Fixing T-038 **revealed T-039**: the Gamma `tag_slug=weather` query returns 100 markets but 0/100 are weather/temperature (returns generic markets like "Rihanna Album before GTA VI"); `question=` param also ignored. T-039 = query/endpoint correctness (independent root cause). | AI Assistant |
 | 2026-07-03 | **T-040 ✅ + T-041 ✅ + T-042 ✅ + T-043 ✅ — Telegram operator interface complete.** Four-task series on `feature/telegram-operator-bot`. ADR-006 (binding the architecture: aiogram v3, separate compose service, async DB layer, chat_id allowlist, DRY_RUN gating) + `aiogram>=3.4,<4` runtime dep + `OperatorConfig` (`OPERATOR__*` env vars) + parallel async DB layer (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests; the sync `db/queries.py` and pipeline path are untouched) + UI-agnostic async `OperatorService` + aiogram bot with `AuthMiddleware` + MarkdownV2 formatters + inline keyboards (one ``Positions`` button on the main menu; per-position `Close #N` + `Close all` / `Close profitable` with FSM confirmation) + `scripts/operator_bot.py` CLI entry-point + `operator-bot` compose service. 569 unit tests pass (was 410, +159 new); ruff + mypy clean on the new code. 4 commits on `feature/telegram-operator-bot` (T-040..T-043). Live Docker smoke + final ruff cleanup are deferred to a follow-up. Full handoff refreshed per methodology §4 schema. | AI Assistant |
+| 2026-07-03 | **T-044 🔵→✅ — Global scheduler + Job base class.** New `src/weather_forecast/scheduler/` package: `job.py` (`Job` ABC, `JobStatus` StrEnum, `JobResult`, `JobContext`, `Schedule`; `run()` wrapper tracks status + catches exceptions), `jobs/trading_pipeline.py` (`TradingPipelineJob` wraps `run_pipeline()`), `scheduler.py` (`GlobalScheduler` over APScheduler with register/deregister/start/shutdown/pause/resume/run-now/get-status; module-level singleton `get_global_scheduler`/`set_global_scheduler`/`reset_global_scheduler`; in-memory pause/resume, no DB table). Old `src/weather_forecast/scheduler.py` removed; entry points (`python -m weather_forecast`, `weather-bot`) unchanged via `__init__.py` re-export. `pyproject.toml` gains `apscheduler.*` mypy override. 585 unit tests pass (was 569, +31 new / -16 migrated scheduler tests); ruff + mypy clean; 89% coverage on the package. Foundation for T-045 (in-process operator bot) + T-046 (scheduler status in Telegram). | AI Assistant |
 
 ---
 
