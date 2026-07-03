@@ -37,7 +37,7 @@ class TestBuildServices:
 
     def test_operator_disabled_registers_price_monitor(self) -> None:
         """When operator is disabled, only the price monitor is registered."""
-        with patch("weather_forecast.trader.PriceMonitorService") as mock_svc_cls:
+        with patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_svc_cls:
             mock_svc = MagicMock()
             mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc
@@ -50,9 +50,9 @@ class TestBuildServices:
     def test_operator_enabled_registers_both_services(self) -> None:
         """When operator is enabled, both the bot and the price monitor are registered."""
         with (
-            patch("weather_forecast.operator_bot.OperatorBotService") as mock_bot_cls,
+            patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
-            patch("weather_forecast.trader.PriceMonitorService") as mock_mon_cls,
+            patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_mon_cls,
         ):
             mock_bot = MagicMock()
             mock_bot.service_id = "operator_bot"
@@ -67,7 +67,7 @@ class TestBuildServices:
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.exit_.price_target_delta`` is passed to ``PriceMonitorService``."""
-        with patch("weather_forecast.trader.PriceMonitorService") as mock_svc_cls:
+        with patch("weather_forecast.services.price_monitor.PriceMonitorService") as mock_svc_cls:
             mock_svc = MagicMock()
             mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc
@@ -177,7 +177,7 @@ class TestOperatorBotServiceContract:
     """Smoke: the OperatorBotService adapter calls the bot's start/stop.
 
     Patches the ``OperatorBot`` symbol at the location it's imported
-    (``weather_forecast.operator_bot.service``), since patching
+    (``weather_forecast.services.telegrambot``), since patching
     ``weather_forecast.operator_bot.OperatorBot`` does not affect the
     service module's local binding.
     """
@@ -185,14 +185,14 @@ class TestOperatorBotServiceContract:
     async def test_start_runs_bot_and_marks_stopped_on_clean_return(self) -> None:
         """``start()`` schedules ``_run``; when ``bot.start()`` returns, the service is STOPPED."""
         with (
-            patch("weather_forecast.operator_bot.service.OperatorBot") as mock_bot_cls,
+            patch("weather_forecast.services.telegrambot.OperatorBot") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            from weather_forecast.operator_bot import OperatorBotService
-            from weather_forecast.service import ServiceStatus
+            from weather_forecast.services.telegrambot import OperatorBotService
+            from weather_forecast.services import ServiceStatus
 
             svc = OperatorBotService(MagicMock(), MagicMock())
             await svc.start()
@@ -207,14 +207,14 @@ class TestOperatorBotServiceContract:
     async def test_stop_closes_bot_session_then_cancels_task(self) -> None:
         """``stop()`` calls ``bot.stop()`` first, then ``super().stop()`` cancels the task."""
         with (
-            patch("weather_forecast.operator_bot.service.OperatorBot") as mock_bot_cls,
+            patch("weather_forecast.services.telegrambot.OperatorBot") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            from weather_forecast.operator_bot import OperatorBotService
-            from weather_forecast.service import ServiceStatus
+            from weather_forecast.services.telegrambot import OperatorBotService
+            from weather_forecast.services import ServiceStatus
 
             svc = OperatorBotService(MagicMock(), MagicMock())
             await svc.start()
@@ -227,8 +227,8 @@ class TestOperatorBotServiceContract:
 
     async def test_stop_before_start_is_noop(self) -> None:
         """``stop()`` before ``start()`` is a no-op (no task, no bot)."""
-        from weather_forecast.operator_bot import OperatorBotService
-        from weather_forecast.service import ServiceStatus
+        from weather_forecast.services.telegrambot import OperatorBotService
+        from weather_forecast.services import ServiceStatus
 
         svc = OperatorBotService(MagicMock(), MagicMock())
         await svc.stop()

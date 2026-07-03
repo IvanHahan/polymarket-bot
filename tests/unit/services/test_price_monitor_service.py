@@ -12,8 +12,8 @@ import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.service import ServiceStatus
-from weather_forecast.trader.service import (
+from weather_forecast.services import ServiceStatus
+from weather_forecast.services.price_monitor import (
     PositionWatch,
     PriceMonitorService,
     _should_exit,
@@ -117,7 +117,7 @@ def _patched_db(rows: list[dict[str, Any]]) -> Any:
     class _CM:
         def __enter__(self) -> _CM:
             self._conn_patcher = patch(
-                "weather_forecast.trader.service.async_connection.get_async_connection",
+                "weather_forecast.services.price_monitor.async_connection.get_async_connection",
                 fake_get_async_connection,
             )
             self._conn_patcher.__enter__()
@@ -286,7 +286,7 @@ class TestRunNoPositions:
         with (
             _patched_db([]),
             patch(
-                "weather_forecast.trader.service.websockets.connect",
+                "weather_forecast.services.price_monitor.websockets.connect",
             ) as mock_connect,
         ):
             svc = PriceMonitorService()
@@ -305,7 +305,7 @@ class TestRunWithPositions:
         with _patched_db(rows):
             factory = make_fake_ws_factory([[]])
             with patch(
-                "weather_forecast.trader.service.websockets.connect",
+                "weather_forecast.services.price_monitor.websockets.connect",
                 factory,
             ):
                 svc = PriceMonitorService()
@@ -326,7 +326,7 @@ class TestRunWithPositions:
         with _patched_db([_row(side="BUY")]):
             factory = make_fake_ws_factory([[]])
             with patch(
-                "weather_forecast.trader.service.websockets.connect",
+                "weather_forecast.services.price_monitor.websockets.connect",
                 factory,
             ):
                 svc = PriceMonitorService()
@@ -341,7 +341,7 @@ class TestRunWithPositions:
         with _patched_db([_row(side="SELL")]):
             factory = make_fake_ws_factory([[]])
             with patch(
-                "weather_forecast.trader.service.websockets.connect",
+                "weather_forecast.services.price_monitor.websockets.connect",
                 factory,
             ):
                 svc = PriceMonitorService()
@@ -356,7 +356,7 @@ class TestRunWithPositions:
         with _patched_db([_row()]):
             factory = make_fake_ws_factory([[]])
             with patch(
-                "weather_forecast.trader.service.websockets.connect",
+                "weather_forecast.services.price_monitor.websockets.connect",
                 factory,
             ):
                 svc = PriceMonitorService(price_target_delta=0.42)
@@ -390,7 +390,7 @@ class TestRunWithPositions:
                 return ws
 
             with patch(
-                "weather_forecast.trader.service.websockets.connect",
+                "weather_forecast.services.price_monitor.websockets.connect",
                 factory,
             ):
                 svc = PriceMonitorService()
@@ -423,7 +423,7 @@ class TestHandleMessage:
         return svc
 
     def test_emits_exit_signal_and_removes_position(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -437,7 +437,7 @@ class TestHandleMessage:
         assert "tk-abc" not in svc._positions
 
     def test_ignores_unknown_token(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -447,7 +447,7 @@ class TestHandleMessage:
         assert "tk-abc" in svc._positions
 
     def test_ignores_non_json(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -456,7 +456,7 @@ class TestHandleMessage:
         assert signals == []
 
     def test_ignores_missing_price(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -465,7 +465,7 @@ class TestHandleMessage:
         assert signals == []
 
     def test_ignores_missing_token_id(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -474,7 +474,7 @@ class TestHandleMessage:
         assert signals == []
 
     def test_ignores_non_numeric_price(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -483,7 +483,7 @@ class TestHandleMessage:
         assert signals == []
 
     def test_accepts_mid_field(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -492,7 +492,7 @@ class TestHandleMessage:
         assert len(signals) == 1
 
     def test_no_signal_when_target_not_met(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         signals: list[ExitSignal] = []
         svc = self._build()
@@ -502,7 +502,7 @@ class TestHandleMessage:
         assert "tk-abc" in svc._positions
 
     def test_callback_exception_handled(self) -> None:
-        from weather_forecast.trader.service import ExitSignal
+        from weather_forecast.services.price_monitor import ExitSignal
 
         def bad_cb(_s: ExitSignal) -> None:
             raise RuntimeError("callback error")
@@ -543,11 +543,11 @@ class TestReconnection:
 
             with (
                 patch(
-                    "weather_forecast.trader.service.websockets.connect",
+                    "weather_forecast.services.price_monitor.websockets.connect",
                     factory,
                 ),
                 patch(
-                    "weather_forecast.trader.service._INITIAL_BACKOFF_SECONDS",
+                    "weather_forecast.services.price_monitor._INITIAL_BACKOFF_SECONDS",
                     0.01,
                 ),
             ):
@@ -587,11 +587,11 @@ class TestLifecycle:
             factory = make_fake_ws_factory([[]])
             with (
                 patch(
-                    "weather_forecast.trader.service.websockets.connect",
+                    "weather_forecast.services.price_monitor.websockets.connect",
                     factory,
                 ),
                 patch(
-                    "weather_forecast.trader.service._INITIAL_BACKOFF_SECONDS",
+                    "weather_forecast.services.price_monitor._INITIAL_BACKOFF_SECONDS",
                     0.01,
                 ),
             ):

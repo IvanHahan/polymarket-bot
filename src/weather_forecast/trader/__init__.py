@@ -1,21 +1,13 @@
-"""Trader layer — CLOB client, position sizing, and price monitoring."""
+"""Trader layer — CLOB client and position sizing."""
 
 from weather_forecast.trader.clob import (
     ClobClientWrapper,
     OrderValidationError,
     WalletNotConfiguredError,
 )
-from weather_forecast.trader.service import (
-    ExitSignal,
-    PositionWatch,
-    PriceMonitorService,
-)
 
 __all__ = [
     "ClobClientWrapper",
-    "ExitSignal",
     "OrderValidationError",
-    "PositionWatch",
-    "PriceMonitorService",
     "WalletNotConfiguredError",
 ]

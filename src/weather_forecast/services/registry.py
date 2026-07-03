@@ -1,7 +1,7 @@
 """Service registry: tracks and orchestrates long-lived services.
 
 The :class:`ServiceRegistry` is the supervisor for the
-:class:`weather_forecast.service.service.Service` instances registered
+:class:`weather_forecast.services.service.Service` instances registered
 with it. It is the process-level peer of ``GlobalScheduler``: the
 scheduler manages scheduled (cron) work; the registry manages
 unscheduled, long-lived services.
@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import logging
 
-from weather_forecast.service.service import Service, ServiceSnapshot, ServiceStatus
+from weather_forecast.services.service import Service, ServiceSnapshot, ServiceStatus
 
 logger = logging.getLogger(__name__)
 

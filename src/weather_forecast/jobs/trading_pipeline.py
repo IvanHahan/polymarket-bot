@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 
+from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
 from weather_forecast.pipeline import run_pipeline
-from weather_forecast.scheduler.job import Job, JobContext, JobResult, Schedule
 
 logger = logging.getLogger(__name__)
 

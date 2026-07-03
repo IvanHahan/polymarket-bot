@@ -9,8 +9,8 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 import pytest
 
-from weather_forecast.scheduler.job import Job, JobContext, JobResult, JobStatus, Schedule
-from weather_forecast.scheduler.scheduler import (
+from weather_forecast.jobs.job import Job, JobContext, JobResult, JobStatus, Schedule
+from weather_forecast.jobs.scheduler import (
     GlobalScheduler,
     get_global_scheduler,
     reset_global_scheduler,
@@ -191,7 +191,7 @@ class TestStartScheduler:
             ),
         )
         monkeypatch.setattr(
-            "weather_forecast.scheduler.scheduler.get_settings",
+            "weather_forecast.jobs.scheduler.get_settings",
             lambda: settings,
         )
         reset_global_scheduler()
@@ -211,7 +211,7 @@ class TestStartScheduler:
             ),
         )
         monkeypatch.setattr(
-            "weather_forecast.scheduler.scheduler.get_settings",
+            "weather_forecast.jobs.scheduler.get_settings",
             lambda: settings,
         )
         reset_global_scheduler()

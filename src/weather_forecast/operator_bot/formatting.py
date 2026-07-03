@@ -17,7 +17,7 @@ from weather_forecast.operator.models import (
     CloseResults,
     PositionView,
 )
-from weather_forecast.scheduler import JobSnapshot
+from weather_forecast.jobs import JobSnapshot
 
 #: MarkdownV2 reserved characters (per Telegram Bot API docs).
 _RESERVED = set(r"_*[]()~`>#+-=|{}.!")

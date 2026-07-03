@@ -2,7 +2,7 @@
 
 A ``Service`` is a long-lived, in-process entity that the bot starts at
 process boot and stops at shutdown. It is the sibling of
-:class:`weather_forecast.scheduler.job.Job`: ``Job`` is for scheduled
+:class:`weather_forecast.jobs.job.Job`: ``Job`` is for scheduled
 (cron) work that fires periodically; ``Service`` is for unscheduled,
 event-driven work that runs until stopped.
 
@@ -16,14 +16,14 @@ Two concrete shapes motivate the abstraction:
   non-asyncio backend; the default ``_run`` raises ``NotImplementedError``
   and is unused.
 
-The :class:`weather_forecast.service.registry.ServiceRegistry` is the
+The :class:`weather_forecast.services.registry.ServiceRegistry` is the
 supervisor that tracks state for the services registered with it. It
 does not auto-restart on failure — Docker's ``restart: unless-stopped``
 handles process-level recovery, and the registry surfaces failures in
 ``get_status()`` for the operator.
 
 Lives at the top level of the ``weather_forecast`` package as a peer
-of ``scheduler/`` — the scheduler manages scheduled work; the service
+of ``jobs/`` — the jobs package manages scheduled work; the service
 abstraction manages long-lived, unscheduled work. See
 ``docs/adrs/adr-008-service-abstraction.md``.
 """

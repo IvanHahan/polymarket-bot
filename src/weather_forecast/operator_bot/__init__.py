@@ -17,6 +17,5 @@ in-process with the scheduler); ADR-006 (separate service) is superseded.
 """
 
 from weather_forecast.operator_bot.bot import OperatorBot, build_dispatcher
-from weather_forecast.operator_bot.service import OperatorBotService
 
-__all__ = ["OperatorBot", "OperatorBotService", "build_dispatcher"]
+__all__ = ["OperatorBot", "build_dispatcher"]

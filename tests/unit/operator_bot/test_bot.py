@@ -129,7 +129,7 @@ def mock_scheduler() -> MagicMock:
     ``get_status()`` returns an empty job list by default; per-job action
     methods are no-ops. Handler tests pass this directly to handlers.
     """
-    from weather_forecast.scheduler import GlobalScheduler
+    from weather_forecast.jobs import GlobalScheduler
 
     scheduler = MagicMock(spec=GlobalScheduler)
     scheduler.get_status.return_value = []

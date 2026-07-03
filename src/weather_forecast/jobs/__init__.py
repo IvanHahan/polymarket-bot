@@ -1,4 +1,4 @@
-"""Global scheduler package.
+"""Jobs package — scheduled work for the trading bot.
 
 Re-exports the public API: the :class:`GlobalScheduler`, the base
 :class:`Job`, the built-in :class:`TradingPipelineJob`, the singleton
@@ -7,15 +7,8 @@ accessors, and the ``main`` entry point.
 
 from __future__ import annotations
 
-from weather_forecast.scheduler.job import (
-    Job,
-    JobContext,
-    JobResult,
-    JobStatus,
-    Schedule,
-)
-from weather_forecast.scheduler.jobs.trading_pipeline import TradingPipelineJob
-from weather_forecast.scheduler.scheduler import (
+from weather_forecast.jobs.job import Job, JobContext, JobResult, JobStatus, Schedule
+from weather_forecast.jobs.scheduler import (
     GlobalScheduler,
     JobSnapshot,
     get_global_scheduler,
@@ -23,6 +16,7 @@ from weather_forecast.scheduler.scheduler import (
     set_global_scheduler,
     start_scheduler,
 )
+from weather_forecast.jobs.trading_pipeline import TradingPipelineJob
 
 __all__ = [
     "GlobalScheduler",

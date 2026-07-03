@@ -32,7 +32,7 @@ from weather_forecast.operator_bot.keyboards import (
     scheduler_keyboard,
     status_menu_keyboard,
 )
-from weather_forecast.scheduler import GlobalScheduler
+from weather_forecast.jobs import GlobalScheduler
 
 logger = logging.getLogger(__name__)
 

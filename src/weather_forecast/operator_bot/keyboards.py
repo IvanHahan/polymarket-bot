@@ -24,7 +24,7 @@ from weather_forecast.operator_bot.callbacks import (
     SchedulerJobCallback,
     StatusCallback,
 )
-from weather_forecast.scheduler import JobSnapshot
+from weather_forecast.jobs import JobSnapshot
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:

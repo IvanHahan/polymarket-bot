@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from weather_forecast.scheduler.job import Job, JobContext, JobResult, JobStatus, Schedule
+from weather_forecast.jobs.job import Job, JobContext, JobResult, JobStatus, Schedule
 
 
 class ConcreteJob(Job):

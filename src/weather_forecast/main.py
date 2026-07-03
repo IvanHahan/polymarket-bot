@@ -17,8 +17,8 @@ import signal
 from typing import TYPE_CHECKING
 
 from weather_forecast.config import get_settings
-from weather_forecast.scheduler.scheduler import start_scheduler
-from weather_forecast.service import ServiceRegistry
+from weather_forecast.jobs.scheduler import start_scheduler
+from weather_forecast.services import ServiceRegistry
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -43,8 +43,8 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     before the monitor so the monitor's network thread stops first
     on shutdown.
     """
-    from weather_forecast.operator_bot import OperatorBotService
-    from weather_forecast.trader import PriceMonitorService
+    from weather_forecast.services.price_monitor import PriceMonitorService
+    from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()

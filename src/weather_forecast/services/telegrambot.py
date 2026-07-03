@@ -1,7 +1,7 @@
 """Service adapter for the Telegram operator bot.
 
 Wraps the existing :class:`OperatorBot` class as a
-:class:`weather_forecast.service.Service`, so the bot is registered
+:class:`weather_forecast.services.service.Service`, so the bot is registered
 and supervised by the process-level :class:`ServiceRegistry` (T-047)
 alongside any future long-lived services (e.g. the WebSocket price
 monitor in T-049).
@@ -21,7 +21,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from weather_forecast.operator_bot.bot import OperatorBot
-from weather_forecast.service import Service
+from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings

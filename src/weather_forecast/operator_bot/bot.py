@@ -32,7 +32,7 @@ from weather_forecast.operator_bot.handlers import (
     build_scheduler_router,
     build_start_router,
 )
-from weather_forecast.scheduler import GlobalScheduler
+from weather_forecast.jobs import GlobalScheduler
 from weather_forecast.trader.clob import (
     ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
 )
@@ -173,7 +173,7 @@ class OperatorBot:
             )
         # The scheduler singleton is initialised by start_scheduler() in
         # weather_forecast.main before the bot starts (ADR-007: in-process).
-        from weather_forecast.scheduler import get_global_scheduler
+        from weather_forecast.jobs import get_global_scheduler
 
         self._bot = Bot(
             token=token,

@@ -54,7 +54,7 @@ from websockets.exceptions import ConnectionClosed
 
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.operator.service import _row_to_position_view
-from weather_forecast.service import Service
+from weather_forecast.services.service import Service
 
 logger = logging.getLogger(__name__)
 

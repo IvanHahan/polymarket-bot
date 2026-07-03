@@ -6,12 +6,8 @@ import asyncio
 
 import pytest
 
-from weather_forecast.service import (
-    Service,
-    ServiceRegistry,
-    ServiceSnapshot,
-    ServiceStatus,
-)
+from weather_forecast.services import Service, ServiceRegistry, ServiceSnapshot, ServiceStatus
+
 
 # ----------------------------------------------------------------------
 # Test doubles
@@ -53,7 +49,6 @@ class LoopOwnerService(Service):
     async def _run(self) -> None:
         self._mark_running()
         await self._stop_event.wait()
-        # clean return -> done-callback marks STOPPED
 
     def trigger_stop(self) -> None:
         self._stop_event.set()
@@ -65,11 +60,11 @@ class FlakyStartService(Service):
     def __init__(self, service_id: str) -> None:
         super().__init__(service_id, f"Flaky {service_id}")
 
-    async def start(self) -> None:  # type: ignore[override]
+    async def start(self) -> None:
         self._mark_starting()
         raise RuntimeError("kaboom")
 
-    async def stop(self) -> None:  # type: ignore[override]
+    async def stop(self) -> None:
         self._mark_stopped()
 
     async def _run(self) -> None:  # unused; required by abstract base
@@ -103,7 +98,7 @@ class TestRegistryRegistration:
 
     def test_unregister_unknown_is_silent(self) -> None:
         reg = ServiceRegistry()
-        reg.unregister("nope")  # no raise
+        reg.unregister("nope")
 
     def test_get_returns_service(self) -> None:
         reg = ServiceRegistry()
@@ -161,11 +156,9 @@ class TestRegistryStartAll:
         reg.register(a)
         reg.register(b)
         await reg.start_all()
-        # Yield to let the tasks enter _run
         await asyncio.sleep(0)
         assert a.status == ServiceStatus.RUNNING
         assert b.status == ServiceStatus.RUNNING
-        # Cleanly shut them down
         a.trigger_stop()
         b.trigger_stop()
         await reg.stop_all()
@@ -184,7 +177,7 @@ class TestRegistryStartAll:
         svc = WorkerService("a")
         await svc.start()
         reg.register(svc)
-        await reg.start_all()  # no-op
+        await reg.start_all()
         assert svc.start_calls == 1
 
     async def test_start_all_skips_paused(self) -> None:
@@ -195,7 +188,7 @@ class TestRegistryStartAll:
         await svc.pause()
         await reg.start_all()
         assert svc.status == ServiceStatus.PAUSED
-        assert svc.start_calls == 1  # only the start() call
+        assert svc.start_calls == 1
 
     async def test_start_all_records_failure_on_exception(self) -> None:
         reg = ServiceRegistry()
@@ -230,15 +223,15 @@ class TestRegistryStopAll:
                 super().__init__(sid, sid)
                 self._order = order
 
-            async def start(self) -> None:  # type: ignore[override]
+            async def start(self) -> None:
                 self._mark_starting()
                 self._mark_running()
 
-            async def stop(self) -> None:  # type: ignore[override]
+            async def stop(self) -> None:
                 self._order.append(self.service_id)
                 self._mark_stopped()
 
-            async def _run(self) -> None:  # unused; required by abstract base
+            async def _run(self) -> None:
                 raise NotImplementedError
 
         reg.register(OrderedWorker("a"))
@@ -246,14 +239,13 @@ class TestRegistryStopAll:
         reg.register(OrderedWorker("c"))
         await reg.start_all()
         await reg.stop_all()
-        # Reverse order: c, b, a
         assert order == ["c", "b", "a"]
 
     async def test_stop_all_skips_already_stopped(self) -> None:
         reg = ServiceRegistry()
         svc = WorkerService("a")
         reg.register(svc)
-        await reg.stop_all()  # STOPPED -> no-op
+        await reg.stop_all()
         assert svc.stop_calls == 0
 
     async def test_stop_all_skips_paused(self) -> None:
@@ -261,9 +253,9 @@ class TestRegistryStopAll:
         svc = WorkerService("a")
         reg.register(svc)
         await svc.start()
-        await svc.pause()  # PAUSED, stop already called once
+        await svc.pause()
         await reg.stop_all()
-        assert svc.stop_calls == 1  # only the pause() call
+        assert svc.stop_calls == 1
 
     async def test_stop_all_continues_after_exception(self) -> None:
         reg = ServiceRegistry()
@@ -272,14 +264,14 @@ class TestRegistryStopAll:
             def __init__(self, service_id: str) -> None:
                 super().__init__(service_id, f"FlakyStop {service_id}")
 
-            async def start(self) -> None:  # type: ignore[override]
+            async def start(self) -> None:
                 self._mark_starting()
                 self._mark_running()
 
-            async def stop(self) -> None:  # type: ignore[override]
+            async def stop(self) -> None:
                 raise RuntimeError("kaboom")
 
-            async def _run(self) -> None:  # unused; required by abstract base
+            async def _run(self) -> None:
                 raise NotImplementedError
 
         flaky = FlakyStop("flaky")
@@ -287,7 +279,7 @@ class TestRegistryStopAll:
         reg.register(flaky)
         reg.register(good)
         await reg.start_all()
-        await reg.stop_all()  # should not raise; should still stop good
+        await reg.stop_all()
         assert good.stop_calls == 1
 
     async def test_stop_all_loop_owners_cancels_tasks(self) -> None:
@@ -298,7 +290,7 @@ class TestRegistryStopAll:
         reg.register(b)
         await reg.start_all()
         await asyncio.sleep(0)
-        await reg.stop_all()  # cancels tasks
+        await reg.stop_all()
         assert a.status == ServiceStatus.STOPPED
         assert b.status == ServiceStatus.STOPPED
 
@@ -330,17 +322,17 @@ class TestRegistryPerService:
         svc = WorkerService("a")
         await svc.start()
         reg.register(svc)
-        await reg.start("a")  # no-op
+        await reg.start("a")
         assert svc.start_calls == 1
 
     async def test_start_one_paused_is_noop(self) -> None:
         reg = ServiceRegistry()
         svc = WorkerService("a")
         reg.register(svc)
-        await svc.start()  # RUNNING
-        await svc.pause()  # RUNNING -> stop + mark PAUSED
-        await reg.start("a")  # PAUSED -> no-op
-        assert svc.start_calls == 1  # not called again
+        await svc.start()
+        await svc.pause()
+        await reg.start("a")
+        assert svc.start_calls == 1
 
     async def test_start_one_unknown_raises_key_error(self) -> None:
         reg = ServiceRegistry()

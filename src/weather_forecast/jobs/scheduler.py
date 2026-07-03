@@ -19,8 +19,8 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from weather_forecast.config import get_settings
-from weather_forecast.scheduler.job import Job, JobContext, Schedule
-from weather_forecast.scheduler.jobs.trading_pipeline import TradingPipelineJob
+from weather_forecast.jobs.job import Job, JobContext, Schedule
+from weather_forecast.jobs.trading_pipeline import TradingPipelineJob
 
 if TYPE_CHECKING:
     from collections.abc import Callable

@@ -28,7 +28,7 @@ from weather_forecast.operator_bot.formatting import (  # noqa: E402
     format_positions,
     format_scheduler,
 )
-from weather_forecast.scheduler import JobSnapshot  # noqa: E402
+from weather_forecast.jobs import JobSnapshot  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # escape_md2
