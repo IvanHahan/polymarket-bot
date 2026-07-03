@@ -142,6 +142,38 @@ class ExitConfig(BaseModel):
     hold_to_resolution: bool = True
 
 
+class OperatorConfig(BaseModel):
+    """Operator interface configuration (Telegram bot, T-043).
+
+    The bot is off by default. To enable it, set ``OPERATOR__ENABLED=true``
+    in the environment (or ``.env``) **and** provide both the bot token
+    and at least one allowed chat id — the entry-point script raises a
+    clear error if any of these is missing when ``enabled`` is true.
+
+    Env vars (highest priority; ``__`` is the pydantic-settings nested
+    delimiter and matches the project's existing convention — see
+    ``TRADING__MIN_EDGE`` etc.):
+
+        OPERATOR__ENABLED                — "true" to enable the operator-bot
+        OPERATOR__TELEGRAM_BOT_TOKEN     — bot token from @BotFather
+        OPERATOR__TELEGRAM_ALLOWED_CHAT_IDS
+                                          — JSON list of Telegram chat IDs
+                                            permitted to use the bot
+                                            (e.g. ``"[123,456,789]"``)
+
+    YAML (``config/default.yaml``) defaults to ``enabled: false``; the
+    bot token and chat ids are never defaulted (they must be set
+    explicitly in the environment or a private YAML override).
+    """
+
+    enabled: bool = False
+    telegram_bot_token: str | None = None
+    # pydantic-settings JSON-decodes complex env values; the canonical
+    # env form is therefore a JSON list (``"[123,456,789]"``), not CSV.
+    # In YAML use a plain list (``telegram_allowed_chat_ids: [123, 456]``).
+    telegram_allowed_chat_ids: list[int] = Field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Settings (environment + YAML)
 # ---------------------------------------------------------------------------
@@ -198,6 +230,9 @@ class Settings(BaseSettings):
 
     # Exit
     exit_: ExitConfig = Field(default_factory=ExitConfig, alias="exit")
+
+    # Operator interface (Telegram bot, T-043; see ADR-006)
+    operator: OperatorConfig = Field(default_factory=OperatorConfig)
 
     @classmethod
     def settings_customise_sources(
