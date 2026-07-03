@@ -742,13 +742,26 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 ### 8.6 ADR-006: Telegram Operator Interface via aiogram (Separate Compose Service)
 
 **Date:** 2026-07-03
-**Status:** Accepted
+**Status:** Superseded by ADR-007 (2026-07-03)
 
-**Summary:** Operator-only Telegram interface (`aiogram` v3) for listing and manually closing positions, running as a third service (`operator-bot`) in the Docker Compose stack alongside `bot` and `postgres`. Calls into a new UI-agnostic `OperatorService` that uses a new async DB layer in parallel with the existing sync one (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). Authorization is a `chat_id` allowlist; `DRY_RUN` gates order submission exactly like the existing pipeline.
+**Summary:** Operator-only Telegram interface (`aiogram` v3) for listing and manually closing positions, running as a third service (`operator-bot`) in the Docker Compose stack alongside `bot` and `postgres`. Calls into a new UI-agnostic `OperatorService` that uses a new async DB layer in parallel with the existing sync one (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests). Authorization is a `chat_id` allowlist; `DRY_RUN` gates order submission exactly like the existing pipeline. **Superseded by ADR-007:** the bot now runs in-process with the scheduler (one `bot` service) so it can read the in-memory `GlobalScheduler` singleton without a DB table.
 
 **Full record:** `docs/adrs/adr-006-telegram-operator-interface.md`
 
 **Related tasks:** T-040, T-041, T-042, T-043
+
+---
+
+### 8.7 ADR-007: Operator Bot Runs In-Process with the Scheduler
+
+**Date:** 2026-07-03
+**Status:** Accepted
+
+**Summary:** Supersedes ADR-006's separate-service decision. The Telegram operator bot runs in the same process as the `GlobalScheduler` (T-044), sharing the `bot` compose service. `weather_forecast.main.main()` (the package entry point) starts the scheduler and, when `settings.operator.enabled`, starts the `OperatorBot` in the main thread's asyncio loop; the bot reads scheduler state directly via `get_global_scheduler()` (no DB table). The `operator-bot` compose service and `scripts/operator_bot.py` are removed; signal handling is owned by `main()`. The scheduler subpackage is a library; bootstrap lives in `weather_forecast/main.py`.
+
+**Full record:** `docs/adrs/adr-007-in-process-operator-bot.md`
+
+**Related tasks:** T-044, T-045, T-046
 
 ---
 

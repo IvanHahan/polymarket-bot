@@ -1,6 +1,6 @@
 # ADR-006: Telegram Operator Interface via aiogram (Separate Compose Service)
 
-**Status:** Accepted
+**Status:** Superseded by ADR-007 (2026-07-03) — the operator bot now runs in-process with the scheduler so it can read the in-memory `GlobalScheduler` singleton.
 **Date:** 2026-07-03
 **Related tasks:** T-040 → T-043
 **Related docs:** `docs/SCOPE.md` (In Scope, SLOs), `docs/design.md` (§1.2, §3.1, §6, §8), `docs/evidence/` (T-043 smoke)

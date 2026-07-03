@@ -791,19 +791,19 @@ None currently.
 
 ## T-045 — [refactor] Run Telegram operator bot in-process with the scheduler
 - Owner: AI Assistant
-- Status: ⚪ 0% | Dates: planned start 2026-07-03
+- Status: ✅ 100% | Dates: started 2026-07-03, completed 2026-07-03
 - Scope: scope.md § In Scope (operator interface); ADR-006 revisit
-- Design: ADR-006 will be superseded by a new ADR: Telegram bot runs in the same process as the scheduler so it can access the in-memory singleton
+- Design: ADR-007 (supersedes ADR-006): Telegram bot runs in the same process as the scheduler so it can access the in-memory `GlobalScheduler` singleton
 - Acceptance criteria:
-  - `weather_forecast.scheduler.main()` starts the `GlobalScheduler` and, if `settings.operator.enabled`, starts the `OperatorBot` in the same asyncio loop
-  - `scripts/operator_bot.py` standalone entry point is removed or deprecated (no longer needed)
-  - `docker-compose.yml` no longer defines a separate `operator-bot` service
-  - Graceful shutdown stops both the scheduler and the bot cleanly
-  - ADR-006 status updated to `Superseded by ADR-007` and `docs/adrs/adr-007-in-process-operator-bot.md` created
-  - `docs/design.md` updated to reflect the in-process operator bot architecture
-- Evidence: (will be added)
-- Dependencies: T-044
-- Notes: This reverses the separate-service decision in ADR-006 because the operator wants the Telegram bot to read the in-memory scheduler singleton.
+  - ✅ `weather_forecast.main.main()` (package entry point) starts the `GlobalScheduler` and, if `settings.operator.enabled`, starts the `OperatorBot` in the same asyncio loop (in-process)
+  - ✅ `scripts/operator_bot.py` standalone entry point removed
+  - ✅ `docker-compose.yml` no longer defines a separate `operator-bot` service (the `bot` service runs scheduler + bot when `OPERATOR__ENABLED=true`)
+  - ✅ Graceful shutdown stops both the scheduler and the bot cleanly (`main()` owns SIGTERM/SIGINT; `_run_operator_bot` wraps `start()` in `try/finally` calling `stop()`)
+  - ✅ ADR-006 status set to `Superseded by ADR-007`; `docs/adrs/adr-007-in-process-operator-bot.md` created
+  - ✅ `docs/design.md` §8.6 updated (superseded) + §8.7 added for ADR-007
+- Evidence: branch `feature/global-scheduler`. New `src/weather_forecast/main.py` (entry point: `main()` + `_run_operator_bot()`); `src/weather_forecast/scheduler/scheduler.py` slimmed (signal handlers + main moved out; pure library); `src/weather_forecast/{cli,__main__}.py` import from `weather_forecast.main`; `scripts/operator_bot.py` deleted; `docker-compose.yml` `operator-bot` service removed (`docker compose config` parses); ADR-007 + ADR-006 superseded; `tests/unit/test_main.py` (2 tests) + `tests/unit/test_cli.py` updated. **587 unit tests pass** (was 585, +2 new). ruff + mypy clean on changed files; `main.py` coverage 43% (`_run_operator_bot` covered; `main()` bootstrap is signal/asyncio-blocking, smoke-covered — same precedent as T-043's `OperatorBot.start`).
+- Dependencies: T-044 (✅)
+- Notes: Signal handling moved from the scheduler library into `main()` so the asyncio loop and scheduler shut down together. The scheduler subpackage (`scheduler/`) is now a library — no `main`, no signal handlers; bootstrap lives in `weather_forecast/main.py`.
 
 ## T-046 — [feature] Scheduler status in Telegram operator bot
 - Owner: AI Assistant
@@ -854,6 +854,7 @@ None currently.
 | 2026-07-03 | **T-038 ✅ + T-039 filed.** T-038 (Gamma `get_weather_markets` AttributeError): fixed — `pipeline.py:150` now calls the real `fetch_weather_markets()`; root cause was test/code drift (bare `MagicMock` hid the wrong method name). Regression test `TestGammaMethodContract` pins the contract (405 unit tests). Verified live in Docker: Gamma API returns 200, no AttributeError. Fixing T-038 **revealed T-039**: the Gamma `tag_slug=weather` query returns 100 markets but 0/100 are weather/temperature (returns generic markets like "Rihanna Album before GTA VI"); `question=` param also ignored. T-039 = query/endpoint correctness (independent root cause). | AI Assistant |
 | 2026-07-03 | **T-040 ✅ + T-041 ✅ + T-042 ✅ + T-043 ✅ — Telegram operator interface complete.** Four-task series on `feature/telegram-operator-bot`. ADR-006 (binding the architecture: aiogram v3, separate compose service, async DB layer, chat_id allowlist, DRY_RUN gating) + `aiogram>=3.4,<4` runtime dep + `OperatorConfig` (`OPERATOR__*` env vars) + parallel async DB layer (`psycopg.AsyncConnection` for prod, `asyncio.to_thread` over sync `sqlite3` for tests; the sync `db/queries.py` and pipeline path are untouched) + UI-agnostic async `OperatorService` + aiogram bot with `AuthMiddleware` + MarkdownV2 formatters + inline keyboards (one ``Positions`` button on the main menu; per-position `Close #N` + `Close all` / `Close profitable` with FSM confirmation) + `scripts/operator_bot.py` CLI entry-point + `operator-bot` compose service. 569 unit tests pass (was 410, +159 new); ruff + mypy clean on the new code. 4 commits on `feature/telegram-operator-bot` (T-040..T-043). Live Docker smoke + final ruff cleanup are deferred to a follow-up. Full handoff refreshed per methodology §4 schema. | AI Assistant |
 | 2026-07-03 | **T-044 🔵→✅ — Global scheduler + Job base class.** New `src/weather_forecast/scheduler/` package: `job.py` (`Job` ABC, `JobStatus` StrEnum, `JobResult`, `JobContext`, `Schedule`; `run()` wrapper tracks status + catches exceptions), `jobs/trading_pipeline.py` (`TradingPipelineJob` wraps `run_pipeline()`), `scheduler.py` (`GlobalScheduler` over APScheduler with register/deregister/start/shutdown/pause/resume/run-now/get-status; module-level singleton `get_global_scheduler`/`set_global_scheduler`/`reset_global_scheduler`; in-memory pause/resume, no DB table). Old `src/weather_forecast/scheduler.py` removed; entry points (`python -m weather_forecast`, `weather-bot`) unchanged via `__init__.py` re-export. `pyproject.toml` gains `apscheduler.*` mypy override. 585 unit tests pass (was 569, +31 new / -16 migrated scheduler tests); ruff + mypy clean; 89% coverage on the package. Foundation for T-045 (in-process operator bot) + T-046 (scheduler status in Telegram). | AI Assistant |
+| 2026-07-03 | **T-045 ⚪→✅ — Operator bot in-process (ADR-007 supersedes ADR-006).** Moved bootstrap out of the scheduler into `src/weather_forecast/main.py` (`main()` owns SIGTERM/SIGINT + asyncio loop; `_run_operator_bot()` starts the `OperatorBot` in-process so it can read `get_global_scheduler()`). Scheduler subpackage slimmed to a pure library (no `main`, no signal handlers). `cli.py`/`__main__.py` import from `weather_forecast.main`. Removed `scripts/operator_bot.py` + the `operator-bot` compose service (`docker compose config` parses). Authored ADR-007; marked ADR-006 `Superseded`; design.md §8.6/§8.7 updated. 587 unit tests pass (was 585, +2); ruff + mypy clean on changed files. Sets up T-046 (scheduler status screen). | AI Assistant |
 
 ---
 

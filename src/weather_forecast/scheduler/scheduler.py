@@ -11,10 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import signal
-import sys
 import threading
-import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -128,7 +125,6 @@ class GlobalScheduler:
             return
 
         self._apscheduler = BackgroundScheduler(timezone=self._timezone)
-        self._install_signal_handlers()
 
         for job in self._jobs.values():
             if not job.is_paused:
@@ -293,18 +289,6 @@ class GlobalScheduler:
                 next_times.append(ap_job.next_run_time)
         job.set_next_run(min(next_times) if next_times else None)
 
-    def _install_signal_handlers(self) -> None:
-        """Install SIGTERM and SIGINT handlers for clean shutdown."""
-
-        def _handler(signum: int, _frame: object) -> None:
-            sig_name = signal.Signals(signum).name
-            logger.info("Received %s — shutting down global scheduler", sig_name)
-            self.shutdown(wait=True)
-            sys.exit(0)
-
-        signal.signal(signal.SIGTERM, _handler)
-        signal.signal(signal.SIGINT, _handler)
-
 
 def start_scheduler() -> GlobalScheduler:
     """Create, configure, and start the global scheduler from settings.
@@ -323,25 +307,3 @@ def start_scheduler() -> GlobalScheduler:
     scheduler.start()
     set_global_scheduler(scheduler)
     return scheduler
-
-
-def main() -> None:
-    """Run the scheduler as a standalone process.
-
-    Keeps the main thread alive until interrupted.
-    """
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-    scheduler = start_scheduler()
-    try:
-        while scheduler.is_running:
-            next_run = scheduler.next_run_time
-            if next_run:
-                logger.info("Next scheduled run at %s UTC", next_run)
-            time.sleep(300)
-    except KeyboardInterrupt:
-        logger.info("Keyboard interrupt received")
-    finally:
-        scheduler.shutdown(wait=True)
