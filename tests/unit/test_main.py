@@ -15,9 +15,16 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.main import _build_services, amain  # noqa: E402
 
 
-def _settings(*, operator_enabled: bool = False) -> SimpleNamespace:
-    """A minimal settings stand-in (only ``operator.enabled`` is read here)."""
-    return SimpleNamespace(operator=SimpleNamespace(enabled=operator_enabled))
+def _settings(
+    *,
+    operator_enabled: bool = False,
+    price_target_delta: float = 0.20,
+) -> SimpleNamespace:
+    """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
+    return SimpleNamespace(
+        operator=SimpleNamespace(enabled=operator_enabled),
+        exit_=SimpleNamespace(price_target_delta=price_target_delta),
+    )
 
 
 # ----------------------------------------------------------------------
@@ -28,23 +35,46 @@ def _settings(*, operator_enabled: bool = False) -> SimpleNamespace:
 class TestBuildServices:
     """Tests for the service registry builder."""
 
-    def test_operator_disabled_returns_empty_registry(self) -> None:
-        """When ``settings.operator.enabled`` is False, no services are registered."""
-        registry = _build_services(_settings(operator_enabled=False))
-        assert len(registry) == 0
-
-    def test_operator_enabled_registers_operator_bot_service(self) -> None:
-        """When ``settings.operator.enabled`` is True, the operator bot is registered."""
-        with (
-            patch("weather_forecast.operator_bot.OperatorBotService") as mock_svc_cls,
-            patch("weather_forecast.trader.clob.ClobClientWrapper"),
-        ):
+    def test_operator_disabled_registers_price_monitor(self) -> None:
+        """When operator is disabled, only the price monitor is registered."""
+        with patch("weather_forecast.trader.PriceMonitorService") as mock_svc_cls:
             mock_svc = MagicMock()
-            mock_svc.service_id = "operator_bot"
+            mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc
+            registry = _build_services(_settings(operator_enabled=False))
+        assert "price_monitor" in registry
+        assert registry.get("price_monitor") is mock_svc
+        assert "operator_bot" not in registry
+        assert len(registry) == 1
+
+    def test_operator_enabled_registers_both_services(self) -> None:
+        """When operator is enabled, both the bot and the price monitor are registered."""
+        with (
+            patch("weather_forecast.operator_bot.OperatorBotService") as mock_bot_cls,
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+            patch("weather_forecast.trader.PriceMonitorService") as mock_mon_cls,
+        ):
+            mock_bot = MagicMock()
+            mock_bot.service_id = "operator_bot"
+            mock_bot_cls.return_value = mock_bot
+            mock_mon = MagicMock()
+            mock_mon.service_id = "price_monitor"
+            mock_mon_cls.return_value = mock_mon
             registry = _build_services(_settings(operator_enabled=True))
         assert "operator_bot" in registry
-        assert registry.get("operator_bot") is mock_svc
+        assert "price_monitor" in registry
+        assert len(registry) == 2
+
+    def test_price_monitor_uses_exit_price_target_delta(self) -> None:
+        """``settings.exit_.price_target_delta`` is passed to ``PriceMonitorService``."""
+        with patch("weather_forecast.trader.PriceMonitorService") as mock_svc_cls:
+            mock_svc = MagicMock()
+            mock_svc.service_id = "price_monitor"
+            mock_svc_cls.return_value = mock_svc
+            _build_services(
+                _settings(operator_enabled=False, price_target_delta=0.42),
+            )
+        mock_svc_cls.assert_called_once_with(price_target_delta=0.42)
 
 
 # ----------------------------------------------------------------------

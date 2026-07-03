@@ -29,19 +29,29 @@ logger = logging.getLogger(__name__)
 def _build_services(settings: Settings) -> ServiceRegistry:
     """Build the :class:`ServiceRegistry` for the current run.
 
-    Registers every long-lived service the process should own. Today
-    that's just the Telegram operator bot (when enabled); the WebSocket
-    price monitor lands in T-049. Order matters for ``start_all`` /
-    ``stop_all`` — first registered starts first, last registered
-    stops first.
+    Registers every long-lived service the process should own:
+
+    - The Telegram operator bot (when ``settings.operator.enabled`` is
+      True).
+    - The WebSocket price monitor (always). It self-gates on
+      open positions: if the DB has no open positions when ``start()``
+      is called, the service stays ``STOPPED`` and the WS thread is
+      never started.
+
+    Order matters for ``start_all`` / ``stop_all`` — first registered
+    starts first, last registered stops first. The bot is registered
+    before the monitor so the monitor's network thread stops first
+    on shutdown.
     """
     from weather_forecast.operator_bot import OperatorBotService
+    from weather_forecast.trader import PriceMonitorService
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
     if settings.operator.enabled:
         clob = ClobClientWrapper(settings)
         services.register(OperatorBotService(settings, clob))
+    services.register(PriceMonitorService(price_target_delta=settings.exit_.price_target_delta))
     return services
 
 

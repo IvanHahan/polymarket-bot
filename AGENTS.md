@@ -7,7 +7,7 @@
 ---
 
 ## Stack
-Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`scipy` · `py-clob-client` · `apscheduler` · `websocket-client` · `sqlite3` (stdlib) · `pyyaml` · `ruff` · `mypy` · `pytest`
+Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`scipy` · `py-clob-client` · `apscheduler` · `websockets` (async) · `sqlite3` (stdlib) · `pyyaml` · `ruff` · `mypy` · `pytest`
 
 ## Commands
 - test:   `pytest`                            # or `pytest --cov=src` for coverage

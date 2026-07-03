@@ -67,7 +67,7 @@ Component responsibilities:
 |-------|-----------|---------|-----------|
 | Runtime | Python | 3.12+ | Ecosystem for data science, async, web APIs |
 | HTTP Client | `httpx` | Latest | Async-capable, modern replacement for requests |
-| WebSocket | `websocket-client` | Latest | CLOB real-time price streaming |
+| WebSocket | `websockets` | >=12,<14 | Async-native CLOB real-time price streaming; lets the `PriceMonitorService` run as a single coroutine (no worker thread). See `src/weather_forecast/trader/service.py`. |
 | Blockchain | `py-clob-client` | Latest | Official Polymarket CLOB SDK |
 | Math/Stats | `numpy`, `scipy` | Latest | Probability distributions, ensemble statistics |
 | Scheduling | `APScheduler` | Latest | Cron-like job scheduling with timezone support |

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.operator.models import (
@@ -48,6 +48,29 @@ _CLOSE_SIDE: dict[TradeSide, str] = {
 # should be marked closed in the DB). Anything else (``failed``,
 # ``cancelled``, an unrecognised status) leaves the position open.
 _SUCCESS_STATUSES = frozenset({"dry_run", "filled", "submitted", "partially_filled"})
+
+
+def _row_to_position_view(row: dict[str, Any]) -> PositionView:
+    """Build a :class:`PositionView` from a ``get_open_positions_with_metadata`` row.
+
+    Shared with :mod:`weather_forecast.trader.service` so the row -> view
+    mapping has a single source of truth. ``current_price`` is ``None``
+    if the column was never populated.
+    """
+    return PositionView(
+        id=int(row["id"]),
+        trade_id=str(row["trade_id"]),
+        condition_id=str(row["condition_id"]),
+        token_id=str(row["token_id"]),
+        side=row["trade_side"],
+        market_question=row.get("market_question"),
+        entry_price=float(row["entry_price"]),
+        current_price=(
+            float(row["current_price"]) if row.get("current_price") is not None else None
+        ),
+        size=float(row["size"]),
+        opened_at=str(row["opened_at"]),
+    )
 
 
 class OperatorService:
@@ -106,25 +129,7 @@ class OperatorService:
         finally:
             await conn.close()
 
-        views: list[PositionView] = []
-        for r in rows:
-            views.append(
-                PositionView(
-                    id=int(r["id"]),
-                    trade_id=str(r["trade_id"]),
-                    condition_id=str(r["condition_id"]),
-                    token_id=str(r["token_id"]),
-                    side=r["trade_side"],
-                    market_question=r.get("market_question"),
-                    entry_price=float(r["entry_price"]),
-                    current_price=(
-                        float(r["current_price"]) if r.get("current_price") is not None else None
-                    ),
-                    size=float(r["size"]),
-                    opened_at=str(r["opened_at"]),
-                )
-            )
-        return views
+        return [_row_to_position_view(r) for r in rows]
 
     async def get_position_view(self, position_id: int) -> PositionView | None:
         """Return a single position by id, or ``None`` if not found / not open.
