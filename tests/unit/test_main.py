@@ -247,7 +247,7 @@ class TestOperatorBotServiceContract:
             from weather_forecast.services import ServiceStatus
             from weather_forecast.services.telegrambot import OperatorBotService
 
-            svc = OperatorBotService(MagicMock(), MagicMock())
+            svc = OperatorBotService(MagicMock(), MagicMock(), MagicMock())
             await svc.start()
             # Yield so the task enters _run, then returns (bot.start resolved)
             await asyncio.sleep(0)
@@ -269,7 +269,7 @@ class TestOperatorBotServiceContract:
             from weather_forecast.services import ServiceStatus
             from weather_forecast.services.telegrambot import OperatorBotService
 
-            svc = OperatorBotService(MagicMock(), MagicMock())
+            svc = OperatorBotService(MagicMock(), MagicMock(), MagicMock())
             await svc.start()
             await asyncio.sleep(0)  # let _run enter bot.start()
             assert svc.status == ServiceStatus.RUNNING
@@ -283,6 +283,6 @@ class TestOperatorBotServiceContract:
         from weather_forecast.services import ServiceStatus
         from weather_forecast.services.telegrambot import OperatorBotService
 
-        svc = OperatorBotService(MagicMock(), MagicMock())
+        svc = OperatorBotService(MagicMock(), MagicMock(), MagicMock())
         await svc.stop()
         assert svc.status == ServiceStatus.STOPPED

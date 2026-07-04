@@ -76,7 +76,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
             clob,
         )
     )
-    services.register(OperatorBotService(settings.operator_bot_config, clob))
+    services.register(OperatorBotService(settings.operator_bot_config, clob, services))
     price_monitor_config = PriceMonitorConfig(
         price_target_delta=settings.exit_.price_target_delta,
         stop_loss_delta=settings.exit_.stop_loss_delta,

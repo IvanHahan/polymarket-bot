@@ -89,7 +89,7 @@ class TestConfirmCallback:
 
 
 class TestStatusCallback:
-    """StatusCallback: navigation action (main / menu / scheduler)."""
+    """StatusCallback: navigation action (main / menu / scheduler / services)."""
 
     def test_main_action(self) -> None:
         assert StatusCallback(action="main").pack().startswith("status:main")
@@ -100,13 +100,21 @@ class TestStatusCallback:
     def test_scheduler_action(self) -> None:
         assert StatusCallback(action="scheduler").pack().startswith("status:scheduler")
 
+    def test_services_action(self) -> None:
+        assert StatusCallback(action="services").pack().startswith("status:services")
+
     def test_unpack_round_trip(self) -> None:
         original = StatusCallback(action="scheduler")
         unpacked = StatusCallback.unpack(original.pack())
         assert unpacked.action == "scheduler"
 
+    def test_unpack_round_trip_services(self) -> None:
+        original = StatusCallback(action="services")
+        unpacked = StatusCallback.unpack(original.pack())
+        assert unpacked.action == "services"
+
     def test_packed_size_under_telegram_limit(self) -> None:
-        for action in ("main", "menu", "scheduler"):
+        for action in ("main", "menu", "scheduler", "services"):
             packed = StatusCallback(action=action).pack()
             assert len(packed.encode("utf-8")) <= 64
 

@@ -3,8 +3,10 @@
 Wires together:
     - the aiogram ``Bot`` and ``Dispatcher``
     - the ``OperatorService`` (singletons in dispatcher workflow_data)
+    - the ``GlobalScheduler`` singleton (for the Jobs status view)
+    - the ``ServiceRegistry`` (for the Services status view)
     - the auth middleware (outer)
-    - the routers (start, positions, scheduler, close)
+    - the routers (start, positions, scheduler, services, close)
     - a top-level error middleware that swallows handler exceptions
       and replies with a generic message (prevents the bot from
       crashing on a single bad update)
@@ -28,11 +30,13 @@ from weather_forecast.operator_bot.handlers import (
     build_close_router,
     build_positions_router,
     build_scheduler_router,
+    build_services_router,
     build_start_router,
 )
 from weather_forecast.services.operator_bot_config import (  # noqa: TC001
     OperatorBotConfig,
 )
+from weather_forecast.services.registry import ServiceRegistry
 from weather_forecast.trader.clob import (
     ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
 )
@@ -76,34 +80,40 @@ def build_dispatcher(
     allowed_chat_id: int | None,
     service: OperatorService,
     scheduler: GlobalScheduler,
+    registry: ServiceRegistry,
 ) -> Dispatcher:
     """Build a configured :class:`aiogram.Dispatcher`.
 
-    Wires the service and scheduler into ``dp.workflow_data`` so handlers can use
-    aiogram's parameter-injection (``service: OperatorService`` / ``scheduler:
-    GlobalScheduler``) to receive them without a global. Registers the auth
-    middleware as outer (so unauth updates are dropped before any router runs)
-    and the error middleware as inner (so any unhandled exception is caught and
-    reported).
+    Wires the service, scheduler, and service registry into
+    ``dp.workflow_data`` so handlers can use aiogram's parameter-injection
+    (``service: OperatorService`` / ``scheduler: GlobalScheduler`` /
+    ``registry: ServiceRegistry``) to receive them without a global.
+    Registers the auth middleware as outer (so unauth updates are
+    dropped before any router runs) and the error middleware as inner
+    (so any unhandled exception is caught and reported).
 
     Args:
         allowed_chat_id: The single Telegram chat id permitted to
             interact with the bot.
         service: An :class:`OperatorService` instance (constructed by the
             caller so tests can inject a mock).
-        scheduler: The in-process :class:`GlobalScheduler` singleton (passed in
-            by the caller so the scheduler status handlers can read / mutate
-            it and tests can inject a mock).
+        scheduler: The in-process :class:`GlobalScheduler` singleton
+            (passed in by the caller so the Jobs status handlers can
+            read / mutate it and tests can inject a mock).
+        registry: The in-process :class:`ServiceRegistry` (passed in by
+            the caller so the Services status handlers can read
+            snapshots from it and tests can inject a mock).
 
     Returns:
         A configured :class:`Dispatcher` ready for polling.
     """
     dp = Dispatcher()
 
-    # Inject the service + scheduler into the workflow data so handlers
-    # can use them as injected parameters.
+    # Inject the service, scheduler, and registry into the workflow
+    # data so handlers can use them as injected parameters.
     dp.workflow_data["service"] = service
     dp.workflow_data["scheduler"] = scheduler
+    dp.workflow_data["registry"] = registry
 
     # Auth middleware runs first; unauth updates are cancelled before
     # any router is invoked.
@@ -116,9 +126,10 @@ def build_dispatcher(
     dp.callback_query.middleware(ErrorMiddleware())
 
     # Routers are registered in priority order: start first, then
-    # positions, then close. The order matters only for the matching
-    # priority of commands; aiogram's Command filter resolves
-    # unambiguously regardless of registration order.
+    # positions, then the status routers (scheduler, services), then
+    # close. The order matters only for the matching priority of
+    # commands; aiogram's Command filter resolves unambiguously
+    # regardless of registration order.
     #
     # We build *fresh* router instances on every ``build_dispatcher``
     # call. aiogram raises ``RuntimeError`` if a router is attached
@@ -127,6 +138,7 @@ def build_dispatcher(
     dp.include_router(build_start_router())
     dp.include_router(build_positions_router())
     dp.include_router(build_scheduler_router())
+    dp.include_router(build_services_router())
     dp.include_router(build_close_router())
 
     return dp
@@ -137,7 +149,7 @@ class OperatorBot:
 
     Usage::
 
-        bot = OperatorBot(settings, clob)
+        bot = OperatorBot(settings, clob, registry)
         await bot.start()    # registers handlers, starts polling
         # ... bot is running ...
         await bot.stop()     # graceful shutdown
@@ -146,9 +158,15 @@ class OperatorBot:
     entry point. ``stop()`` is idempotent.
     """
 
-    def __init__(self, config: OperatorBotConfig, clob: ClobClientWrapper) -> None:
+    def __init__(
+        self,
+        config: OperatorBotConfig,
+        clob: ClobClientWrapper,
+        registry: ServiceRegistry,
+    ) -> None:
         self._config = config
         self._clob = clob
+        self._registry = registry
         self._service = OperatorService(
             price_target_delta=config.price_target_delta,
             clob=clob,
@@ -187,6 +205,7 @@ class OperatorBot:
             self._config.telegram_chat_id,
             self._service,
             get_global_scheduler(),
+            self._registry,
         )
         logger.info("OperatorBot starting polling")
         # ``dispatch_polling`` is the high-level entry point. The

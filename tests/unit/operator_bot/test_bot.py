@@ -30,6 +30,7 @@ from weather_forecast.operator.models import (  # noqa: E402
     PositionView,
 )
 from weather_forecast.operator_bot.bot import build_dispatcher  # noqa: E402
+from weather_forecast.services.registry import ServiceRegistry  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -140,12 +141,30 @@ def mock_scheduler() -> MagicMock:
 
 
 @pytest.fixture
-def dispatcher(settings: Settings, mock_service: MagicMock, mock_scheduler: MagicMock) -> Any:
+def mock_registry() -> MagicMock:
+    """MagicMock standing in for the ServiceRegistry.
+
+    ``get_status()`` returns an empty service list by default. Handler
+    tests pass this directly to handlers.
+    """
+    registry = MagicMock(spec=ServiceRegistry)
+    registry.get_status.return_value = []
+    return registry
+
+
+@pytest.fixture
+def dispatcher(
+    settings: Settings,
+    mock_service: MagicMock,
+    mock_scheduler: MagicMock,
+    mock_registry: MagicMock,
+) -> Any:
     """Function-scoped dispatcher (one per test) to avoid router double-attach."""
     return build_dispatcher(
         allowed_chat_id=settings.operator.telegram_chat_id,
         service=mock_service,
         scheduler=mock_scheduler,
+        registry=mock_registry,
     )
 
 
@@ -157,17 +176,19 @@ def dispatcher(settings: Settings, mock_service: MagicMock, mock_scheduler: Magi
 class TestBuildDispatcher:
     """The dispatcher has the right middleware + routers wired in."""
 
-    def test_dispatcher_has_four_routers(self, dispatcher: Any) -> None:
-        """start, positions, scheduler, close routers are included in that order."""
+    def test_dispatcher_has_five_routers(self, dispatcher: Any) -> None:
+        """start, positions, scheduler, services, close routers are included in that order."""
         names = [r.name for r in dispatcher.sub_routers]
         assert "operator.start" in names
         assert "operator.positions" in names
         assert "operator.scheduler" in names
+        assert "operator.services" in names
         assert "operator.close" in names
-        # start < positions < scheduler < close.
+        # start < positions < scheduler < services < close.
         assert names.index("operator.start") < names.index("operator.positions")
         assert names.index("operator.positions") < names.index("operator.scheduler")
-        assert names.index("operator.scheduler") < names.index("operator.close")
+        assert names.index("operator.scheduler") < names.index("operator.services")
+        assert names.index("operator.services") < names.index("operator.close")
 
     def test_service_is_in_workflow_data(self, dispatcher: Any, mock_service: MagicMock) -> None:
         """The service is injected so handlers can receive it via param injection."""
@@ -178,6 +199,10 @@ class TestBuildDispatcher:
     ) -> None:
         """The scheduler singleton is injected for the status handlers."""
         assert dispatcher.workflow_data.get("scheduler") is mock_scheduler
+
+    def test_registry_is_in_workflow_data(self, dispatcher: Any, mock_registry: MagicMock) -> None:
+        """The service registry is injected for the services status handler."""
+        assert dispatcher.workflow_data.get("registry") is mock_registry
 
     def test_message_middleware_registered(self, dispatcher: Any) -> None:
         """The message observer has middlewares (auth + error)."""

@@ -18,6 +18,7 @@ from weather_forecast.operator.models import (
     CloseResults,
     PositionView,
 )
+from weather_forecast.services.service import ServiceSnapshot
 
 #: MarkdownV2 reserved characters (per Telegram Bot API docs).
 _RESERVED = set(r"_*[]()~`>#+-=|{}.!")
@@ -172,10 +173,59 @@ def format_scheduler(jobs: list[JobSnapshot]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Services status
+# ---------------------------------------------------------------------------
+
+
+def format_services(services: list[ServiceSnapshot]) -> str:
+    """Render the service registry status as a MarkdownV2 message.
+
+    Each registered service is shown with an icon that reflects its
+    effective state (paused / running / starting / stopped / failed), its
+    name and status word, the start time (if it ever reached ``RUNNING``),
+    and — if the service is ``FAILED`` — a short error excerpt.
+
+    Args:
+        services: Service snapshots (from ``ServiceRegistry.get_status()``).
+            Order matches registration order.
+
+    Returns:
+        A MarkdownV2-safe string. An empty list yields a "no services"
+        stub so the keyboard still renders.
+    """
+    if not services:
+        return "*Services*\n\n_No registered services\\._"
+
+    lines: list[str] = ["*Services*", ""]
+    for s in services:
+        # Effective status word: a paused service reports "paused" regardless
+        # of its underlying execution status.
+        effective = "paused" if s.is_paused else s.status.value
+        if s.is_paused:
+            icon = "⏸️"
+        elif s.status.value == "running":
+            icon = "🟢"
+        elif s.status.value == "starting":
+            icon = "🔄"
+        elif s.status.value == "failed":
+            icon = "❌"
+        else:
+            icon = "⚪"  # stopped
+        lines.append(f"{icon} *{escape_md2(s.name)}* \\({escape_md2(effective)}\\)")
+        lines.append(f"   id: `{escape_md2(s.service_id)}`")
+        if s.started_at is not None:
+            lines.append(f"   started: {_fmt_dt(s.started_at)}")
+        if s.last_error:
+            lines.append(f"   error: {escape_md2(s.last_error[:80])}")
+    return "\n".join(lines)
+
+
 __all__ = [
     "escape_md2",
     "format_close_result",
     "format_close_results",
     "format_positions",
     "format_scheduler",
+    "format_services",
 ]

@@ -25,6 +25,7 @@ from weather_forecast.operator_bot.callbacks import (
     SchedulerJobCallback,
     StatusCallback,
 )
+from weather_forecast.services.service import ServiceSnapshot
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
@@ -117,13 +118,32 @@ def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
 
 
 def status_menu_keyboard() -> InlineKeyboardMarkup:
-    """Status submenu: "Scheduler" + back to the main menu."""
+    """Status submenu: "Jobs" + "Services" + back to the main menu.
+
+    The two stacked buttons each open a read-only status view:
+
+    - "Jobs" — registered :class:`Job` snapshots from the
+      :class:`GlobalScheduler` (one per cron schedule, with
+      pause/resume/run-now controls).
+    - "Services" — registered :class:`Service` snapshots from the
+      :class:`ServiceRegistry` (one per long-lived service the
+      process owns: trading, bot, monitor, watcher, etc.).
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` with three stacked rows.
+    """
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🤖 Scheduler",
+                    text="🤖 Jobs",
                     callback_data=StatusCallback(action="scheduler").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🛎 Services",
+                    callback_data=StatusCallback(action="services").pack(),
                 )
             ],
             [
@@ -191,6 +211,46 @@ def scheduler_keyboard(jobs: list[JobSnapshot]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def services_keyboard(services: list[ServiceSnapshot]) -> InlineKeyboardMarkup:
+    """Build the services status keyboard.
+
+    The services view is **read-only** — there are no per-service
+    pause/resume/run controls (services are managed by the lifecycle
+    supervisor, not the operator). The keyboard therefore carries only
+    navigation:
+
+    - one row: "🔁 Refresh"  (re-renders the view)
+    - one row: "↩️ Status menu"  (back to the Status submenu)
+
+    Args:
+        services: Service snapshots (from
+            ``ServiceRegistry.get_status()``). The snapshots are
+            accepted (rather than ignored) for symmetry with
+            :func:`scheduler_keyboard` — the caller can pass an empty
+            list and the navigation rows still render.
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` with two rows.
+    """
+    del services  # read-only view; the parameter is for API symmetry
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔁 Refresh",
+                    callback_data=StatusCallback(action="services").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="↩️ Status menu",
+                    callback_data=StatusCallback(action="menu").pack(),
+                )
+            ],
+        ]
+    )
+
+
 def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     """Confirmation keyboard for destructive batch actions.
 
@@ -223,5 +283,6 @@ __all__ = [
     "main_menu_keyboard",
     "positions_keyboard",
     "scheduler_keyboard",
+    "services_keyboard",
     "status_menu_keyboard",
 ]

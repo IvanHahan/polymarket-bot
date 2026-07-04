@@ -33,11 +33,12 @@ class StatusCallback(CallbackData, prefix="status"):
 
     Variants:
         ``status:main``       — return to the top-level menu
-        ``status:menu``       — open the Status submenu (Scheduler …)
-        ``status:scheduler``  — open the Scheduler view (job list)
+        ``status:menu``       — open the Status submenu (Jobs / Services …)
+        ``status:scheduler``  — open the Jobs view (job list)
+        ``status:services``   — open the Services view (ServiceRegistry snapshot)
     """
 
-    action: str  # "main" | "menu" | "scheduler"
+    action: str  # "main" | "menu" | "scheduler" | "services"
 
 
 class SchedulerJobCallback(CallbackData, prefix="sched"):

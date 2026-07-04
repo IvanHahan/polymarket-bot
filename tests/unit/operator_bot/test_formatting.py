@@ -11,6 +11,7 @@ Two things must hold:
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 
 import pytest
 
@@ -28,6 +29,11 @@ from weather_forecast.operator_bot.formatting import (  # noqa: E402
     format_close_results,
     format_positions,
     format_scheduler,
+    format_services,
+)
+from weather_forecast.services.service import (  # noqa: E402
+    ServiceSnapshot,
+    ServiceStatus,
 )
 
 # ---------------------------------------------------------------------------
@@ -329,3 +335,102 @@ class TestFormatScheduler:
         """A job that never ran shows an em dash for last / next run."""
         out = format_scheduler([_snapshot()])
         assert "—" in out
+
+
+# ---------------------------------------------------------------------------
+# format_services
+# ---------------------------------------------------------------------------
+
+
+def _service(
+    *,
+    service_id: str = "operator_bot",
+    name: str = "Operator Bot",
+    status: ServiceStatus = ServiceStatus.RUNNING,
+    is_paused: bool = False,
+    last_error: str | None = None,
+    started_at: datetime | None = None,
+) -> ServiceSnapshot:
+    """Build a ServiceSnapshot stand-in for the formatter tests."""
+    return ServiceSnapshot(
+        service_id=service_id,
+        name=name,
+        status=status,
+        is_paused=is_paused,
+        last_error=last_error,
+        started_at=started_at,
+    )
+
+
+class TestFormatServices:
+    """The service registry status renderer."""
+
+    def test_empty_list(self) -> None:
+        out = format_services([])
+        assert "Services" in out
+        assert "No registered services" in out
+
+    def test_running_service_shows_green_dot(self) -> None:
+        out = format_services([_service(status=ServiceStatus.RUNNING)])
+        assert "Operator Bot" in out
+        assert "running" in out
+        assert "🟢" in out
+
+    def test_paused_service_shows_pause_icon(self) -> None:
+        out = format_services([_service(status=ServiceStatus.STOPPED, is_paused=True)])
+        # The effective status word is "paused" even though the underlying
+        # execution status is "stopped".
+        assert "paused" in out
+        assert "⏸️" in out
+
+    def test_starting_service_shows_running_icon(self) -> None:
+        out = format_services([_service(status=ServiceStatus.STARTING)])
+        assert "starting" in out
+        assert "🔄" in out
+
+    def test_failed_service_shows_error(self) -> None:
+        out = format_services(
+            [
+                _service(
+                    status=ServiceStatus.FAILED,
+                    last_error="connection refused",
+                )
+            ]
+        )
+        assert "❌" in out
+        assert "connection refused" in out
+
+    def test_stopped_service_shows_empty_icon(self) -> None:
+        out = format_services([_service(status=ServiceStatus.STOPPED)])
+        assert "stopped" in out
+        assert "⚪" in out
+
+    def test_started_at_rendered_when_set(self) -> None:
+        out = format_services([_service(started_at=datetime(2026, 7, 4, 12, 0, tzinfo=UTC))])
+        assert "started:" in out
+        # Hyphen is a MarkdownV2 reserved char; the formatter escapes it.
+        assert "2026\\-07\\-04" in out
+
+    def test_started_at_absent_for_never_started(self) -> None:
+        out = format_services([_service(started_at=None)])
+        assert "started:" not in out
+
+    def test_service_id_is_rendered(self) -> None:
+        out = format_services([_service(service_id="price_monitor")])
+        # Underscore in the service id is escaped for MarkdownV2.
+        assert "price\\_monitor" in out
+
+    def test_name_with_special_chars_is_escaped(self) -> None:
+        """A service name with a dot / parenthesis is escaped for MarkdownV2."""
+        out = format_services([_service(name="v3.0 (prod)")])
+        assert "v3\\.0" in out
+        assert "\\(" in out
+        assert "\\)" in out
+
+    def test_long_error_is_truncated(self) -> None:
+        """A 200-char error is truncated to 80 chars to keep the message compact."""
+        long_err = "x" * 200
+        out = format_services([_service(status=ServiceStatus.FAILED, last_error=long_err)])
+        # The escaped prefix is 80 x's (no special chars).
+        assert f"error: {'x' * 80}" in out
+        assert "x" * 81 not in out

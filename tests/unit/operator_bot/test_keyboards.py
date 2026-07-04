@@ -25,7 +25,12 @@ from weather_forecast.operator_bot.keyboards import (  # noqa: E402
     main_menu_keyboard,
     positions_keyboard,
     scheduler_keyboard,
+    services_keyboard,
     status_menu_keyboard,
+)
+from weather_forecast.services.service import (  # noqa: E402
+    ServiceSnapshot,
+    ServiceStatus,
 )
 
 
@@ -203,25 +208,39 @@ def _make_snapshot(
 
 
 class TestStatusMenuKeyboard:
-    """The Status submenu: Scheduler + back to the main menu."""
+    """The Status submenu: Jobs + Services + back to the main menu."""
 
-    def test_two_rows(self) -> None:
+    def test_three_rows(self) -> None:
         kb = status_menu_keyboard()
-        assert len(kb.inline_keyboard) == 2
-        assert len(kb.inline_keyboard[0]) == 1
-        assert len(kb.inline_keyboard[1]) == 1
+        assert len(kb.inline_keyboard) == 3
+        for row in kb.inline_keyboard:
+            assert len(row) == 1
 
-    def test_scheduler_button(self) -> None:
+    def test_jobs_button(self) -> None:
         kb = status_menu_keyboard()
-        assert "Scheduler" in kb.inline_keyboard[0][0].text
+        assert "Jobs" in kb.inline_keyboard[0][0].text
         cb = StatusCallback.unpack(kb.inline_keyboard[0][0].callback_data)
         assert cb.action == "scheduler"
 
+    def test_services_button(self) -> None:
+        """A 'Services' button opens the services view."""
+        kb = status_menu_keyboard()
+        assert "Services" in kb.inline_keyboard[1][0].text
+        cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert cb.action == "services"
+
     def test_back_button(self) -> None:
         kb = status_menu_keyboard()
-        assert "Main menu" in kb.inline_keyboard[1][0].text
-        cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert "Main menu" in kb.inline_keyboard[2][0].text
+        cb = StatusCallback.unpack(kb.inline_keyboard[2][0].callback_data)
         assert cb.action == "main"
+
+    def test_all_callback_data_under_64_bytes(self) -> None:
+        """Every callback_data in the status submenu is under Telegram's 64-byte limit."""
+        kb = status_menu_keyboard()
+        for row in kb.inline_keyboard:
+            for button in row:
+                assert len(button.callback_data.encode("utf-8")) <= 64
 
 
 class TestSchedulerKeyboard:
@@ -272,6 +291,57 @@ class TestSchedulerKeyboard:
         """Every callback_data is under Telegram's 64-byte limit."""
         jobs = [_make_snapshot(job_id=f"job_{i}") for i in range(10)]
         kb = scheduler_keyboard(jobs)
+        for row in kb.inline_keyboard:
+            for button in row:
+                assert len(button.callback_data.encode("utf-8")) <= 64
+
+
+def _make_service_snapshot(
+    *,
+    service_id: str = "operator_bot",
+    name: str = "Operator Bot",
+    status: ServiceStatus = ServiceStatus.RUNNING,
+) -> ServiceSnapshot:
+    """Build a ServiceSnapshot stand-in for keyboard tests."""
+    return ServiceSnapshot(
+        service_id=service_id,
+        name=name,
+        status=status,
+        is_paused=False,
+        last_error=None,
+        started_at=None,
+    )
+
+
+class TestServicesKeyboard:
+    """The services status keyboard: read-only view with Refresh + Back."""
+
+    def test_two_rows_regardless_of_services(self) -> None:
+        """No per-service rows; just Refresh + Back. Empty or populated both work."""
+        empty_kb = services_keyboard([])
+        assert len(empty_kb.inline_keyboard) == 2
+
+        populated_kb = services_keyboard(
+            [
+                _make_service_snapshot(service_id="trading"),
+                _make_service_snapshot(service_id="bot"),
+            ]
+        )
+        assert len(populated_kb.inline_keyboard) == 2
+
+    def test_refresh_button(self) -> None:
+        kb = services_keyboard([_make_service_snapshot()])
+        refresh_cb = StatusCallback.unpack(kb.inline_keyboard[0][0].callback_data)
+        assert refresh_cb.action == "services"
+
+    def test_back_button(self) -> None:
+        kb = services_keyboard([_make_service_snapshot()])
+        back_cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert back_cb.action == "menu"
+
+    def test_all_callback_data_under_64_bytes(self) -> None:
+        services = [_make_service_snapshot(service_id=f"svc_{i}") for i in range(20)]
+        kb = services_keyboard(services)
         for row in kb.inline_keyboard:
             for button in row:
                 assert len(button.callback_data.encode("utf-8")) <= 64

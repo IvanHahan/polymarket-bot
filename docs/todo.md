@@ -1,54 +1,60 @@
-# todo.md — T-039 completed; next steps operator's call
+# todo.md — T-054 complete; T-055 (next) operator's call
 
-**Session Date:** 2026-07-03
-**Branch:** `feature/postgres-docker` (T-038/T-039 landed; pending commit + push per operator)
-**Session Goal:** T-039 — fix the Gamma weather-market query so the pipeline discovers real weather markets and writes `markets`/`trades` rows. **DONE.**
+**Session Date:** 2026-07-04
+**Branch:** `feature/price-monitor-service` (T-052 / T-053 / T-054 landed; pending commit + push per operator)
+**Session Goal:** T-054 — add a Services status view in the Telegram operator bot alongside the existing Jobs (scheduler) view. **DONE.**
 
 ---
 
 ## Completed This Session
 
-### T-039 — [bugfix] Gamma weather-market query returns non-weather markets
+### T-054 — [feature] Services status in Telegram operator bot
 
-**Status:** ✅ Closed 2026-07-03
+**Status:** ✅ Closed 2026-07-04
 
-**Root cause:**
-1. `/markets?tag_slug=weather` is broken — `tag_slug` is ignored and returns generic active markets.
-2. The parser did not match the real Polymarket sub-market question format (`"Will the highest temperature in X be N°C ...?"`).
-3. `_parse_market` had a latent field-mapping bug: it read `outcomePrices` for `token_ids` instead of `clobTokenIds`, and the live API returns list fields as JSON-encoded strings.
+**User-visible change:**
+- Status submenu now shows two buttons: `🤖 Jobs` (renamed from `Scheduler`) and `🛎 Services`. Plus the existing back-to-main-menu button.
+- The Services view lists every registered service (one per line) with an icon (⏸️ paused / 🟢 running / 🔄 starting / ❌ failed / ⚪ stopped), name, effective status word, `service_id`, `started_at`, and a truncated `last_error` if the service is `FAILED`. Read-only — no per-service control buttons (see "Decisions" below).
 
-**Fixes applied:**
-- `src/weather_forecast/fetcher/gamma.py`: endpoint changed to `/events`, event sub-markets unfolded; `_parse_market` now reads `clobTokenIds` and parses JSON-encoded string arrays; empty `condition_id` markets are skipped.
-- `src/weather_forecast/models/market.py`: added regex patterns for the real `be N°C` / `be N°C or below/above` format.
-- `src/weather_forecast/db/queries.py`: added `insert_market` and exported it from `db/__init__.py`.
-- `src/weather_forecast/pipeline.py`: persists discovered markets with `insert_market`; fixes trade-side mapping (`BUY_YES` → `BUY`, `BUY_NO` → `SELL`).
-- `tests/unit/fetcher/test_gamma.py`, `tests/unit/db/test_queries.py`, `tests/unit/test_pipeline.py`: updated fixtures/mocks and added regression coverage for the new behavior.
+**Architectural change:**
+- `ServiceRegistry` is now injected into the dispatcher via `dp.workflow_data["registry"]` (same pattern as the scheduler). Handlers receive it as a typed parameter and remain fully mockable in tests.
+- `OperatorBot.__init__` and `OperatorBotService.__init__` each gained a `registry: ServiceRegistry` parameter; `main._build_services` passes the registry when constructing `OperatorBotService`.
+
+**Decisions:**
+1. Read-only Services view (no per-service Start/Stop/Restart). Killing a service out-of-band would bypass the bus wiring. Pause/resume is a process-wide "maintenance mode" concept — deferred.
+2. Renamed `🤖 Scheduler` → `🤖 Jobs`. The callback action stays `scheduler` so deployed bots keep working.
+3. `GlobalScheduler` appears in both the Jobs view and the Services view (intentional — the registry is the single source of truth for "what is the process currently running").
+
+**Files (working tree, pending commit):**
+- New: `src/weather_forecast/operator_bot/handlers/services.py` (~80 LoC), `tests/unit/operator_bot/test_services_handlers.py` (6 tests)
+- Modified: `operator_bot/callbacks.py` (StatusCallback `action="services"`), `operator_bot/formatting.py` (`format_services`), `operator_bot/keyboards.py` (`services_keyboard` + Status submenu + label rename), `operator_bot/handlers/__init__.py` (re-export), `operator_bot/bot.py` (`build_dispatcher` + `OperatorBot.__init__` registry param), `services/telegrambot.py` (`OperatorBotService.__init__` registry param), `main.py` (passes registry), plus 5 test files (callback, formatting, keyboards, bot, main).
 
 **Verification:**
-- 410 unit tests pass.
-- Live Docker run: `docker compose exec bot python scripts/run_once.py` → 3 cities, 8 signals, 8 trades; 41 `markets` rows (22 London + 19 Tokyo) and 4 `trades` rows (BUY/dry_run) written to PostgreSQL.
-- New York markets are discovered but are Fahrenheit threshold markets (e.g., "97°F or below"), not the Celsius bucket format the current model uses; they are skipped for persistence/trading. Documented in `docs/TRACKER.md`.
+- 825 unit tests pass (was 811, +14 new).
+- `ruff check` + `ruff format` clean on every changed file.
+- `mypy src/weather_forecast/operator_bot/ src/weather_forecast/main.py src/weather_forecast/services/telegrambot.py` — 0 errors.
+- Coverage on new code: `format_services` 100%, `services_keyboard` 100%, `on_services_view` 100% (6 tests, all branches).
 
 ---
 
 ## Next Steps (operator's call)
 
-1. **Commit + push T-038 + T-039** on `feature/postgres-docker`. Suggested:
+1. **Commit + push T-054** on `feature/price-monitor-service`. Suggested:
    ```bash
    git add -A
-   git commit -m "fix(fetcher): discover real weather markets via Gamma /events (T-039)"
+   git commit -m "feat(operator_bot): add Services status view alongside Jobs (T-054)"
    git push
    ```
-   (Optionally split T-038 and T-039 into two commits; T-039 depends on T-038's method-name fix.)
+   Note: the rename of `🤖 Scheduler` → `🤖 Jobs` is the only user-visible behavior change; the `callback_data` wire format (`status:scheduler`) is unchanged so deployed bots keep working.
 2. **T-020** — Live micro-trading mode: enable `DRY_RUN=false` only after operator is satisfied with dry-run signals and paper trading.
-3. **Optional:** add Fahrenheit threshold parsing for New York markets if desired (new task, out of T-039 scope).
-4. **Optional sweep:** pre-existing mypy/lint debt (`pipeline.py` TC001/F841, `metrics.py` SIM108, ~39 mypy errors). Low priority.
+3. **Optional:** add a "maintenance mode" process-wide flag (R2 in handoff) — deferred until a real operational need surfaces.
+4. **Optional:** filter `GlobalScheduler` out of the Services view (R4) — defer until operator feedback.
+5. **Optional:** a "show full error" callback for failed services (R6) — defer until needed.
 
 ---
 
 ## Context
 
-- **T-038** ✅ — `pipeline.py` method-name fix (`get_weather_markets` → `fetch_weather_markets`).
-- **T-039** ✅ — Gamma query/content fix (`/markets` → `/events`, parser fix, `insert_market`, trade-side mapping).
-- **ADR-005 Docker+Postgres cluster** ✅ complete; pipeline now writes to PostgreSQL end-to-end.
-- **Validation:** 410 unit tests; `ruff`/`ruff format` clean on changed files except pre-existing `pipeline.py` F841/TC001 and `test_pipeline.py` I001; `mypy` changed source files clean except pre-existing `market.py` line 57/118.
+- **T-052 / T-053 ✅** — Position-lifecycle refactor (working tree, pending commit; see handoff R1). Split into `PositionMonitorService` (refresh-driven) + `PositionWatcher` (bus subscriber). Standardised the `Service` start/stop shape: subscriber/worker services override `start`/`stop`; loop-owner (bot) uses the base `_run` task.
+- **T-054 ✅** — Services status in Telegram operator bot. The Services view is the natural follow-up to T-047/048/049 (services architecture) — exposes the `ServiceRegistry` in the operator interface.
+- **Validation:** 825 unit tests; `ruff`/`ruff format` clean on changed files; `mypy` clean on changed source files (14 pre-existing errors in `engine/`, `health.py`, `fetcher/`, `models/market.py` are unrelated).
