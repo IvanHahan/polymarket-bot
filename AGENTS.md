@@ -18,7 +18,7 @@ Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`sci
 - install (editable, dev): `pip install -e ".[dev]"`
 
 ## Repo layout
-- `src/weather_forecast/` — package source; subpackages `fetcher/` (Open-Meteo, NOAA, Gamma), `engine/` (bias, ensemble, probabilities, edge), `trader/` (clob, sizing), `services/` (Service base, registry, price_monitor, telegrambot), `jobs/` (Job base, scheduler, trading_pipeline), `operator/` (operator service), `operator_bot/` (Telegram bot), `db/`, `models/` (Pydantic).
+- `src/weather_forecast/` — package source; subpackages `fetcher/` (Open-Meteo, NOAA, Gamma), `engine/` (bias, ensemble, probabilities, edge), `trader/` (clob, sizing), `services/` (Service base, registry, trading_service, price_monitor/position_monitor, position_watcher, telegrambot), `jobs/` (Job base, scheduler, trading_pipeline), `operator/` (operator service), `operator_bot/` (Telegram bot), `db/`, `models/` (Pydantic).
 - `scripts/` — operator-facing CLIs (paper trade, backtest, health, metrics). `scripts/health.py` and `src/weather_forecast/health.py` are **two different files** (CLI shim vs. library) — do not conflate.
 - `migrations/` — versioned SQL (currently `001_initial.sql`).
 - `config/` — `default.yaml` (thresholds) and `cities.yaml` (city/station mappings); `.env` overrides YAML.
