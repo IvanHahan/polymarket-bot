@@ -34,15 +34,22 @@ from weather_forecast.services.service import (  # noqa: E402
 )
 
 
-def _make_view(pid: int, *, market_question: str | None = None, cond: str = "c1") -> PositionView:
+def _make_view(
+    pid: int,
+    *,
+    market_question: str | None = None,
+    cond: str = "c1",
+    entry_price: float = 0.50,
+    current_price: float = 0.50,
+) -> PositionView:
     return PositionView(
         id=pid,
         trade_id=f"t{pid}",
         condition_id=cond,
         token_id=f"tok{pid}",
         side="BUY",
-        entry_price=0.50,
-        current_price=0.50,
+        entry_price=entry_price,
+        current_price=current_price,
         size=1.0,
         opened_at="2026-07-03 12:00:00",
         market_question=market_question,
@@ -80,43 +87,60 @@ class TestMainMenuKeyboard:
 
 
 class TestPositionsKeyboard:
-    """The positions list keyboard with one row per position + batch actions."""
+    """The positions list keyboard with one row per position + conditional batch row.
 
-    def test_empty_positions_has_only_batch_buttons(self) -> None:
-        """With no positions, the keyboard has the refresh + batch rows only.
+    Layout: per-position rows + Refresh + (optional batch row). The
+    batch row contains "Close all" only when at least one position is
+    open and "Close profitable" only when at least one position is
+    profitable per the supplied threshold. The default helper position
+    has ``current == entry == 0.50``; with ``profitable_threshold=0.0``
+    that satisfies the profitable predicate, so most tests below pass
+    ``profitable_threshold=0.0`` to exercise the "both batch buttons
+    present" case explicitly.
+    """
 
-        There are no per-position rows to render, so the layout is
-        2 rows (refresh, batch).
+    def test_empty_positions_has_only_refresh_row(self) -> None:
+        """With no positions, the batch row is omitted; only Refresh remains.
+
+        There are no per-position rows to render and no batch buttons
+        qualify, so the layout is 1 row (refresh).
         """
-        kb = positions_keyboard([])
-        # 1 row for refresh + 1 row for batch = 2 rows
-        assert len(kb.inline_keyboard) == 2
+        kb = positions_keyboard([], profitable_threshold=0.0)
+        assert len(kb.inline_keyboard) == 1
+        cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
+        assert cb.action == "list"
 
     def test_one_position_one_row(self) -> None:
-        """With 1 position, expect 1 per-position + 1 refresh + 1 batch = 3 rows."""
-        kb = positions_keyboard([_make_view(1)])
+        """With 1 position, expect 1 per-position + 1 refresh + 1 batch = 3 rows.
+
+        The default helper position is profitable at threshold 0.0, so
+        both batch buttons render.
+        """
+        kb = positions_keyboard([_make_view(1)], profitable_threshold=0.0)
         assert len(kb.inline_keyboard) == 3
 
     def test_three_positions(self) -> None:
-        kb = positions_keyboard([_make_view(1), _make_view(2), _make_view(3)])
+        kb = positions_keyboard(
+            [_make_view(1), _make_view(2), _make_view(3)], profitable_threshold=0.0
+        )
         # 3 per-position + refresh + batch = 5 rows
         assert len(kb.inline_keyboard) == 5
 
     def test_close_button_packs_position_id(self) -> None:
         """The per-position button's callback_data decodes to action='close' + id."""
-        kb = positions_keyboard([_make_view(42)])
+        kb = positions_keyboard([_make_view(42)], profitable_threshold=0.0)
         cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
         assert cb.action == "close"
         assert cb.id == 42
 
     def test_refresh_button_action(self) -> None:
-        kb = positions_keyboard([_make_view(1)])
+        kb = positions_keyboard([_make_view(1)], profitable_threshold=0.0)
         # The refresh row is the second row.
         refresh_cb = PositionsCallback.unpack(kb.inline_keyboard[1][0].callback_data)
         assert refresh_cb.action == "list"
 
     def test_batch_buttons_actions(self) -> None:
-        kb = positions_keyboard([_make_view(1)])
+        kb = positions_keyboard([_make_view(1)], profitable_threshold=0.0)
         batch_row = kb.inline_keyboard[-1]
         assert len(batch_row) == 2  # Close all, Close profitable
         cba = PositionsCallback.unpack(batch_row[0].callback_data)
@@ -135,7 +159,7 @@ class TestPositionsKeyboard:
             "Will the highest temperature in Greater Metropolitan London "
             "be above 22C tomorrow afternoon or evening (UTC)?" * 4
         )
-        kb = positions_keyboard([_make_view(1, market_question=long_q)])
+        kb = positions_keyboard([_make_view(1, market_question=long_q)], profitable_threshold=0.0)
         button_text = kb.inline_keyboard[0][0].text
         # The label is either the trimmed form (with "...") or the
         # short form (under 64 chars). The trim kicks in only when
@@ -145,7 +169,10 @@ class TestPositionsKeyboard:
             assert button_text.endswith("...")
 
     def test_no_question_uses_short_condition_id(self) -> None:
-        kb = positions_keyboard([_make_view(7, market_question=None, cond="abcdefghijk")])
+        kb = positions_keyboard(
+            [_make_view(7, market_question=None, cond="abcdefghijk")],
+            profitable_threshold=0.0,
+        )
         button_text = kb.inline_keyboard[0][0].text
         assert "abcdefgh" in button_text
 
@@ -156,12 +183,70 @@ class TestPositionsKeyboard:
         it, the API rejects the sendMessage call.
         """
         positions = [_make_view(i) for i in range(1, 20)]
-        kb = positions_keyboard(positions)
+        kb = positions_keyboard(positions, profitable_threshold=0.0)
         for row in kb.inline_keyboard:
             for button in row:
                 assert len(button.callback_data.encode("utf-8")) <= 64, (
                     f"button {button.text!r} has {len(button.callback_data)}-byte callback"
                 )
+
+    def test_no_profitable_positions_omits_close_profitable_button(self) -> None:
+        """With open but unprofitable positions, only "Close all" is shown.
+
+        The default helper position has ``current == entry == 0.50``;
+        with ``profitable_threshold=0.20`` the predicate is False
+        (0.50 < 0.50 + 0.20), so the profitable button must be
+        suppressed.
+        """
+        kb = positions_keyboard([_make_view(1)], profitable_threshold=0.20)
+        # 1 per-position + 1 refresh + 1 batch (with only "Close all") = 3 rows
+        assert len(kb.inline_keyboard) == 3
+        batch_row = kb.inline_keyboard[-1]
+        assert len(batch_row) == 1
+        cba = PositionsCallback.unpack(batch_row[0].callback_data)
+        assert cba.action == "close_all"
+        # The "Close profitable" callback must not appear anywhere.
+        for row in kb.inline_keyboard:
+            for button in row:
+                cb = PositionsCallback.unpack(button.callback_data)
+                assert cb.action != "close_profitable", f"close_profitable leaked: {button.text!r}"
+
+    def test_one_profitable_among_many_still_shows_close_profitable(self) -> None:
+        """If at least one position meets the threshold, the button renders."""
+        unprofitable = _make_view(1, current_price=0.40)
+        profitable = _make_view(2, current_price=0.80)
+        kb = positions_keyboard([unprofitable, profitable], profitable_threshold=0.20)
+        # 2 per-position + refresh + batch (both buttons) = 4 rows
+        assert len(kb.inline_keyboard) == 4
+        batch_row = kb.inline_keyboard[-1]
+        assert len(batch_row) == 2
+        actions = [PositionsCallback.unpack(b.callback_data).action for b in batch_row]
+        assert "close_all" in actions
+        assert "close_profitable" in actions
+
+    def test_no_current_price_never_shows_close_profitable(self) -> None:
+        """Positions without a live ``current_price`` cannot be profitable."""
+        unknown = _make_view(1, current_price=None)  # type: ignore[arg-type]
+        kb = positions_keyboard([unknown], profitable_threshold=0.0)
+        # 1 per-position + 1 refresh + 1 batch (only "Close all") = 3 rows
+        assert len(kb.inline_keyboard) == 3
+        batch_row = kb.inline_keyboard[-1]
+        assert len(batch_row) == 1
+        cba = PositionsCallback.unpack(batch_row[0].callback_data)
+        assert cba.action == "close_all"
+
+    def test_empty_positions_omits_entire_batch_row(self) -> None:
+        """Empty list with any threshold must not show a batch row.
+
+        With no positions, neither batch button can do anything, so
+        the row is omitted and Refresh becomes the last row.
+        """
+        # Default threshold, no positions.
+        kb = positions_keyboard([], profitable_threshold=0.20)
+        assert len(kb.inline_keyboard) == 1
+        # The lone row is the Refresh button, not a batch action.
+        cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
+        assert cb.action == "list"
 
 
 class TestConfirmKeyboard:

@@ -35,7 +35,7 @@ async def _render_positions(
     """Helper: build the (text, keyboard) pair for the positions view."""
     positions = await service.list_open_positions()
     text = format_positions(positions)
-    keyboard = positions_keyboard(positions)
+    keyboard = positions_keyboard(positions, profitable_threshold=service.price_target_delta)
     return text, keyboard
 
 

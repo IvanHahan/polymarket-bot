@@ -88,6 +88,16 @@ class OperatorService:
         self._price_target_delta = price_target_delta
         self._clob = clob
 
+    @property
+    def price_target_delta(self) -> float:
+        """Profitability threshold passed to :meth:`PositionView.is_profitable`.
+
+        Exposed for UI layers (e.g. the Telegram keyboard builder) that
+        need the same threshold the close path uses, so the rendered
+        "close profitable" affordance matches the action it triggers.
+        """
+        return self._price_target_delta
+
     # ------------------------------------------------------------------
     # Reads
     # ------------------------------------------------------------------

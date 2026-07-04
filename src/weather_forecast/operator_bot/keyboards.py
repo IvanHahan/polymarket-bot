@@ -9,7 +9,12 @@ here are kept in one place so the layout is easy to tweak and the
 Layout policy (matches the menu flow in the plan):
     - Main menu: one button (Positions).
     - Positions list: one row per position ("Close #N"), then a
-      bottom row with "Close all", "Close profitable", "Refresh".
+      "Refresh" row, then a bottom row with "Close all" and "Close
+      profitable". The batch row is conditional: "Close all" only
+      appears when at least one position is open, and "Close
+      profitable" only appears when at least one position meets the
+      profitability threshold. If neither batch button qualifies the
+      row is omitted entirely.
     - Confirmation: two buttons ("Yes, do it" / "Cancel").
 """
 
@@ -54,17 +59,33 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
+def positions_keyboard(
+    positions: list[PositionView],
+    *,
+    profitable_threshold: float,
+) -> InlineKeyboardMarkup:
     """Build the per-position close keyboard.
 
     Layout:
         - one row per position (button: "Close #N <short label>")
         - one row: "🔁 Refresh"  (re-runs the listing)
-        - one row: "❌ Close all", "💰 Close profitable"
+        - one row with the qualified batch buttons: "❌ Close all"
+          and/or "💰 Close profitable". Each button is shown only
+          when its precondition holds — "Close all" requires at
+          least one open position, and "Close profitable" requires
+          at least one position to be profitable per
+          :meth:`PositionView.is_profitable` with
+          ``profitable_threshold``. If neither qualifies the row is
+          omitted (Refresh becomes the last row).
 
     Args:
         positions: The positions to render buttons for. The order
             matches the message (most-recent first).
+        profitable_threshold: Minimum price improvement required to
+            count a position as profitable. Should match
+            ``OperatorService.price_target_delta`` so the visible
+            "close profitable" affordance agrees with the action it
+            triggers.
 
     Returns:
         An :class:`InlineKeyboardMarkup` ready to attach to the
@@ -101,19 +122,24 @@ def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
             )
         ]
     )
-    # Batch actions row.
-    rows.append(
-        [
+    # Batch actions row — buttons are conditional on data.
+    batch_buttons: list[InlineKeyboardButton] = []
+    if positions:
+        batch_buttons.append(
             InlineKeyboardButton(
                 text="❌ Close all",
                 callback_data=PositionsCallback(action="close_all").pack(),
-            ),
+            )
+        )
+    if any(p.is_profitable(profitable_threshold) for p in positions):
+        batch_buttons.append(
             InlineKeyboardButton(
                 text="💰 Close profitable",
                 callback_data=PositionsCallback(action="close_profitable").pack(),
-            ),
-        ]
-    )
+            )
+        )
+    if batch_buttons:
+        rows.append(batch_buttons)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
