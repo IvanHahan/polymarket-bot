@@ -41,6 +41,7 @@ from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.events import get_bus
 from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
 from weather_forecast.services.service import Service, ServiceStatus
+from weather_forecast.trader.sizing import compute_kelly_fraction
 
 if TYPE_CHECKING:
     from weather_forecast.db.async_connection import AsyncConnection
@@ -62,7 +63,8 @@ class OpenRequest(BaseModel):
     token_id: str = Field(min_length=1)
     side: Literal["BUY_YES", "BUY_NO"]
     price: float = Field(ge=0.01, le=0.99)
-    size: float = Field(gt=0.0)
+    forecast_prob: float = Field(ge=0.0, le=1.0)
+    market_price: float = Field(ge=0.01, le=0.99)
     market_question: str | None = None
 
 
@@ -125,12 +127,18 @@ class TradingServiceConfig(BaseSettings):
             this service (passed to market as the exit condition).
         stop_loss_delta: Default stop-loss delta for positions opened
             by this service.
+        position_budget: Bankroll used to size each position (USD).
+        max_open_positions: Maximum number of concurrently open positions.
+        kelly_fraction: Safety multiplier for Kelly sizing (0.0–1.0).
     """
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="TRADING_SERVICE__")
 
     target_delta: float = Field(default=0.20, ge=0.0, le=1.0)
     stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
+    position_budget: float = Field(default=50.0, gt=0.0)
+    max_open_positions: int = Field(default=5, gt=0)
+    kelly_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -242,9 +250,47 @@ class TradingService(Service):
     # ------------------------------------------------------------------
 
     async def _handle_open(self, req: OpenRequest) -> None:
-        """Open a new position: idempotency check -> place order -> DB insert."""
+        """Open a new position: sizing -> max-open check -> place order -> DB insert."""
+        # ---- Position sizing ----
+        f_kelly = compute_kelly_fraction(
+            req.forecast_prob,
+            req.market_price,
+            fraction=self._config.kelly_fraction,
+        )
+        if f_kelly <= 0:
+            logger.info(
+                "TradingService: skip open for condition=%s (Kelly <= 0: prob=%.4f price=%.4f)",
+                req.condition_id[:8],
+                req.forecast_prob,
+                req.market_price,
+            )
+            return
+
+        raw_size = f_kelly * self._config.position_budget
+        size = min(raw_size, self._config.position_budget)
+
+        if size <= 0:
+            logger.info(
+                "TradingService: skip open for condition=%s (position size <= 0)",
+                req.condition_id[:8],
+            )
+            return
+
         conn = await get_async_connection()
         try:
+            # ---- Max open positions check ----
+            open_count = await queries_async.count_open_positions_async(conn)
+            if open_count >= self._config.max_open_positions:
+                logger.info(
+                    "TradingService: skip open for condition=%s "
+                    "(open positions %d >= max %d)",
+                    req.condition_id[:8],
+                    open_count,
+                    self._config.max_open_positions,
+                )
+                return
+
+            # ---- Idempotency check ----
             existing = await queries_async.get_open_position_for_market_async(
                 conn,
                 req.condition_id,
@@ -259,7 +305,8 @@ class TradingService(Service):
                 )
                 return
 
-            result = await self._place_order(req.token_id, req.price, req.size, req.side)
+            # ---- Place order ----
+            result = await self._place_order(req.token_id, req.price, size, req.side)
             if result is None:
                 return
 
@@ -276,7 +323,7 @@ class TradingService(Service):
                         "token_id": req.token_id,
                         "side": trade_side,
                         "price": req.price,
-                        "size": req.size,
+                        "size": size,
                         "status": result.status,
                         "order_id": result.order_id,
                     },
@@ -289,7 +336,7 @@ class TradingService(Service):
                         "token_id": req.token_id,
                         "entry_price": req.price,
                         "current_price": req.price,
-                        "size": req.size,
+                        "size": size,
                         "status": "open",
                     },
                 )
@@ -298,7 +345,7 @@ class TradingService(Service):
                     position_id,
                     req.token_id[:8],
                     req.price,
-                    req.size,
+                    size,
                 )
                 self._bus.emit(
                     _EVENT_OPENED,
@@ -307,7 +354,7 @@ class TradingService(Service):
                         "token_id": req.token_id,
                         "condition_id": req.condition_id,
                         "entry_price": req.price,
-                        "size": req.size,
+                        "size": size,
                         "direction": req.side,
                         "target_delta": self._config.target_delta,
                         "stop_loss_delta": self._config.stop_loss_delta,

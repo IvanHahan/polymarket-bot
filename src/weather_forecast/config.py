@@ -76,6 +76,8 @@ class TradingConfig(BaseModel):
     kelly_fraction: float = Field(ge=0.0, le=1.0, default=0.25)
     max_position_size: float = Field(gt=0.0, default=5.0)
     max_daily_exposure: float = Field(gt=0.0, default=50.0)
+    position_budget: float = Field(gt=0.0, default=50.0)
+    max_open_positions: int = Field(gt=0, default=5)
     min_liquidity: float = Field(gt=0.0, default=500.0)
 
 

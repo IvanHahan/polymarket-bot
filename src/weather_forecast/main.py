@@ -70,6 +70,9 @@ def _build_services(settings: Settings) -> ServiceRegistry:
             TradingServiceConfig(
                 target_delta=settings.exit_.price_target_delta,
                 stop_loss_delta=settings.exit_.stop_loss_delta,
+                position_budget=settings.trading.position_budget,
+                max_open_positions=settings.trading.max_open_positions,
+                kelly_fraction=settings.trading.kelly_fraction,
             ),
             clob,
         )

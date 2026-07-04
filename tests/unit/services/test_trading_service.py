@@ -139,7 +139,8 @@ class TestOpenRequest:
             token_id="tok-1",
             side="BUY_YES",
             price=0.50,
-            size=2.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         assert req.run_id == "r1"
 
@@ -151,7 +152,8 @@ class TestOpenRequest:
                 token_id="tok-1",
                 side="INVALID",
                 price=0.50,
-                size=2.0,
+                forecast_prob=0.60,
+                market_price=0.40,
             )
 
     def test_price_out_of_range(self) -> None:
@@ -162,7 +164,32 @@ class TestOpenRequest:
                 token_id="tok-1",
                 side="BUY_YES",
                 price=99.0,
-                size=2.0,
+                forecast_prob=0.60,
+                market_price=0.40,
+            )
+
+    def test_forecast_prob_out_of_range(self) -> None:
+        with pytest.raises(ValueError):
+            OpenRequest(
+                run_id="r1",
+                condition_id="cond-1",
+                token_id="tok-1",
+                side="BUY_YES",
+                price=0.50,
+                forecast_prob=1.5,
+                market_price=0.40,
+            )
+
+    def test_market_price_out_of_range(self) -> None:
+        with pytest.raises(ValueError):
+            OpenRequest(
+                run_id="r1",
+                condition_id="cond-1",
+                token_id="tok-1",
+                side="BUY_YES",
+                price=0.50,
+                forecast_prob=0.60,
+                market_price=0.0,
             )
 
 
@@ -193,7 +220,8 @@ class TestHandlers:
                 "token_id": "t1",
                 "side": "BUY_YES",
                 "price": 0.50,
-                "size": 1.0,
+                "forecast_prob": 0.60,
+                "market_price": 0.40,
             }
         )
         service._handle_open.assert_awaited_once()
@@ -252,7 +280,8 @@ class TestHandleOpen:
             token_id="tok-open-1",
             side="BUY_YES",
             price=0.50,
-            size=2.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         await service._handle_open(req)
 
@@ -260,11 +289,14 @@ class TestHandleOpen:
         assert len(trades) == 1
         assert trades[0]["token_id"] == "tok-open-1"
         assert trades[0]["side"] == "BUY"
+        # Kelly: odds=1.5, kelly=0.333, f_kelly=0.08333, size=0.08333*50=~4.17
+        assert trades[0]["size"] == pytest.approx(4.17, abs=0.02)
 
         positions = queries.get_open_positions()
         assert len(positions) == 1
         assert positions[0]["token_id"] == "tok-open-1"
         assert positions[0]["entry_price"] == 0.50
+        assert positions[0]["size"] == pytest.approx(4.17, abs=0.02)
 
     async def test_idempotent_skip_when_position_already_open(
         self,
@@ -279,7 +311,8 @@ class TestHandleOpen:
             token_id="tok1",
             side="BUY_YES",
             price=0.50,
-            size=1.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         await service._handle_open(req)
 
@@ -298,7 +331,8 @@ class TestHandleOpen:
             token_id="tok3",
             side="BUY_NO",
             price=0.30,
-            size=1.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         await service._handle_open(req)
 
@@ -319,11 +353,108 @@ class TestHandleOpen:
             token_id="tok4",
             side="BUY_YES",
             price=0.50,
-            size=1.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         await service._handle_open(req)
 
         assert len(queries.get_trades_by_run("r4")) == 0
+
+    async def test_skip_when_no_edge(
+        self,
+        service: TradingService,
+        db_path: str,
+    ) -> None:
+        """forecast_prob <= market_price → Kelly <= 0 → skip."""
+        conn = connection.get_connection(db_path)
+        try:
+            _seed_run(conn, "r5")
+        finally:
+            conn.close()
+
+        req = OpenRequest(
+            run_id="r5",
+            condition_id="c5",
+            token_id="tok5",
+            side="BUY_YES",
+            price=0.50,
+            forecast_prob=0.30,
+            market_price=0.40,
+        )
+        await service._handle_open(req)
+
+        assert len(queries.get_trades_by_run("r5")) == 0
+
+    async def test_skip_when_max_open_positions_reached(
+        self,
+        service: TradingService,
+        db_path: str,
+    ) -> None:
+        """No new position when open count >= max_open_positions."""
+        # Seed 5 open positions (max_open_positions defaults to 5)
+        for i in range(5):
+            _seed_position(
+                db_path,
+                position_id=100 + i,
+                trade_id=f"t-max-{i}",
+                condition_id=f"c-max-{i}",
+                token_id=f"tok-max-{i}",
+            )
+
+        conn = connection.get_connection(db_path)
+        try:
+            _seed_run(conn, "r6")
+        finally:
+            conn.close()
+
+        req = OpenRequest(
+            run_id="r6",
+            condition_id="c-new",
+            token_id="tok-new",
+            side="BUY_YES",
+            price=0.50,
+            forecast_prob=0.60,
+            market_price=0.40,
+        )
+        await service._handle_open(req)
+
+        assert len(queries.get_trades_by_run("r6")) == 0
+
+    async def test_opens_when_under_max_positions(
+        self,
+        service: TradingService,
+        db_path: str,
+    ) -> None:
+        """Position opens when count < max_open_positions."""
+        # Seed 4 open positions (max_open_positions defaults to 5)
+        for i in range(4):
+            _seed_position(
+                db_path,
+                position_id=200 + i,
+                trade_id=f"t-under-{i}",
+                condition_id=f"c-under-{i}",
+                token_id=f"tok-under-{i}",
+            )
+
+        conn = connection.get_connection(db_path)
+        try:
+            _seed_run(conn, "r7")
+        finally:
+            conn.close()
+
+        req = OpenRequest(
+            run_id="r7",
+            condition_id="c-under-new",
+            token_id="tok-under-new",
+            side="BUY_YES",
+            price=0.50,
+            forecast_prob=0.60,
+            market_price=0.40,
+        )
+        await service._handle_open(req)
+
+        trades = queries.get_trades_by_run("r7")
+        assert len(trades) == 1
 
 
 # ===========================================================================
@@ -505,7 +636,8 @@ class TestPositionOpenedEmission:
             token_id="tok-open-emit",
             side="BUY_YES",
             price=0.50,
-            size=2.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         await service._handle_open(req)
         self._handler.assert_called_once()
@@ -528,7 +660,8 @@ class TestPositionOpenedEmission:
             token_id="tok-idem",
             side="BUY_YES",
             price=0.50,
-            size=1.0,
+            forecast_prob=0.60,
+            market_price=0.40,
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
@@ -546,7 +679,26 @@ class TestPositionOpenedEmission:
             token_id="tok-fail",
             side="BUY_YES",
             price=0.50,
-            size=1.0,
+            forecast_prob=0.60,
+            market_price=0.40,
+        )
+        await service._handle_open(req)
+        self._handler.assert_not_called()
+
+    async def test_does_not_emit_on_kelly_zero(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+    ) -> None:
+        """No event emitted when Kelly <= 0 (no edge)."""
+        req = OpenRequest(
+            run_id="r-noedge",
+            condition_id="c-noedge",
+            token_id="tok-noedge",
+            side="BUY_YES",
+            price=0.50,
+            forecast_prob=0.30,
+            market_price=0.40,
         )
         await service._handle_open(req)
         self._handler.assert_not_called()

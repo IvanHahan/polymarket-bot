@@ -109,6 +109,27 @@ async def get_open_positions_with_metadata(
     return out
 
 
+async def count_open_positions_async(
+    conn: AsyncConnection,
+) -> int:
+    """Return the number of positions with status ``\"open\"``.
+
+    Used by the trading service to enforce ``max_open_positions``.
+
+    Args:
+        conn: Open async connection.
+
+    Returns:
+        Count of open positions.
+    """
+    cursor = await _execute_async(
+        conn,
+        "SELECT COUNT(*) AS cnt FROM positions WHERE status = 'open'",
+    )
+    row = await cursor.fetchone()
+    return row["cnt"] if row else 0
+
+
 async def get_trade_side(
     conn: AsyncConnection,
     trade_id: str,
@@ -466,6 +487,7 @@ async def get_position_with_trade_async(
 
 __all__ = [
     "close_position_async",
+    "count_open_positions_async",
     "get_market_question",
     "get_open_position_for_market_async",
     "get_open_positions_with_metadata",

@@ -173,15 +173,12 @@ class TestRunCityPipeline:
             lambda: bus_mock,
         )
 
-        from weather_forecast.trader.sizing import DailyExposureTracker
-
         ctx = PipelineContext(
             run_id="run-test",
             settings=mock_settings,
             http_client=MagicMock(),
             clob_wrapper=clob_mock,
             gamma_client=gamma_mock,
-            exposure_tracker=DailyExposureTracker(max_daily_exposure=50.0),
         )
 
         result = await run_city_pipeline("london", mock_city_config, ctx)
@@ -196,6 +193,9 @@ class TestRunCityPipeline:
         payload = args[1]
         assert payload["condition_id"] == "cond-123"
         assert payload["side"] == "BUY_YES"
+        assert "forecast_prob" in payload
+        assert "market_price" in payload
+        assert "size" not in payload
 
     @pytest.mark.asyncio
     async def test_pipeline_fetch_failure(self, mock_settings, mock_city_config, monkeypatch):
@@ -206,15 +206,12 @@ class TestRunCityPipeline:
             AsyncMock(side_effect=Exception("API down")),
         )
 
-        from weather_forecast.trader.sizing import DailyExposureTracker
-
         ctx = PipelineContext(
             run_id="run-test",
             settings=mock_settings,
             http_client=MagicMock(),
             clob_wrapper=MagicMock(),
             gamma_client=MagicMock(),
-            exposure_tracker=DailyExposureTracker(max_daily_exposure=50.0),
         )
 
         result = await run_city_pipeline("london", mock_city_config, ctx)
@@ -244,15 +241,12 @@ class TestRunCityPipeline:
         gamma_mock = MagicMock()
         gamma_mock.fetch_weather_markets.return_value = MarketList(markets=[])
 
-        from weather_forecast.trader.sizing import DailyExposureTracker
-
         ctx = PipelineContext(
             run_id="run-test",
             settings=mock_settings,
             http_client=MagicMock(),
             clob_wrapper=MagicMock(),
             gamma_client=gamma_mock,
-            exposure_tracker=DailyExposureTracker(max_daily_exposure=50.0),
         )
 
         result = await run_city_pipeline("london", mock_city_config, ctx)

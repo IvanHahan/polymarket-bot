@@ -25,6 +25,11 @@ def _settings(
 
     return SimpleNamespace(
         dry_run=True,
+        trading=SimpleNamespace(
+            position_budget=50.0,
+            max_open_positions=5,
+            kelly_fraction=0.25,
+        ),
         exit_=SimpleNamespace(
             price_target_delta=price_target_delta,
             stop_loss_delta=stop_loss_delta,

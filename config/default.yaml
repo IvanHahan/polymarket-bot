@@ -7,6 +7,8 @@ trading:
   kelly_fraction: 0.25
   max_position_size: 5.0
   max_daily_exposure: 50.0
+  position_budget: 50.0
+  max_open_positions: 5
   min_liquidity: 500
 
 # Model update schedule (UTC)

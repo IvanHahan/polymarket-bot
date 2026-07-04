@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import httpx
@@ -28,7 +28,6 @@ from weather_forecast.fetcher.open_meteo import fetch_ensemble
 from weather_forecast.models.forecast import EnsembleForecast
 from weather_forecast.models.market import Market
 from weather_forecast.trader.clob import ClobClientWrapper
-from weather_forecast.trader.sizing import DailyExposureTracker, size_position_with_exposure
 
 if TYPE_CHECKING:
     from weather_forecast.config import CityConfig, Settings
@@ -70,7 +69,6 @@ class PipelineContext:
     http_client: httpx.AsyncClient
     clob_wrapper: ClobClientWrapper
     gamma_client: GammaClient
-    exposure_tracker: DailyExposureTracker = field(default_factory=DailyExposureTracker)
 
 
 async def _fetch_and_correct_forecasts(
@@ -300,25 +298,6 @@ def _process_market(
         market_price,
     )
 
-    # Position sizing
-    bankroll = ctx.settings.trading.max_daily_exposure  # Use daily limit as proxy bankroll
-    pos = size_position_with_exposure(
-        forecast_prob,
-        market_price,
-        bankroll,
-        ctx.exposure_tracker,
-        settings=ctx.settings,
-    )
-
-    if pos.size <= 0:
-        logger.info(
-            "[%s] Position sized to zero for %s: %s",
-            ctx.run_id,
-            market.condition_id[:8],
-            pos.reason,
-        )
-        return True  # Signal found but no position
-
     # Determine side and target price
     side = signal.value
     # For BUY_YES, target slightly above market for fill; for BUY_NO, target slightly below
@@ -327,7 +306,7 @@ def _process_market(
     else:
         target_price = max(market_price - 0.01, 0.01)
 
-    # Emit open request — TradingService owns CLOB + DB writes
+    # Emit open request — TradingService owns sizing, CLOB + DB writes
     get_bus().emit(
         "position_open_request",
         {
@@ -336,14 +315,16 @@ def _process_market(
             "token_id": yes_token_id,
             "side": side,
             "price": target_price,
-            "size": pos.size,
+            "forecast_prob": forecast_prob,
+            "market_price": market_price,
         },
     )
     logger.info(
-        "[%s] Open request emitted for %s size=%.2f",
+        "[%s] Open request emitted for %s (forecast=%.4f market=%.4f)",
         ctx.run_id,
         market.condition_id[:8],
-        pos.size,
+        forecast_prob,
+        market_price,
     )
     return True
 
@@ -457,7 +438,6 @@ async def run_pipeline(
     # Build shared context
     clob_wrapper = ClobClientWrapper(settings)
     gamma_client = GammaClient(min_liquidity=settings.trading.min_liquidity)
-    exposure_tracker = DailyExposureTracker(settings.trading.max_daily_exposure)
 
     async with httpx.AsyncClient(timeout=30.0) as http_client:
         ctx = PipelineContext(
@@ -466,7 +446,6 @@ async def run_pipeline(
             http_client=http_client,
             clob_wrapper=clob_wrapper,
             gamma_client=gamma_client,
-            exposure_tracker=exposure_tracker,
         )
 
         results: list[PipelineResult] = []
