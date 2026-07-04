@@ -4,36 +4,66 @@
 > `docs/tracker.md`; decisions live in ADRs / `docs/design.md` / module docstrings.
 
 ## Context Snapshot
-- This session refactored the position-lifecycle services and standardised the `Service` start/stop shape. Final result: **`PositionMonitorService`** (WS + watch list, driven by a single `refresh()`) + new **`PositionWatcher`** (always-on bus subscriber → calls `monitor.refresh()`) + **`TradingService`** all **override `start`/`stop` directly** (no `_run` gate blocker, no `asyncio.Event()` sleep). **`OperatorBotService` intentionally keeps the base `_run` task** — it is a true loop-owner (`await bot.start()` aiogram polling); overriding would re-implement the task machinery for no gain.
-- The monitor's **`refresh()`** is the single entry point for the watch list: reloads open positions from the DB (source of truth), rebuilds the list, and gates the WS sub-task (starts on first position, stops when the list empties). Called on startup (inside `start()`) and on every `position_opened`/`position_closed` (by the watcher).
-- All four services are registered with the `ServiceRegistry`; `start_all` order: trading → operator_bot → price_monitor → position_watcher. Boot flow: `start_all` → monitor.`start()` → `refresh()` (DB load; WS sub-task started iff positions exist) → `RUNNING`; the watcher subscribes and forwards later events to `refresh()`.
-- New task **T-053** filed for this refactor; **T-052** (events wiring) notes corrected — its monitor-architecture claims were revised by T-053 (the monitor no longer subscribes to the bus / blocks on a gate).
-- Working tree only — **nothing committed this session**. All changes (T-052 + T-053) pending commit on the current branch.
+- This session extracted a **strategy layer** that replaces the old `pipeline.py` orchestrator. New `src/weather_forecast/strategies/` subpackage: `Strategy(Job, ABC)` (minimal semantic marker) + `WeatherStrategy(Strategy)` (the full job). `WeatherStrategy` is itself a `Job` subclass and is registered **directly** with `GlobalScheduler` — there is no `TradingPipelineJob` wrapper anymore.
+- The strategy owns the full opportunity-discovery pipeline: forecast fetch → bias correction → ensemble → normal distribution → bucket probabilities → market discovery → **edge detection** → **Kelly computation** → emit `position_open_request` with `kelly_fraction` in the payload. `TradingService` no longer computes Kelly — it reads `req.kelly_fraction` from the payload and does `size = min(req.kelly_fraction * position_budget, position_budget)`.
+- `OpenRequest` Pydantic model gained one field (`kelly_fraction: float`). `TradingServiceConfig` lost `kelly_fraction` (the strategy owns it). `kelly_fraction` config stays in `TradingConfig` (global) and is read by the strategy at execute-time.
+- Working tree only — **nothing committed this session**. All changes pending commit on the current branch.
 
 ## Active Task(s)
-- **T-053** — Split `PositionMonitorService` into monitor + `PositionWatcher` (refresh-driven) + override `start`/`stop` on subscriber services. Done in the working tree, pending commit. Acceptance: monitor owns WS+DB via `refresh()` and self-gates the WS sub-task; watcher is a thin bus→refresh trigger; monitor + trading override `start`/`stop`; bot keeps the base `_run`; 811 tests pass; lint/type clean on changed files.
+- **T-XXX (this session) — Extract `WeatherStrategy` as a `Job` subclass, replace `pipeline.py`, move Kelly computation from `TradingService` into the strategy.** Done in the working tree, pending commit. Acceptance: `strategies/` subpackage exists; `WeatherStrategy` is a `Job` (has `job_id="weather_strategy"`, `execute()`, `run_cities()`); pipeline.py deleted; `trading_pipeline.py` job deleted; `OpenRequest` carries `kelly_fraction`; `TradingService._handle_open` reads it from payload; scheduler registers `WeatherStrategy`; 799 unit tests pass; lint/type clean on changed files.
 
 ## Changes Since Last Session
-- **`src/weather_forecast/services/position_monitor.py`** — rewritten: added `refresh()` (DB reload + WS sub-task gate), overrode `start`/`stop` directly, removed the `_run` gate + `_gate` + the bus subscription + `_load_initial_positions`. `PriceMonitorConfig` lives here. WS sub-task / `_handle_message` / `_on_exit` / exit helpers unchanged.
-- **`src/weather_forecast/services/position_watcher.py`** — NEW (~85 LoC): always-on subscriber; both `position_opened`/`position_closed` route to one `_on_change` handler that calls `monitor.refresh()`. No DB / WS / config knowledge.
-- **`src/weather_forecast/services/trading_service.py`** — overrode `start`/`stop` (subscribe/unsubscribe + cancel pending); removed the `_run` gate. Handler / CLOB / DB logic unchanged.
-- **`src/weather_forecast/main.py`** — `_build_services` now registers 4 services (adds `PositionWatcher(monitor)`).
-- **Tests** — `test_price_monitor_service.py` (refresh + WS gating + overridden-lifecycle), `test_position_watcher.py` (NEW — refresh-forwarding), `test_trading_service.py` (+`TestLifecycle`), `test_main.py` (4-service registry + watcher-receives-monitor).
-- No files deleted (the `position_monitor_switch.py` from an in-session iteration was never committed).
+- **NEW: `src/weather_forecast/strategies/`** subpackage:
+  - `__init__.py` — re-exports `Strategy`, `WeatherStrategy`, `CityResult`.
+  - `base.py` — `Strategy(Job, ABC)`: empty marker, just establishes the domain boundary.
+  - `weather_strategy.py` (~430 LoC) — `WeatherStrategy(Strategy)`:
+    - `__init__(schedule, settings)` — defaults to 6-hourly model-aligned windows.
+    - `execute(context)` — Job entry point; returns `JobResult(success, data={cities, total, signals})`.
+    - `run_cities(city_keys)` — direct entry for scripts; returns `list[CityResult]`.
+    - `_run_cities()` — orchestrator (run_id, clients, per-city loop, run-status update).
+    - `_run_city()` — per-city pipeline (fetch → ensemble → markets → evaluate).
+    - `_fetch_and_correct()` — Open-Meteo + NOAA bias correction.
+    - `_find_markets()` — Gamma market discovery + liquidity filter.
+    - `_evaluate_market()` — ensemble → distribution → buckets → `detect_edge` → `compute_kelly_fraction` → `get_bus().emit("position_open_request", {…kelly_fraction…})`.
+  - `CityResult` dataclass: `city, run_id, success, error, signals_found` (no `trades_placed` — that's the TradingService's concern now).
+- **REMOVED:**
+  - `src/weather_forecast/pipeline.py` — fully deleted.
+  - `src/weather_forecast/jobs/trading_pipeline.py` — deleted; `WeatherStrategy` IS a Job.
+  - `tests/unit/test_pipeline.py` — deleted (replaced).
+  - `tests/unit/jobs/test_trading_pipeline.py` — deleted (replaced).
+- **MODIFIED:**
+  - `src/weather_forecast/services/trading_service.py` — `OpenRequest` gained `kelly_fraction: float = Field(ge=0.0)`; removed `compute_kelly_fraction` import; removed `kelly_fraction` from `TradingServiceConfig`; `_handle_open` now `if req.kelly_fraction <= 0: skip`, then `size = min(req.kelly_fraction * position_budget, position_budget)`.
+  - `src/weather_forecast/main.py` — `TradingServiceConfig(...)` no longer wires `kelly_fraction`.
+  - `src/weather_forecast/jobs/scheduler.py` — `start_scheduler()` registers `WeatherStrategy` instead of `TradingPipelineJob`.
+  - `src/weather_forecast/jobs/__init__.py` — removed `TradingPipelineJob` export.
+  - `scripts/paper_trade.py` — uses `WeatherStrategy().run_cities(city_keys=…)`; total_trades removed (strategy no longer reports it).
+  - `scripts/run_once.py` — uses `WeatherStrategy().run_cities()`.
+  - `tests/unit/services/test_trading_service.py` — every `OpenRequest` payload now includes `kelly_fraction`; `test_successful_open_creates_trade_and_position` passes `kelly_fraction=0.08333` and asserts `size ≈ 4.17`; `test_skip_when_no_edge` passes `kelly_fraction=0.0`; `TestPositionOpenedEmission::test_does_not_emit_on_kelly_zero` passes `kelly_fraction=0.0`.
+  - `tests/unit/test_main.py` — `_settings()` SimpleNamespace no longer has `trading.kelly_fraction`.
+  - `tests/unit/jobs/test_scheduler.py` — asserts `weather_strategy` is the registered job_id.
+  - `tests/unit/operator_bot/test_{callbacks,scheduler_handlers,formatting,keyboards}.py` — `job_id` strings renamed `"trading_pipeline"` → `"weather_strategy"`.
+- **NEW TESTS:** `tests/unit/strategies/test_weather_strategy.py` (~14 tests):
+  - `TestConstruction` — default schedule (`[(0,15),(6,15),(12,15),(18,15)]`) + custom schedule.
+  - `TestCityResult` — defaults.
+  - `TestExecute` — empty cities → `JobResult(success=True, data={cities:[], total:0, signals:0})`; populated cities → `data["cities"]` is `list[dict]` via `asdict`.
+  - `TestRunCities` — no active cities returns `[]`; per-city exceptions are caught and recorded as `success=False` without aborting the run.
+  - `TestEvaluateMarket` — guards (no bucket_temp, no yes-token, CLOB failure, no edge, low confidence) and the two success paths (BUY_YES → price = market + 0.01; BUY_NO → price = market − 0.01) assert `kelly_fraction` is in the emitted payload; zero-Kelly path asserts `bus.emit` is NOT called.
 
 ## Validation & Evidence
-- `pytest` → **811 passed** (1 pre-existing `RuntimeWarning` in `test_service_abc.py::test_start_creates_task`, unrelated to this work).
-- Service-test breakdown: price_monitor 40, position_watcher 8, trading 46, registry+service_abc 44, main 9.
-- `ruff check` + `ruff format --check` → clean on every changed file (35 pre-existing errors live in other files — `test_clob.py` SIM117, `engine/`, `fetcher/` E501; **0 new**).
-- `mypy src` → 14 pre-existing errors, all in untouched files (`models/market.py`, `engine/ensemble.py`, `engine/probabilities.py`, `engine/bias.py`, `health.py`, `fetcher/open_meteo.py`, `fetcher/noaa.py`); **0 new**.
+- `pytest tests/unit/` → **799 passed** (1 pre-existing `RuntimeWarning` in `test_service_abc.py::test_start_creates_task`, unrelated).
+- Test breakdown: `tests/unit/strategies/test_weather_strategy.py` 14 tests; `tests/unit/services/test_trading_service.py` unchanged count, all updated.
+- `ruff check` on every changed file (`src/weather_forecast/strategies/`, `services/trading_service.py`, `jobs/`, `main.py`, `scripts/paper_trade.py`, `scripts/run_once.py`, `tests/unit/strategies/`, `tests/unit/services/test_trading_service.py`, `tests/unit/test_main.py`) → **all checks passed**.
+- `mypy` on changed source files (`strategies/`, `services/trading_service.py`, `jobs/scheduler.py`, `main.py`) → **0 errors**. Pre-existing `mypy src` shows 14 errors in untouched files (`engine/`, `health.py`, `fetcher/`, `models/market.py`) — none introduced by this session.
 
 ## Risks & Unknowns
-- **R1. Nothing committed.** All T-052 + T-053 work is in the working tree. Owner: operator. Needs a single commit on the current branch before merge. Review date: next session.
-- **R2. Refresh may transiently re-add an exited-but-not-yet-closed position.** Between the monitor's inline exit-pop (`_handle_message`) and the `position_closed` event (emitted after TradingService closes the row in the DB), a concurrent `refresh` triggered by another event would re-add the position (DB still `open`). Window is sub-second; trades are ~6h apart; TradingService dedupes via the position-status check. Acceptable. Owner: AI Assistant; review next session.
-- **R3. `refresh()` swallows DB errors** (caught + logged) and keeps the existing watch list, so the monitor stays `RUNNING`. A startup `refresh` failure leaves the monitor watching nothing until the next event — no periodic retry was added. Owner: operator. Acceptable (a DB outage is the bigger problem).
-- **R4. The `"closed"` trade-status CHECK constraint is still missing** (carried from T-052 R1). `update_trade_status_async` fails silently; `position_closed` is emitted before that call so the event chain holds. Fix: a migration adding `"closed"`. Owner: operator. Priority: medium (metadata only — the position is actually closed via `close_position_async`).
+- **R1. Nothing committed.** All session work is in the working tree. Owner: operator. Needs a single commit on the current branch before merge. Review date: next session. Suggested message: `refactor: extract WeatherStrategy as a Job subclass; move Kelly computation out of TradingService`.
+- **R2. `Strategy` base class is currently empty.** A future strategy (e.g. a different signal type) may want shared helpers (e.g. event emission contract, settings access) — when that need surfaces, push the shared pieces into `Strategy`. No premature abstraction added this session. Owner: AI Assistant. Review: when second strategy lands.
+- **R3. `paper_trade.py` no longer reports `trades_placed` per city.** The old `PipelineResult.trades_placed` always equalled `signals_found`; the new `CityResult` drops it (sizing happens in TradingService, not the strategy). If the operator needs that number back in the paper-trade summary, query the DB after `run_cities()` returns. Owner: operator. Priority: low.
+- **R4. `TradingServiceConfig` lost `kelly_fraction` and any callers in the env (e.g. `TRADING_SERVICE__KELLY_FRACTION`) will now be silently ignored** (`extra="ignore"`). The strategy reads `trading.kelly_fraction` from `Settings` instead, env var: `TRADING__KELLY_FRACTION`. Owner: operator. If anyone set `TRADING_SERVICE__KELLY_FRACTION` for a previous deployment, migrate to `TRADING__KELLY_FRACTION`. Review: next session.
+- **R5. `compute_kelly_fraction` still lives in `trader/sizing.py`.** Tests for it (`tests/unit/trader/test_sizing.py`) are still present and pass — kept because the strategy calls it. The unused `size_position`, `DailyExposureTracker`, `size_position_with_exposure` are also still in `sizing.py` and have no live callers. Safe to delete in a follow-up. Owner: AI Assistant. Review: when convenient.
 
 ## Next Steps
-1. **Commit T-052 + T-053 together** (operator sign-off): suggested message `refactor: split position monitor into monitor+watcher, refresh-driven start/stop overrides`.
-2. **Optional migration** — add `"closed"` to the trades status CHECK constraint (R4).
-3. **Deferred (from T-052)** — T-050b `CloseOnTargetStrategy` (decouple exit logic out of the monitor) and T-051 real `TradeManager` (CLOB close + DB update as a `position_exit` subscriber).
+1. **Commit this session's work** (operator sign-off) — message suggestion above.
+2. **Optional cleanup** — delete `size_position`, `DailyExposureTracker`, `size_position_with_exposure` from `trader/sizing.py` (R5); or keep them as exported utilities for scripts/tests.
+3. **Add a task entry in `docs/tracker.md`** for the strategy-extraction work (T-XXX — placeholder ID; operator picks the next available number).
+4. **Deferred** — if a second strategy ever materialises, push shared helpers (event-emission contract, signal validation, idempotency) up into `Strategy` (R2).
