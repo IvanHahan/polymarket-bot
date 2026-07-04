@@ -187,7 +187,7 @@ class TestStartScheduler:
     async def test_reads_settings(self, monkeypatch) -> None:
         settings = SimpleNamespace(
             schedule=SimpleNamespace(
-                model_update_hours=[0, 12],
+                frequency_hours=12,
                 pipeline_delay_minutes=30,
             ),
         )
@@ -208,7 +208,7 @@ class TestStartScheduler:
     def test_sets_singleton(self, monkeypatch) -> None:
         settings = SimpleNamespace(
             schedule=SimpleNamespace(
-                model_update_hours=[0],
+                frequency_hours=1,
                 pipeline_delay_minutes=0,
             ),
         )

@@ -11,7 +11,7 @@ trading:
 
 # Model update schedule (UTC)
 schedule:
-  model_update_hours: [0, 6, 12, 18]
+  frequency_hours: 1
   pipeline_delay_minutes: 15
 
 # Forecast model weights for ensemble

@@ -134,18 +134,15 @@ class TestScheduleConfig:
     def test_defaults(self) -> None:
         """Default schedule values are correct."""
         cfg = ScheduleConfig()
-        assert cfg.model_update_hours == [0, 6, 12, 18]
+        assert cfg.frequency_hours == 1
         assert cfg.pipeline_delay_minutes == 15
 
-    def test_invalid_hour(self) -> None:
-        """Hours outside 0-23 are rejected."""
+    def test_frequency_out_of_range(self) -> None:
+        """Frequency outside 1-24 is rejected."""
         with pytest.raises(ValidationError):
-            ScheduleConfig(model_update_hours=[0, 25])
-
-    def test_negative_hour(self) -> None:
-        """Negative hours are rejected."""
+            ScheduleConfig(frequency_hours=0)
         with pytest.raises(ValidationError):
-            ScheduleConfig(model_update_hours=[-1, 6])
+            ScheduleConfig(frequency_hours=25)
 
     def test_negative_delay(self) -> None:
         """Negative pipeline_delay_minutes is rejected."""
@@ -479,7 +476,7 @@ class TestDefaultYamlIntegration:
         settings = Settings()
         assert settings.trading.min_edge == 0.08
         assert settings.trading.kelly_fraction == 0.25
-        assert settings.schedule.model_update_hours == [0, 6, 12, 18]
+        assert settings.schedule.frequency_hours == 1
         assert settings.schedule.pipeline_delay_minutes == 15
         assert settings.models.weights["ecmwf"] == 0.4
         assert settings.ensemble.max_std == 2.0

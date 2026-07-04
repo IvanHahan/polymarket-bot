@@ -82,16 +82,8 @@ class TradingConfig(BaseModel):
 class ScheduleConfig(BaseModel):
     """Schedule parameter sub-config."""
 
-    model_update_hours: list[int] = Field(default_factory=lambda: [0, 6, 12, 18])
+    frequency_hours: int = Field(ge=1, le=24, default=1)
     pipeline_delay_minutes: int = Field(ge=0, default=15)
-
-    @field_validator("model_update_hours", mode="after")
-    @classmethod
-    def _validate_hours(cls, v: list[int]) -> list[int]:
-        for h in v:
-            if not 0 <= h <= 23:
-                raise ValueError(f"Hour {h} is out of range 0-23")
-        return v
 
 
 class ModelsConfig(BaseModel):

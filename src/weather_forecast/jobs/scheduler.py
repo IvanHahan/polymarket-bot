@@ -348,7 +348,7 @@ def start_scheduler() -> GlobalScheduler:
     settings = get_settings()
     schedule_cfg = settings.schedule
     trigger_times = [
-        (h, schedule_cfg.pipeline_delay_minutes) for h in schedule_cfg.model_update_hours
+        (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
     ]
     job = TradingPipelineJob(
         schedule=Schedule(trigger_times=trigger_times),
