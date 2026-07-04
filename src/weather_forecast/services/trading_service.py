@@ -16,9 +16,10 @@ module calls ``place_limit_order``.
 Lifecycle
 ---------
 The service subclasses :class:`Service` (the process-level async
-abstraction).  :meth:`_run` subscribes to events, marks ``RUNNING``,
-then blocks forever on :class:`asyncio.Event`.  When stopped, it
-unsubscribes and cancels any in-flight handler tasks.
+abstraction) and overrides :meth:`start` / :meth:`stop` directly: it is
+a pure event subscriber, so ``start`` subscribes to the bus and marks
+``RUNNING``, and ``stop`` unsubscribes and cancels in-flight handler
+tasks — there is no long-running ``_run`` task blocking on a gate.
 
 Each bus handler is an async function registered directly with the
 :class:`EventBus`. The bus schedules the handler as a task on the
@@ -39,7 +40,7 @@ from weather_forecast.db import queries_async
 from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.events import get_bus
 from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
-from weather_forecast.services.service import Service
+from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
     from weather_forecast.db.async_connection import AsyncConnection
@@ -140,7 +141,7 @@ class TradingServiceConfig(BaseSettings):
 class TradingService(Service):
     """Event-driven trade executor.
 
-    Subscribes to three bus event types in :meth:`_run` via the
+    Subscribes to three bus event types in :meth:`start` via the
     global :class:`EventBus` singleton (:func:`get_bus`), spawns
     per-event async handlers, and owns the CLOB write path for the
     entire process.
@@ -162,27 +163,41 @@ class TradingService(Service):
         self._pending_tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
-    # Lifecycle
+    # Lifecycle (overrides the base class — see ADR-008)
     # ------------------------------------------------------------------
 
-    async def _run(self) -> None:
-        """Subscribe, mark running, block until cancelled."""
+    async def start(self) -> None:
+        """Subscribe to bus events and mark running.
+
+        Overrides the base class: the trading service is a pure event
+        subscriber — handlers fire as tasks when events arrive, so it
+        manages its subscription state directly rather than blocking
+        a ``_run`` task on a gate.
+        """
+        if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
+            return
+        self._mark_starting()
         self._bus.set_loop()
         self._bus.on(_EVENT_OPEN, self._on_open_request)
         self._bus.on(_EVENT_EXIT, self._on_exit)
         self._bus.on(_EVENT_CLOSE, self._on_close_request)
-
         self._mark_running()
         logger.info("TradingService: subscribed and running")
 
-        try:
-            await asyncio.Event().wait()
-        finally:
-            self._bus.off(_EVENT_OPEN, self._on_open_request)
-            self._bus.off(_EVENT_EXIT, self._on_exit)
-            self._bus.off(_EVENT_CLOSE, self._on_close_request)
-            await self._cancel_pending()
-            logger.info("TradingService: stopped")
+    async def stop(self) -> None:
+        """Unsubscribe from bus events and cancel in-flight handlers."""
+        if self._status in (ServiceStatus.STOPPED, ServiceStatus.PAUSED):
+            return
+        self._bus.off(_EVENT_OPEN, self._on_open_request)
+        self._bus.off(_EVENT_EXIT, self._on_exit)
+        self._bus.off(_EVENT_CLOSE, self._on_close_request)
+        await self._cancel_pending()
+        self._mark_stopped()
+        logger.info("TradingService: stopped")
+
+    async def _run(self) -> None:  # pragma: no cover
+        """Unused — :meth:`start` and :meth:`stop` are overridden directly."""
+        raise NotImplementedError
 
     # ------------------------------------------------------------------
     # Async handlers (called by bus; scheduled on the main event loop)

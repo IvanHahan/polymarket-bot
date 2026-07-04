@@ -22,6 +22,7 @@ from weather_forecast.db import connection, queries
 from weather_forecast.db.async_connection import get_async_connection as _real_get_async_connection
 from weather_forecast.events import reset_bus
 from weather_forecast.models.trade import OrderResult
+from weather_forecast.services import ServiceStatus
 from weather_forecast.services.trading_service import (
     CloseRequest,
     ExitRequest,
@@ -643,3 +644,36 @@ class TestSpawn:
         assert len(service._pending_tasks) == 3
         await service._cancel_pending()
         assert len(service._pending_tasks) == 0
+
+
+# ===========================================================================
+# Lifecycle (overridden start / stop)
+# ===========================================================================
+
+
+class TestLifecycle:
+    async def test_start_subscribes_and_marks_running(self, service: TradingService) -> None:
+        assert service.status == ServiceStatus.STOPPED
+        await service.start()
+        assert service.status == ServiceStatus.RUNNING
+        assert len(service._bus.subscribers("position_open_request")) == 1
+        assert len(service._bus.subscribers("position_exit")) == 1
+        assert len(service._bus.subscribers("position_close_request")) == 1
+        await service.stop()
+
+    async def test_start_is_idempotent(self, service: TradingService) -> None:
+        await service.start()
+        await service.start()
+        assert service.status == ServiceStatus.RUNNING
+        assert len(service._bus.subscribers("position_open_request")) == 1
+        await service.stop()
+
+    async def test_stop_unsubscribes_and_marks_stopped(self, service: TradingService) -> None:
+        await service.start()
+        await service.stop()
+        assert service.status == ServiceStatus.STOPPED
+        assert len(service._bus.subscribers("position_open_request")) == 0
+
+    async def test_stop_before_start_is_noop(self, service: TradingService) -> None:
+        await service.stop()
+        assert service.status == ServiceStatus.STOPPED
