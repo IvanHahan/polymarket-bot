@@ -199,8 +199,8 @@ class TestStartScheduler:
         scheduler = start_scheduler()
         await scheduler.start()
         assert scheduler.is_running
-        assert "trading_pipeline" in scheduler._jobs
-        job = scheduler._jobs["trading_pipeline"]
+        assert "weather_strategy" in scheduler._jobs
+        job = scheduler._jobs["weather_strategy"]
         assert job.schedule.trigger_times == [(0, 30), (12, 30)]
         scheduler.shutdown(wait=False)
         reset_global_scheduler()

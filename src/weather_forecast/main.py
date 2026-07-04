@@ -72,7 +72,6 @@ def _build_services(settings: Settings) -> ServiceRegistry:
                 stop_loss_delta=settings.exit_.stop_loss_delta,
                 position_budget=settings.trading.position_budget,
                 max_open_positions=settings.trading.max_open_positions,
-                kelly_fraction=settings.trading.kelly_fraction,
             ),
             clob,
         )

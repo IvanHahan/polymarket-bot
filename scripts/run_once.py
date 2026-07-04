@@ -22,22 +22,23 @@ import sys
 # Allow import of ``weather_forecast`` when running from repo root.
 sys.path.insert(0, "src")
 
-from weather_forecast.pipeline import run_pipeline
+from weather_forecast.strategies import WeatherStrategy
 
 
 def main() -> int:
-    """Run one pipeline cycle and return the exit code.
+    """Run one strategy cycle and return the exit code.
 
     Returns:
-        ``0`` (per-city failures are logged by the pipeline and do not abort
-        the process; the pipeline is designed so one city's failure does not
+        ``0`` (per-city failures are logged by the strategy and do not abort
+        the process; the strategy is designed so one city's failure does not
         fail the run — see ``AGENTS.md`` -> "One-city failure").
     """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    asyncio.run(run_pipeline())
+    strategy = WeatherStrategy()
+    asyncio.run(strategy.run_cities())
     return 0
 
 

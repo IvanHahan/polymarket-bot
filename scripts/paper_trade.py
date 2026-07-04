@@ -29,7 +29,7 @@ sys.path.insert(0, "src")
 from weather_forecast.config import get_settings
 from weather_forecast.db.connection import get_connection
 from weather_forecast.db.queries import _execute  # cross-driver placeholder translator
-from weather_forecast.pipeline import run_pipeline
+from weather_forecast.strategies import WeatherStrategy
 
 
 @dataclass
@@ -271,13 +271,13 @@ async def _run_paper_trade(
         )
         print("Forcing dry-run mode for this execution.", file=sys.stderr)
 
-    print(f"Running paper-trade pipeline (dry-run) for cities: {city_keys or 'all'}")
-    results = await run_pipeline(city_keys=city_keys)
+    print(f"Running paper-trade strategy (dry-run) for cities: {city_keys or 'all'}")
+    strategy = WeatherStrategy()
+    results = await strategy.run_cities(city_keys=city_keys)
 
     total_signals = sum(r.signals_found for r in results)
-    total_trades = sum(r.trades_placed for r in results)
     print(
-        f"Pipeline complete: {len(results)} cities, {total_signals} signals, {total_trades} trades"
+        f"Strategy complete: {len(results)} cities, {total_signals} signals"
     )
 
     # Load records from DB

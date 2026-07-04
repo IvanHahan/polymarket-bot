@@ -115,23 +115,23 @@ class TestSchedulerJobCallback:
     """SchedulerJobCallback: per-job action + job_id."""
 
     def test_pause(self) -> None:
-        cb = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        cb = SchedulerJobCallback(action="pause", job_id="weather_strategy")
         packed = cb.pack()
-        assert packed.startswith("sched:pause:trading_pipeline")
+        assert packed.startswith("sched:pause:weather_strategy")
 
     def test_resume(self) -> None:
-        cb = SchedulerJobCallback(action="resume", job_id="trading_pipeline")
-        assert cb.pack().startswith("sched:resume:trading_pipeline")
+        cb = SchedulerJobCallback(action="resume", job_id="weather_strategy")
+        assert cb.pack().startswith("sched:resume:weather_strategy")
 
     def test_run(self) -> None:
         cb = SchedulerJobCallback(action="run", job_id="backup")
         assert cb.pack().startswith("sched:run:backup")
 
     def test_unpack_round_trip(self) -> None:
-        original = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        original = SchedulerJobCallback(action="pause", job_id="weather_strategy")
         unpacked = SchedulerJobCallback.unpack(original.pack())
         assert unpacked.action == "pause"
-        assert unpacked.job_id == "trading_pipeline"
+        assert unpacked.job_id == "weather_strategy"
 
     def test_packed_size_under_telegram_limit(self) -> None:
         """A long job_id still stays under 64 bytes."""

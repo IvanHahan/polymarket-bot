@@ -184,7 +184,7 @@ class TestConfirmKeyboard:
 
 def _make_snapshot(
     *,
-    job_id: str = "trading_pipeline",
+    job_id: str = "weather_strategy",
     name: str = "Trading Pipeline",
     is_paused: bool = False,
     status: str = "idle",
@@ -240,7 +240,7 @@ class TestSchedulerKeyboard:
         assert "Run now" in row[1].text
         pause_cb = SchedulerJobCallback.unpack(row[0].callback_data)
         assert pause_cb.action == "pause"
-        assert pause_cb.job_id == "trading_pipeline"
+        assert pause_cb.job_id == "weather_strategy"
         run_cb = SchedulerJobCallback.unpack(row[1].callback_data)
         assert run_cb.action == "run"
 

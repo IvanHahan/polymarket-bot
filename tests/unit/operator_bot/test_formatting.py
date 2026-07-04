@@ -265,7 +265,7 @@ class TestFormatCloseResults:
 
 def _snapshot(
     *,
-    job_id: str = "trading_pipeline",
+    job_id: str = "weather_strategy",
     name: str = "Trading Pipeline",
     status: str = "idle",
     is_paused: bool = False,

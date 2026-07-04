@@ -22,8 +22,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.config import get_settings
 from weather_forecast.jobs.job import Job, JobContext, Schedule
-from weather_forecast.jobs.trading_pipeline import TradingPipelineJob
 from weather_forecast.services.service import Service
+from weather_forecast.strategies import WeatherStrategy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -335,9 +335,9 @@ class GlobalScheduler(Service):
 
 
 def start_scheduler() -> GlobalScheduler:
-    """Create, configure, and register the trading pipeline job.
+    """Create, configure, and register the weather strategy job.
 
-    Creates a :class:`GlobalScheduler` with the trading pipeline job
+    Creates a :class:`GlobalScheduler` with the :class:`WeatherStrategy`
     registered and sets the module-level singleton. The scheduler is
     **not started** here — the Service lifecycle (via
     :meth:`ServiceRegistry.start_all`) handles starting.
@@ -350,7 +350,7 @@ def start_scheduler() -> GlobalScheduler:
     trigger_times = [
         (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
     ]
-    job = TradingPipelineJob(
+    job = WeatherStrategy(
         schedule=Schedule(trigger_times=trigger_times),
     )
     config = SchedulerConfig(timezone="UTC")

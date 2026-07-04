@@ -41,7 +41,6 @@ from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.events import get_bus
 from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
 from weather_forecast.services.service import Service, ServiceStatus
-from weather_forecast.trader.sizing import compute_kelly_fraction
 
 if TYPE_CHECKING:
     from weather_forecast.db.async_connection import AsyncConnection
@@ -65,6 +64,7 @@ class OpenRequest(BaseModel):
     price: float = Field(ge=0.01, le=0.99)
     forecast_prob: float = Field(ge=0.0, le=1.0)
     market_price: float = Field(ge=0.01, le=0.99)
+    kelly_fraction: float = Field(ge=0.0)
     market_question: str | None = None
 
 
@@ -129,7 +129,6 @@ class TradingServiceConfig(BaseSettings):
             by this service.
         position_budget: Bankroll used to size each position (USD).
         max_open_positions: Maximum number of concurrently open positions.
-        kelly_fraction: Safety multiplier for Kelly sizing (0.0–1.0).
     """
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="TRADING_SERVICE__")
@@ -138,7 +137,6 @@ class TradingServiceConfig(BaseSettings):
     stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
     position_budget: float = Field(default=50.0, gt=0.0)
     max_open_positions: int = Field(default=5, gt=0)
-    kelly_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -252,21 +250,14 @@ class TradingService(Service):
     async def _handle_open(self, req: OpenRequest) -> None:
         """Open a new position: sizing -> max-open check -> place order -> DB insert."""
         # ---- Position sizing ----
-        f_kelly = compute_kelly_fraction(
-            req.forecast_prob,
-            req.market_price,
-            fraction=self._config.kelly_fraction,
-        )
-        if f_kelly <= 0:
+        if req.kelly_fraction <= 0:
             logger.info(
-                "TradingService: skip open for condition=%s (Kelly <= 0: prob=%.4f price=%.4f)",
+                "TradingService: skip open for condition=%s (kelly_fraction <= 0)",
                 req.condition_id[:8],
-                req.forecast_prob,
-                req.market_price,
             )
             return
 
-        raw_size = f_kelly * self._config.position_budget
+        raw_size = req.kelly_fraction * self._config.position_budget
         size = min(raw_size, self._config.position_budget)
 
         if size <= 0:

@@ -141,6 +141,7 @@ class TestOpenRequest:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         assert req.run_id == "r1"
 
@@ -154,6 +155,7 @@ class TestOpenRequest:
                 price=0.50,
                 forecast_prob=0.60,
                 market_price=0.40,
+                kelly_fraction=0.10,
             )
 
     def test_price_out_of_range(self) -> None:
@@ -166,6 +168,7 @@ class TestOpenRequest:
                 price=99.0,
                 forecast_prob=0.60,
                 market_price=0.40,
+                kelly_fraction=0.10,
             )
 
     def test_forecast_prob_out_of_range(self) -> None:
@@ -178,6 +181,7 @@ class TestOpenRequest:
                 price=0.50,
                 forecast_prob=1.5,
                 market_price=0.40,
+                kelly_fraction=0.10,
             )
 
     def test_market_price_out_of_range(self) -> None:
@@ -190,6 +194,7 @@ class TestOpenRequest:
                 price=0.50,
                 forecast_prob=0.60,
                 market_price=0.0,
+                kelly_fraction=0.10,
             )
 
 
@@ -222,6 +227,7 @@ class TestHandlers:
                 "price": 0.50,
                 "forecast_prob": 0.60,
                 "market_price": 0.40,
+                "kelly_fraction": 0.10,
             }
         )
         service._handle_open.assert_awaited_once()
@@ -282,6 +288,7 @@ class TestHandleOpen:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.08333,
         )
         await service._handle_open(req)
 
@@ -289,7 +296,7 @@ class TestHandleOpen:
         assert len(trades) == 1
         assert trades[0]["token_id"] == "tok-open-1"
         assert trades[0]["side"] == "BUY"
-        # Kelly: odds=1.5, kelly=0.333, f_kelly=0.08333, size=0.08333*50=~4.17
+        # size = kelly_fraction * position_budget = 0.08333 * 50 = ~4.17
         assert trades[0]["size"] == pytest.approx(4.17, abs=0.02)
 
         positions = queries.get_open_positions()
@@ -313,6 +320,7 @@ class TestHandleOpen:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
 
@@ -333,6 +341,7 @@ class TestHandleOpen:
             price=0.30,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
 
@@ -355,6 +364,7 @@ class TestHandleOpen:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
 
@@ -365,7 +375,7 @@ class TestHandleOpen:
         service: TradingService,
         db_path: str,
     ) -> None:
-        """forecast_prob <= market_price → Kelly <= 0 → skip."""
+        """kelly_fraction == 0 → skip."""
         conn = connection.get_connection(db_path)
         try:
             _seed_run(conn, "r5")
@@ -380,6 +390,7 @@ class TestHandleOpen:
             price=0.50,
             forecast_prob=0.30,
             market_price=0.40,
+            kelly_fraction=0.0,
         )
         await service._handle_open(req)
 
@@ -415,6 +426,7 @@ class TestHandleOpen:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
 
@@ -450,6 +462,7 @@ class TestHandleOpen:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
 
@@ -638,6 +651,7 @@ class TestPositionOpenedEmission:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
         self._handler.assert_called_once()
@@ -662,6 +676,7 @@ class TestPositionOpenedEmission:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
@@ -681,6 +696,7 @@ class TestPositionOpenedEmission:
             price=0.50,
             forecast_prob=0.60,
             market_price=0.40,
+            kelly_fraction=0.10,
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
@@ -690,7 +706,7 @@ class TestPositionOpenedEmission:
         service: TradingService,
         mock_clob: MagicMock,
     ) -> None:
-        """No event emitted when Kelly <= 0 (no edge)."""
+        """No event emitted when kelly_fraction <= 0 (no edge)."""
         req = OpenRequest(
             run_id="r-noedge",
             condition_id="c-noedge",
@@ -699,6 +715,7 @@ class TestPositionOpenedEmission:
             price=0.50,
             forecast_prob=0.30,
             market_price=0.40,
+            kelly_fraction=0.0,
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
