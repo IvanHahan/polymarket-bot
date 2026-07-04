@@ -6,7 +6,7 @@ Wires together:
     - the ``GlobalScheduler`` singleton (for the Jobs status view)
     - the ``ServiceRegistry`` (for the Services status view)
     - the auth middleware (outer)
-    - the routers (start, positions, scheduler, services, close)
+    - the routers (start, positions, statistics, scheduler, services, close)
     - a top-level error middleware that swallows handler exceptions
       and replies with a generic message (prevents the bot from
       crashing on a single bad update)
@@ -32,6 +32,7 @@ from weather_forecast.operator_bot.handlers import (
     build_scheduler_router,
     build_services_router,
     build_start_router,
+    build_statistics_router,
 )
 from weather_forecast.services.operator_bot_config import (  # noqa: TC001
     OperatorBotConfig,
@@ -126,10 +127,10 @@ def build_dispatcher(
     dp.callback_query.middleware(ErrorMiddleware())
 
     # Routers are registered in priority order: start first, then
-    # positions, then the status routers (scheduler, services), then
-    # close. The order matters only for the matching priority of
-    # commands; aiogram's Command filter resolves unambiguously
-    # regardless of registration order.
+    # positions, then the statistics view, then the status routers
+    # (scheduler, services), then close. The order matters only for
+    # the matching priority of commands; aiogram's Command filter
+    # resolves unambiguously regardless of registration order.
     #
     # We build *fresh* router instances on every ``build_dispatcher``
     # call. aiogram raises ``RuntimeError`` if a router is attached
@@ -137,6 +138,7 @@ def build_dispatcher(
     # the operator-bot service and the test suite from coexisting.
     dp.include_router(build_start_router())
     dp.include_router(build_positions_router())
+    dp.include_router(build_statistics_router())
     dp.include_router(build_scheduler_router())
     dp.include_router(build_services_router())
     dp.include_router(build_close_router())

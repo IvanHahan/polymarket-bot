@@ -22,6 +22,7 @@ from weather_forecast.operator.models import (  # noqa: E402
     CloseResult,
     CloseResults,
     PositionView,
+    StatisticsView,
 )
 from weather_forecast.operator_bot.formatting import (  # noqa: E402
     escape_md2,
@@ -30,6 +31,7 @@ from weather_forecast.operator_bot.formatting import (  # noqa: E402
     format_positions,
     format_scheduler,
     format_services,
+    format_statistics,
 )
 from weather_forecast.services.service import (  # noqa: E402
     ServiceSnapshot,
@@ -434,3 +436,89 @@ class TestFormatServices:
         # The escaped prefix is 80 x's (no special chars).
         assert f"error: {'x' * 80}" in out
         assert "x" * 81 not in out
+
+
+def _stats(
+    *,
+    pnl: float = 0.0,
+    unrealized_pnl: float = 0.0,
+    realized_profit: float = 0.0,
+    realized_loss: float = 0.0,
+    open_count: int = 0,
+    closed_count: int = 0,
+) -> StatisticsView:
+    """Build a StatisticsView for formatter tests."""
+    return StatisticsView(
+        pnl=pnl,
+        unrealized_pnl=unrealized_pnl,
+        realized_profit=realized_profit,
+        realized_loss=realized_loss,
+        open_count=open_count,
+        closed_count=closed_count,
+    )
+
+
+class TestFormatStatistics:
+    """The P&L statistics renderer."""
+
+    def test_all_zero_renders_with_unsigned_amounts(self) -> None:
+        out = format_statistics(_stats())
+        assert "Statistics" in out
+        assert "PnL: `$0.00`" in out
+        assert "Unrealized: `$0.00`" in out
+        assert "Realized profit: `$0.00`" in out
+        assert "Realized loss: `$0.00`" in out
+
+    def test_positive_pnl_has_plus_prefix(self) -> None:
+        out = format_statistics(_stats(pnl=12.50, unrealized_pnl=12.50))
+        assert "PnL: `+$12.50`" in out
+        assert "Unrealized: `+$12.50`" in out
+
+    def test_negative_pnl_has_minus_prefix(self) -> None:
+        out = format_statistics(_stats(pnl=-3.20, unrealized_pnl=-3.20))
+        assert "PnL: `-$3.20`" in out
+        assert "Unrealized: `-$3.20`" in out
+
+    def test_realized_loss_is_negative_even_for_magnitude(self) -> None:
+        """Realized loss keeps the minus sign so profit + loss = net realized."""
+        out = format_statistics(_stats(realized_loss=-7.50))
+        assert "Realized loss: `-$7.50`" in out
+
+    def test_realized_profit_is_non_negative(self) -> None:
+        out = format_statistics(_stats(realized_profit=5.00))
+        assert "Realized profit: `+$5.00`" in out
+
+    def test_mixed_signs(self) -> None:
+        out = format_statistics(
+            _stats(
+                pnl=14.80,
+                unrealized_pnl=20.00,
+                realized_profit=10.00,
+                realized_loss=-15.20,
+            )
+        )
+        assert "PnL: `+$14.80`" in out
+        assert "Unrealized: `+$20.00`" in out
+        assert "Realized profit: `+$10.00`" in out
+        assert "Realized loss: `-$15.20`" in out
+
+    def test_coverage_line_singular(self) -> None:
+        """One open + one closed -> no 's' suffix on either noun."""
+        out = format_statistics(_stats(open_count=1, closed_count=1))
+        assert "1 open position / 1 closed position" in out
+        assert "positions" not in out.split("_Coverage:")[1]
+
+    def test_coverage_line_plural(self) -> None:
+        out = format_statistics(_stats(open_count=3, closed_count=2))
+        assert "3 open positions / 2 closed positions" in out
+
+    def test_zero_coverage_pluralises_engishly(self) -> None:
+        """Zero is pluralised as '0 positions' in English."""
+        out = format_statistics(_stats(open_count=0, closed_count=0))
+        assert "0 open positions / 0 closed positions" in out
+
+    def test_two_decimal_precision(self) -> None:
+        """Sub-cent values are rounded to 2 decimal places."""
+        out = format_statistics(_stats(pnl=0.123))
+        assert "$0.12" in out
+        assert "$0.123" not in out

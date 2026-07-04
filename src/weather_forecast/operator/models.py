@@ -149,4 +149,66 @@ class CloseResults:
         return self.total > 0 and all(r.success for r in self.results)
 
 
-__all__ = ["CloseResult", "CloseResults", "PositionView", "TradeSide"]
+class StatisticsView(BaseModel):
+    """UI-facing view of trading P&L statistics.
+
+    Built by :meth:`OperatorService.compute_statistics` from a join of
+    ``positions`` + ``trades``. The four headline numbers (PnL,
+    unrealized, realized profit, realized loss) are independent fields
+    so the renderer can show them as separate lines.
+
+    Sign convention:
+        - ``pnl`` and ``unrealized_pnl`` are **signed** — they can be
+          negative (loss) or positive (gain).
+        - ``realized_profit`` is non-negative (sum of positive realized
+          P&L across closed positions).
+        - ``realized_loss`` is non-positive (sum of negative realized
+          P&L across closed positions, presented as a negative number).
+        - Additive check: ``pnl == realized_profit + realized_loss +
+          unrealized_pnl`` (modulo positions with missing prices, which
+          are excluded from the totals).
+
+    Attributes:
+        pnl: Net P&L across all positions (realized + unrealized). This
+            is the operator's bottom line.
+        unrealized_pnl: Mark-to-market P&L on still-open positions
+            (signed).
+        realized_profit: Sum of gains on closed positions
+            (non-negative).
+        realized_loss: Sum of losses on closed positions
+            (non-positive — losses carry a minus sign).
+        open_count: Number of open positions considered. Positions
+            without a ``current_price`` are excluded from the unrealized
+            P&L sum but still counted here.
+        closed_count: Number of closed positions considered. Positions
+            without a recorded ``current_price`` / exit price are
+            excluded from the realized P&L sums but still counted here.
+    """
+
+    pnl: float
+    unrealized_pnl: float
+    realized_profit: float
+    realized_loss: float
+    open_count: int
+    closed_count: int
+
+    model_config = {"frozen": True}
+
+    @property
+    def realized_pnl(self) -> float:
+        """Net realized P&L (sum of :attr:`realized_profit` and :attr:`realized_loss`).
+
+        Useful for the renderer / tests as a derived figure; not
+        persisted independently because the two components carry more
+        information (losses stay distinct from gains).
+        """
+        return self.realized_profit + self.realized_loss
+
+
+__all__ = [
+    "CloseResult",
+    "CloseResults",
+    "PositionView",
+    "StatisticsView",
+    "TradeSide",
+]

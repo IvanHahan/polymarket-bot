@@ -29,6 +29,7 @@ from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
     PositionView,
+    StatisticsView,
 )
 
 # ---------------------------------------------------------------------------
@@ -245,6 +246,47 @@ class TestCloseResults:
         assert results.succeeded == 0
         assert results.total == 0
         assert results.all_succeeded is False  # explicitly False for empty
+
+
+class TestStatisticsView:
+    """StatisticsView sign convention and additive checks."""
+
+    def test_realized_pnl_sums_profit_and_loss(self) -> None:
+        v = StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=10.0,
+            realized_loss=-3.0,
+            open_count=0,
+            closed_count=2,
+        )
+        assert v.realized_pnl == pytest.approx(7.0)
+
+    def test_realized_pnl_zero_when_empty(self) -> None:
+        v = StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=0.0,
+            realized_loss=0.0,
+            open_count=0,
+            closed_count=0,
+        )
+        assert v.realized_pnl == 0.0
+
+    def test_frozen(self) -> None:
+        """Pydantic model is frozen; mutation is rejected."""
+        from pydantic import ValidationError
+
+        v = StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=0.0,
+            realized_loss=0.0,
+            open_count=0,
+            closed_count=0,
+        )
+        with pytest.raises(ValidationError):
+            v.pnl = 1.0  # type: ignore[misc]
 
 
 # ---------------------------------------------------------------------------
@@ -531,3 +573,322 @@ class TestCloseWithSharedDb:
                 assert rows[0]["status"] == expected, f"position {pid} expected {expected}"
         finally:
             await verify.close()
+
+
+# ---------------------------------------------------------------------------
+# compute_statistics
+# ---------------------------------------------------------------------------
+
+
+async def _seed_closed_position(
+    conn: Any,
+    *,
+    position_id: int,
+    trade_id: str,
+    run_id: str | None = None,
+    condition_id: str = "c1",
+    token_id: str = "tok1",
+    side: str = "BUY",
+    entry_price: float,
+    current_price: float | None,
+    size: float = 1.0,
+) -> None:
+    """Seed a closed position row (with the exit price stored as current_price)."""
+    if run_id is None:
+        run_id = f"r{position_id}"
+    await (
+        await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
+    ).close()
+    await (
+        await conn.execute(
+            """
+            INSERT INTO trades
+                (id, run_id, condition_id, token_id, side, price, size, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'filled')
+            """,
+            (trade_id, run_id, condition_id, token_id, side, entry_price, size),
+        )
+    ).close()
+    await (
+        await conn.execute(
+            """
+            INSERT INTO positions
+                (id, trade_id, condition_id, token_id, entry_price,
+                 current_price, size, status, opened_at, closed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'closed',
+                    '2026-07-01 12:00:00', '2026-07-02 12:00:00')
+            """,
+            (position_id, trade_id, condition_id, token_id, entry_price, current_price, size),
+        )
+    ).close()
+
+
+class TestComputeStatistics:
+    """OperatorService.compute_statistics aggregates P&L across open + closed positions."""
+
+    async def test_empty_db_returns_zero_view(self, mock_clob: MagicMock) -> None:
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.pnl == 0.0
+        assert view.unrealized_pnl == 0.0
+        assert view.realized_profit == 0.0
+        assert view.realized_loss == 0.0
+        assert view.open_count == 0
+        assert view.closed_count == 0
+
+    async def test_open_buy_in_profit_adds_to_unrealized(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # BUY entry 0.50 size 2, current 0.70 -> profit = (0.70-0.50)*2 = 0.40
+        await _seed_open_position(
+            seed, position_id=1, current_price=0.70, entry_price=0.50, size=2.0
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == pytest.approx(0.40)
+        assert view.pnl == pytest.approx(0.40)
+        assert view.open_count == 1
+        assert view.closed_count == 0
+
+    async def test_open_sell_in_profit_adds_to_unrealized(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # SELL entry 0.50 size 1, current 0.30 -> profit = (0.50-0.30)*1 = 0.20
+        await _seed_open_position(
+            seed,
+            position_id=2,
+            trade_id="t2",
+            token_id="tok2",
+            side="SELL",
+            current_price=0.30,
+            entry_price=0.50,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == pytest.approx(0.20)
+        assert view.pnl == pytest.approx(0.20)
+
+    async def test_open_position_without_current_price_excluded(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """A position with current_price=NULL doesn't contribute to unrealized P&L."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        await _seed_open_position(seed, position_id=3, current_price=None, entry_price=0.50)
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == 0.0
+        assert view.open_count == 1  # still counted
+
+    async def test_closed_buy_profit_goes_to_realized_profit(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # BUY entry 0.50, exit 0.80, size 2 -> profit = (0.80-0.50)*2 = 0.60
+        await _seed_closed_position(
+            seed,
+            position_id=10,
+            trade_id="t10",
+            run_id="r10",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.80,
+            size=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_profit == pytest.approx(0.60)
+        assert view.realized_loss == 0.0
+        assert view.pnl == pytest.approx(0.60)
+        assert view.closed_count == 1
+
+    async def test_closed_buy_loss_goes_to_realized_loss_negative(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # BUY entry 0.50, exit 0.30, size 2 -> loss = (0.30-0.50)*2 = -0.40
+        await _seed_closed_position(
+            seed,
+            position_id=11,
+            trade_id="t11",
+            run_id="r11",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.30,
+            size=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_profit == 0.0
+        assert view.realized_loss == pytest.approx(-0.40)
+        assert view.pnl == pytest.approx(-0.40)
+
+    async def test_closed_sell_profit_uses_inverse_formula(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # SELL entry 0.50, exit 0.20, size 1 -> profit = (0.50-0.20)*1 = 0.30
+        await _seed_closed_position(
+            seed,
+            position_id=12,
+            trade_id="t12",
+            run_id="r12",
+            side="SELL",
+            entry_price=0.50,
+            current_price=0.20,
+            size=1.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_profit == pytest.approx(0.30)
+        assert view.realized_loss == 0.0
+
+    async def test_pnl_equals_sum_of_components(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """The headline PnL is unrealized + realized_profit + realized_loss."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # One open winner, one closed winner, one closed loser.
+        await _seed_open_position(seed, position_id=1, current_price=0.80, entry_price=0.50)
+        await _seed_closed_position(
+            seed,
+            position_id=2,
+            trade_id="t2",
+            run_id="r2",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.70,
+            size=2.0,
+        )
+        await _seed_closed_position(
+            seed,
+            position_id=3,
+            trade_id="t3",
+            run_id="r3",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.40,
+            size=1.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        # unrealized = (0.80-0.50)*1 = 0.30
+        # realized_profit = (0.70-0.50)*2 = 0.40
+        # realized_loss = (0.40-0.50)*1 = -0.10
+        assert view.unrealized_pnl == pytest.approx(0.30)
+        assert view.realized_profit == pytest.approx(0.40)
+        assert view.realized_loss == pytest.approx(-0.10)
+        assert view.pnl == pytest.approx(0.60)
+        assert view.pnl == pytest.approx(
+            view.unrealized_pnl + view.realized_profit + view.realized_loss
+        )
+
+    async def test_realized_pnl_property_sums_profit_and_loss(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        await _seed_closed_position(
+            seed,
+            position_id=1,
+            trade_id="t1",
+            run_id="r1",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.70,
+            size=1.0,
+        )
+        await _seed_closed_position(
+            seed,
+            position_id=2,
+            trade_id="t2",
+            run_id="r2",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.30,
+            size=1.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_pnl == pytest.approx(0.0)
+        assert view.realized_pnl == pytest.approx(view.realized_profit + view.realized_loss)

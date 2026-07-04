@@ -18,6 +18,7 @@ from weather_forecast.operator_bot.callbacks import (  # noqa: E402
     ConfirmCallback,
     PositionsCallback,
     SchedulerJobCallback,
+    StatisticsCallback,
     StatusCallback,
 )
 from weather_forecast.operator_bot.keyboards import (  # noqa: E402
@@ -26,6 +27,7 @@ from weather_forecast.operator_bot.keyboards import (  # noqa: E402
     positions_keyboard,
     scheduler_keyboard,
     services_keyboard,
+    statistics_keyboard,
     status_menu_keyboard,
 )
 from weather_forecast.services.service import (  # noqa: E402
@@ -57,21 +59,25 @@ def _make_view(
 
 
 class TestMainMenuKeyboard:
-    """The top-level menu has two buttons: Positions and Status."""
+    """The top-level menu has three buttons: Positions, Statistics, Status."""
 
-    def test_two_buttons(self) -> None:
+    def test_three_buttons(self) -> None:
         kb = main_menu_keyboard()
-        assert len(kb.inline_keyboard) == 2
-        assert len(kb.inline_keyboard[0]) == 1
-        assert len(kb.inline_keyboard[1]) == 1
+        assert len(kb.inline_keyboard) == 3
+        for row in kb.inline_keyboard:
+            assert len(row) == 1
 
     def test_positions_button(self) -> None:
         kb = main_menu_keyboard()
         assert "Positions" in kb.inline_keyboard[0][0].text
 
+    def test_statistics_button(self) -> None:
+        kb = main_menu_keyboard()
+        assert "Statistics" in kb.inline_keyboard[1][0].text
+
     def test_status_button(self) -> None:
         kb = main_menu_keyboard()
-        assert "Status" in kb.inline_keyboard[1][0].text
+        assert "Status" in kb.inline_keyboard[2][0].text
 
     def test_positions_callback_round_trips(self) -> None:
         """The Positions packed callback decodes back to action='list'."""
@@ -79,10 +85,16 @@ class TestMainMenuKeyboard:
         cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
         assert cb.action == "list"
 
+    def test_statistics_callback_round_trips(self) -> None:
+        """The Statistics packed callback decodes back to action='view'."""
+        kb = main_menu_keyboard()
+        cb = StatisticsCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert cb.action == "view"
+
     def test_status_callback_round_trips(self) -> None:
         """The Status packed callback decodes back to action='menu'."""
         kb = main_menu_keyboard()
-        cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        cb = StatusCallback.unpack(kb.inline_keyboard[2][0].callback_data)
         assert cb.action == "menu"
 
 
@@ -247,6 +259,33 @@ class TestPositionsKeyboard:
         # The lone row is the Refresh button, not a batch action.
         cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
         assert cb.action == "list"
+
+
+class TestStatisticsKeyboard:
+    """The statistics view keyboard: Refresh + Main menu."""
+
+    def test_two_rows(self) -> None:
+        kb = statistics_keyboard()
+        assert len(kb.inline_keyboard) == 2
+        for row in kb.inline_keyboard:
+            assert len(row) == 1
+
+    def test_refresh_button(self) -> None:
+        kb = statistics_keyboard()
+        refresh_cb = StatisticsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
+        assert refresh_cb.action == "view"
+
+    def test_back_button_returns_to_main_menu(self) -> None:
+        """The 'Main menu' button fires the shared ``status:main`` callback."""
+        kb = statistics_keyboard()
+        back_cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
+        assert back_cb.action == "main"
+
+    def test_all_callback_data_under_64_bytes(self) -> None:
+        kb = statistics_keyboard()
+        for row in kb.inline_keyboard:
+            for button in row:
+                assert len(button.callback_data.encode("utf-8")) <= 64
 
 
 class TestConfirmKeyboard:

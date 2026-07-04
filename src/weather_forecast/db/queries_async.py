@@ -76,6 +76,8 @@ async def get_open_positions_with_metadata(
         List of position rows as plain dictionaries with the following
         keys: ``id``, ``trade_id``, ``condition_id``, ``token_id``,
         ``entry_price``, ``current_price``, ``size``, ``opened_at``,
+        ``closed_at`` (always ``None`` for open positions, present for
+        parity with the closed-positions query),
         ``trade_side`` (``"BUY"`` or ``"SELL"``), ``market_question``
         (may be ``None`` if the market is not in the cache).
 
@@ -86,7 +88,8 @@ async def get_open_positions_with_metadata(
         """
         SELECT
             p.id, p.trade_id, p.condition_id, p.token_id,
-            p.entry_price, p.current_price, p.size, p.opened_at,
+            p.entry_price, p.current_price, p.size,
+            p.opened_at, p.closed_at,
             t.side AS trade_side,
             m.question AS market_question
         FROM positions p
@@ -100,6 +103,49 @@ async def get_open_positions_with_metadata(
     # Cursor rows are dict_row (psycopg) or sqlite3.Row — both support
     # ``row["col"]`` and ``dict(row)`` (via the constructor in the
     # sqlite case we cast; for psycopg dict_row rows are already dicts).
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if isinstance(row, dict):
+            out.append(row)
+        else:
+            out.append(dict(row))
+    return out
+
+
+async def get_closed_positions_with_metadata(
+    conn: AsyncConnection,
+) -> list[dict[str, Any]]:
+    """Return all closed positions joined with their trade side and market question.
+
+    Mirrors :func:`get_open_positions_with_metadata` but filters on
+    ``status = 'closed'``. Used by the operator statistics view to
+    compute realized P&L; ``current_price`` on a closed position is the
+    recorded exit price (set by :func:`close_position_async`).
+
+    Returns:
+        List of position rows as plain dictionaries with the same
+        shape as :func:`get_open_positions_with_metadata`. The
+        ``closed_at`` field is populated for every row.
+
+    Ordering: most recently closed first.
+    """
+    cursor = await _execute_async(
+        conn,
+        """
+        SELECT
+            p.id, p.trade_id, p.condition_id, p.token_id,
+            p.entry_price, p.current_price, p.size,
+            p.opened_at, p.closed_at,
+            t.side AS trade_side,
+            m.question AS market_question
+        FROM positions p
+        JOIN trades t ON p.trade_id = t.id
+        LEFT JOIN markets m ON p.condition_id = m.condition_id
+        WHERE p.status = 'closed'
+        ORDER BY p.closed_at DESC, p.id DESC
+        """,
+    )
+    rows = await cursor.fetchall()
     out: list[dict[str, Any]] = []
     for row in rows:
         if isinstance(row, dict):
@@ -488,6 +534,7 @@ async def get_position_with_trade_async(
 __all__ = [
     "close_position_async",
     "count_open_positions_async",
+    "get_closed_positions_with_metadata",
     "get_market_question",
     "get_open_position_for_market_async",
     "get_open_positions_with_metadata",

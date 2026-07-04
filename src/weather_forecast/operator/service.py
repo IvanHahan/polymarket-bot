@@ -23,7 +23,12 @@ from typing import TYPE_CHECKING, Any
 
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
-from weather_forecast.operator.models import CloseResult, CloseResults, PositionView
+from weather_forecast.operator.models import (
+    CloseResult,
+    CloseResults,
+    PositionView,
+    StatisticsView,
+)
 
 if TYPE_CHECKING:
     from weather_forecast.trader.clob import ClobClientWrapper
@@ -137,6 +142,88 @@ class OperatorService:
             if p.id == position_id:
                 return p
         return None
+
+    # ------------------------------------------------------------------
+    # Statistics
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_pnl(row: dict[str, Any]) -> float | None:
+        """Compute signed P&L for a single position row.
+
+        Returns ``None`` if the row has no ``current_price`` (no live
+        mark for an open position, or no recorded exit price for a
+        closed one). Positions with missing data are skipped from the
+        statistics aggregate — they would otherwise skew the numbers
+        with phantom zeroes.
+
+        For BUY-side positions the profit is
+        ``(current - entry) * size``; for SELL-side positions the
+        profit is ``(entry - current) * size`` (price going down is a
+        win when short).
+        """
+        current = row.get("current_price")
+        entry = row.get("entry_price")
+        size = row.get("size")
+        side = row.get("trade_side")
+        if current is None or entry is None or size is None or side is None:
+            return None
+        if side == "BUY":
+            return (float(current) - float(entry)) * float(size)
+        return (float(entry) - float(current)) * float(size)
+
+    async def compute_statistics(self) -> StatisticsView:
+        """Compute P&L statistics across every open and closed position.
+
+        Open positions contribute their mark-to-market P&L
+        (current_price - entry, signed by side) to ``unrealized_pnl``.
+        Closed positions contribute their realized P&L (using
+        ``current_price`` as the recorded exit price set by
+        :func:`close_position_async`) split into
+        ``realized_profit`` (sum of positive legs) and
+        ``realized_loss`` (sum of negative legs, presented as a
+        non-positive number).
+
+        Positions without a recorded ``current_price`` are counted in
+        ``open_count`` / ``closed_count`` but excluded from the P&L
+        sums — they have no defensible mark to include.
+
+        Returns:
+            A :class:`StatisticsView` ready to be rendered by
+            :func:`weather_forecast.operator_bot.formatting.format_statistics`.
+        """
+        conn = await async_connection.get_async_connection()
+        try:
+            open_rows = await queries_async.get_open_positions_with_metadata(conn)
+            closed_rows = await queries_async.get_closed_positions_with_metadata(conn)
+        finally:
+            await conn.close()
+
+        unrealized = 0.0
+        for row in open_rows:
+            pnl = self._row_pnl(row)
+            if pnl is not None:
+                unrealized += pnl
+
+        realized_profit = 0.0
+        realized_loss = 0.0
+        for row in closed_rows:
+            pnl = self._row_pnl(row)
+            if pnl is None:
+                continue
+            if pnl >= 0:
+                realized_profit += pnl
+            else:
+                realized_loss += pnl  # already negative
+
+        return StatisticsView(
+            pnl=unrealized + realized_profit + realized_loss,
+            unrealized_pnl=unrealized,
+            realized_profit=realized_profit,
+            realized_loss=realized_loss,
+            open_count=len(open_rows),
+            closed_count=len(closed_rows),
+        )
 
     # ------------------------------------------------------------------
     # Writes

@@ -7,7 +7,7 @@ here are kept in one place so the layout is easy to tweak and the
 ``callback_data`` size stays under Telegram's 64-byte limit.
 
 Layout policy (matches the menu flow in the plan):
-    - Main menu: one button (Positions).
+    - Main menu: three stacked buttons — Positions, Statistics, Status.
     - Positions list: one row per position ("Close #N"), then a
       "Refresh" row, then a bottom row with "Close all" and "Close
       profitable". The batch row is conditional: "Close all" only
@@ -15,6 +15,7 @@ Layout policy (matches the menu flow in the plan):
       profitable" only appears when at least one position meets the
       profitability threshold. If neither batch button qualifies the
       row is omitted entirely.
+    - Statistics: Refresh + back to the main menu.
     - Confirmation: two buttons ("Yes, do it" / "Cancel").
 """
 
@@ -28,18 +29,19 @@ from weather_forecast.operator_bot.callbacks import (
     ConfirmCallback,
     PositionsCallback,
     SchedulerJobCallback,
+    StatisticsCallback,
     StatusCallback,
 )
 from weather_forecast.services.service import ServiceSnapshot
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
-    """Top-level menu: "Positions" and "Status" buttons.
+    """Top-level menu: "Positions", "Statistics", and "Status" buttons.
 
     Returns:
-        An :class:`InlineKeyboardMarkup` with two stacked buttons: one
-        that fires the "list positions" action and one that opens the
-        Status submenu.
+        An :class:`InlineKeyboardMarkup` with three stacked buttons: one
+        that fires the "list positions" action, one that opens the
+        Statistics view, and one that opens the Status submenu.
     """
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -47,6 +49,12 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="📋 Positions",
                     callback_data=PositionsCallback(action="list").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📈 Statistics",
+                    callback_data=StatisticsCallback(action="view").pack(),
                 )
             ],
             [
@@ -304,11 +312,41 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     )
 
 
+def statistics_keyboard() -> InlineKeyboardMarkup:
+    """Build the Statistics view keyboard.
+
+    The statistics view is read-only — Refresh re-fetches the latest
+    marks / exit prices, and the second row returns to the main menu
+    via the shared ``StatusCallback(action="main")`` navigation
+    callback (handled by ``on_status_main`` in the scheduler router).
+
+    Returns:
+        A two-row :class:`InlineKeyboardMarkup` (Refresh + Main menu).
+    """
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔁 Refresh",
+                    callback_data=StatisticsCallback(action="view").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="↩️ Main menu",
+                    callback_data=StatusCallback(action="main").pack(),
+                )
+            ],
+        ]
+    )
+
+
 __all__ = [
     "confirm_keyboard",
     "main_menu_keyboard",
     "positions_keyboard",
     "scheduler_keyboard",
     "services_keyboard",
+    "statistics_keyboard",
     "status_menu_keyboard",
 ]

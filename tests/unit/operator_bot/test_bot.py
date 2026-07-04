@@ -121,6 +121,20 @@ def mock_service() -> MagicMock:
     service.close_profitable_positions = AsyncMock(side_effect=_close_profitable_positions)
     # The positions keyboard reads the threshold via this property.
     service.price_target_delta = 0.20
+
+    async def _compute_statistics() -> Any:
+        from weather_forecast.operator.models import StatisticsView
+
+        return StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=0.0,
+            realized_loss=0.0,
+            open_count=0,
+            closed_count=0,
+        )
+
+    service.compute_statistics = AsyncMock(side_effect=_compute_statistics)
     return service
 
 
@@ -178,17 +192,19 @@ def dispatcher(
 class TestBuildDispatcher:
     """The dispatcher has the right middleware + routers wired in."""
 
-    def test_dispatcher_has_five_routers(self, dispatcher: Any) -> None:
-        """start, positions, scheduler, services, close routers are included in that order."""
+    def test_dispatcher_has_six_routers(self, dispatcher: Any) -> None:
+        """start, positions, statistics, scheduler, services, close routers in that order."""
         names = [r.name for r in dispatcher.sub_routers]
         assert "operator.start" in names
         assert "operator.positions" in names
+        assert "operator.statistics" in names
         assert "operator.scheduler" in names
         assert "operator.services" in names
         assert "operator.close" in names
-        # start < positions < scheduler < services < close.
+        # start < positions < statistics < scheduler < services < close.
         assert names.index("operator.start") < names.index("operator.positions")
-        assert names.index("operator.positions") < names.index("operator.scheduler")
+        assert names.index("operator.positions") < names.index("operator.statistics")
+        assert names.index("operator.statistics") < names.index("operator.scheduler")
         assert names.index("operator.scheduler") < names.index("operator.services")
         assert names.index("operator.services") < names.index("operator.close")
 

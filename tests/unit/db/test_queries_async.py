@@ -176,6 +176,98 @@ class TestGetOpenPositionsWithMetadata:
         assert rows[0]["trade_side"] == "SELL"
 
 
+class TestGetClosedPositionsWithMetadata:
+    """get_closed_positions_with_metadata mirrors the open variant for status='closed'."""
+
+    async def _insert_closed(
+        self,
+        conn: Any,
+        position_id: int,
+        trade_id: str,
+        run_id: str,
+        condition_id: str,
+        token_id: str,
+        side: str,
+        entry_price: float,
+        current_price: float | None,
+        size: float,
+    ) -> None:
+        await (
+            await conn.execute(
+                """
+                INSERT INTO positions
+                    (id, trade_id, condition_id, token_id, entry_price,
+                     current_price, size, status, opened_at, closed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'closed', '2026-07-01 12:00:00', '2026-07-02 12:00:00')
+                """,
+                (
+                    position_id,
+                    trade_id,
+                    condition_id,
+                    token_id,
+                    entry_price,
+                    current_price,
+                    size,
+                ),
+            )
+        ).close()
+
+    async def test_empty(self, conn: Any) -> None:
+        """No positions at all -> empty list."""
+        assert await queries_async.get_closed_positions_with_metadata(conn) == []
+
+    async def test_excludes_open_positions(self, conn: Any) -> None:
+        """An open position is not returned by the closed query."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(conn, "t1", "r1", "c1", "tok1")
+        await _insert_position(conn, 1, "t1", "c1", "tok1", current_price=0.50)
+        assert await queries_async.get_closed_positions_with_metadata(conn) == []
+
+    async def test_returns_closed_position_with_exit_price(self, conn: Any) -> None:
+        """A closed position surfaces with the recorded current_price as exit price."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(conn, "t1", "r1", "c1", "tok1", side="BUY")
+        await self._insert_closed(
+            conn,
+            position_id=1,
+            trade_id="t1",
+            run_id="r1",
+            condition_id="c1",
+            token_id="tok1",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.75,
+            size=2.0,
+        )
+        rows = await queries_async.get_closed_positions_with_metadata(conn)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["id"] == 1
+        assert row["trade_side"] == "BUY"
+        assert row["current_price"] == pytest.approx(0.75)
+        assert row["closed_at"] is not None
+        assert row["market_question"] is None  # left join; no market cached
+
+    async def test_sell_side_position(self, conn: Any) -> None:
+        """A SELL-side closed position surfaces with side='SELL'."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(conn, "t1", "r1", "c1", "tok1", side="SELL")
+        await self._insert_closed(
+            conn,
+            position_id=1,
+            trade_id="t1",
+            run_id="r1",
+            condition_id="c1",
+            token_id="tok1",
+            side="SELL",
+            entry_price=0.50,
+            current_price=0.30,
+            size=1.0,
+        )
+        rows = await queries_async.get_closed_positions_with_metadata(conn)
+        assert rows[0]["trade_side"] == "SELL"
+
+
 class TestGetTradeSide:
     """get_trade_side is a single-row lookup by trade_id."""
 

@@ -17,6 +17,7 @@ from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
     PositionView,
+    StatisticsView,
 )
 from weather_forecast.services.service import ServiceSnapshot
 
@@ -221,6 +222,64 @@ def format_services(services: list[ServiceSnapshot]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+
+def _fmt_money(value: float) -> str:
+    """Format a signed dollar amount with two decimals and an explicit sign.
+
+    Used for P&L lines so positive values are prefixed with ``+`` and
+    negative values with ``-`` (zero is unsigned). The currency symbol
+    is omitted to keep the MarkdownV2 message compact; the renderer
+    uses backticks around the figure to set it off.
+    """
+    if value > 0:
+        return f"+${value:.2f}"
+    if value < 0:
+        return f"-${abs(value):.2f}"
+    return "$0.00"
+
+
+def format_statistics(view: StatisticsView) -> str:
+    """Render the P&L statistics as a MarkdownV2 message.
+
+    Layout (top to bottom):
+
+        *Statistics*
+        PnL: $X.XX
+        Unrealized: $X.XX
+        Realized profit: $X.XX
+        Realized loss: -$X.XX
+        N open / M closed
+
+    Sign convention: profit figures carry a ``+`` prefix, losses a
+    ``-`` prefix, zero is unsigned. The numbers are derived from
+    :class:`StatisticsView`; the renderer does no arithmetic.
+
+    Args:
+        view: The statistics snapshot (from
+            :meth:`OperatorService.compute_statistics`).
+
+    Returns:
+        A MarkdownV2-safe string.
+    """
+    lines: list[str] = ["*Statistics*", ""]
+    lines.append(f"PnL: `{_fmt_money(view.pnl)}`")
+    lines.append(f"Unrealized: `{_fmt_money(view.unrealized_pnl)}`")
+    lines.append(f"Realized profit: `{_fmt_money(view.realized_profit)}`")
+    lines.append(f"Realized loss: `{_fmt_money(view.realized_loss)}`")
+    lines.append("")
+    plural_open = "s" if view.open_count != 1 else ""
+    plural_closed = "s" if view.closed_count != 1 else ""
+    lines.append(
+        f"_Coverage:_ {view.open_count} open position{plural_open} / "
+        f"{view.closed_count} closed position{plural_closed}"
+    )
+    return "\n".join(lines)
+
+
 __all__ = [
     "escape_md2",
     "format_close_result",
@@ -228,4 +287,5 @@ __all__ = [
     "format_positions",
     "format_scheduler",
     "format_services",
+    "format_statistics",
 ]

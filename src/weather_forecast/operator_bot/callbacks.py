@@ -66,9 +66,20 @@ class ConfirmCallback(CallbackData, prefix="confirm"):
     yes: bool = True
 
 
+class StatisticsCallback(CallbackData, prefix="stats"):
+    """Callback data for the Statistics view.
+
+    Variants:
+        ``stats:view`` — open (or refresh) the P&L statistics view
+    """
+
+    action: str  # "view"
+
+
 __all__ = [
     "ConfirmCallback",
     "PositionsCallback",
     "SchedulerJobCallback",
+    "StatisticsCallback",
     "StatusCallback",
 ]

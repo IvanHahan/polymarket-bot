@@ -15,6 +15,7 @@ from weather_forecast.operator_bot.callbacks import (  # noqa: E402
     ConfirmCallback,
     PositionsCallback,
     SchedulerJobCallback,
+    StatisticsCallback,
     StatusCallback,
 )
 
@@ -145,4 +146,22 @@ class TestSchedulerJobCallback:
         """A long job_id still stays under 64 bytes."""
         long_id = "a" * 50
         packed = SchedulerJobCallback(action="resume", job_id=long_id).pack()
+        assert len(packed.encode("utf-8")) <= 64
+
+
+class TestStatisticsCallback:
+    """StatisticsCallback: action='view' (open / refresh the stats view)."""
+
+    def test_view_action(self) -> None:
+        packed = StatisticsCallback(action="view").pack()
+        # Format: ``stats:view``
+        assert packed == "stats:view"
+
+    def test_unpack_round_trip(self) -> None:
+        original = StatisticsCallback(action="view")
+        unpacked = StatisticsCallback.unpack(original.pack())
+        assert unpacked.action == "view"
+
+    def test_packed_size_under_telegram_limit(self) -> None:
+        packed = StatisticsCallback(action="view").pack()
         assert len(packed.encode("utf-8")) <= 64
