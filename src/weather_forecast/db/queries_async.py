@@ -223,10 +223,256 @@ async def close_position_async(
         )
 
 
+# ---------------------------------------------------------------------------
+# Trades
+# ---------------------------------------------------------------------------
+
+
+async def insert_trade_async(conn: AsyncConnection, trade: dict[str, Any]) -> str:
+    """Insert a trade record and return its *trade_id*.
+
+    Args:
+        conn: Open async connection.
+        trade: Dictionary with keys:
+            ``"id"``, ``"run_id"``, ``"condition_id"``, ``"token_id"``,
+            ``"side"``, ``"price"``, ``"size"``.  Optional:
+            ``"status"`` (default ``"pending"``), ``"order_id"``,
+            ``"created_at"``.
+
+    Returns:
+        The trade ID (taken from ``trade["id"]``).
+    """
+    trade_id: str = trade["id"]
+    status = trade.get("status", "pending")
+    order_id = trade.get("order_id")
+    created_at = trade.get("created_at")
+
+    if created_at is not None:
+        await _execute_async(
+            conn,
+            """
+            INSERT INTO trades
+                (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trade_id,
+                trade["run_id"],
+                trade["condition_id"],
+                trade["token_id"],
+                trade["side"],
+                trade["price"],
+                trade["size"],
+                status,
+                order_id,
+                created_at,
+            ),
+        )
+    else:
+        await _execute_async(
+            conn,
+            """
+            INSERT INTO trades
+                (id, run_id, condition_id, token_id, side, price, size, status, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trade_id,
+                trade["run_id"],
+                trade["condition_id"],
+                trade["token_id"],
+                trade["side"],
+                trade["price"],
+                trade["size"],
+                status,
+                order_id,
+            ),
+        )
+
+    return trade_id
+
+
+async def update_trade_status_async(
+    conn: AsyncConnection,
+    trade_id: str,
+    status: str,
+    order_id: str | None = None,
+) -> None:
+    """Update the status of a trade.
+
+    Args:
+        conn: Open async connection.
+        trade_id: UUID of the trade to update.
+        status: New status.
+        order_id: Optional exchange-assigned order ID to record.
+    """
+    if order_id is not None:
+        await _execute_async(
+            conn,
+            """
+            UPDATE trades
+            SET status = ?, order_id = ?
+            WHERE id = ?
+            """,
+            (status, order_id, trade_id),
+        )
+    else:
+        await _execute_async(
+            conn,
+            """
+            UPDATE trades
+            SET status = ?
+            WHERE id = ?
+            """,
+            (status, trade_id),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Positions
+# ---------------------------------------------------------------------------
+
+
+async def insert_position_async(conn: AsyncConnection, position: dict[str, Any]) -> int:
+    """Insert a position record and return its auto-generated row ID.
+
+    Uses ``INSERT ... RETURNING id`` so the auto-incremented id is
+    portable across SQLite 3.35+ and PostgreSQL 16.
+
+    Args:
+        conn: Open async connection.
+        position: Dictionary with keys:
+            ``"trade_id"``, ``"condition_id"``, ``"token_id"``,
+            ``"entry_price"``, ``"size"``.  Optional:
+            ``"current_price"``, ``"status"`` (default ``"open"``),
+            ``"opened_at"``.
+
+    Returns:
+        The auto-incremented integer ID of the new row.
+    """
+    opened_at = position.get("opened_at")
+    if opened_at is not None:
+        cursor = await _execute_async(
+            conn,
+            """
+            INSERT INTO positions
+                (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (
+                position["trade_id"],
+                position["condition_id"],
+                position["token_id"],
+                position["entry_price"],
+                position.get("current_price"),
+                position["size"],
+                position.get("status", "open"),
+                opened_at,
+            ),
+        )
+    else:
+        cursor = await _execute_async(
+            conn,
+            """
+            INSERT INTO positions
+                (trade_id, condition_id, token_id, entry_price, current_price, size, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+            """,
+            (
+                position["trade_id"],
+                position["condition_id"],
+                position["token_id"],
+                position["entry_price"],
+                position.get("current_price"),
+                position["size"],
+                position.get("status", "open"),
+            ),
+        )
+    row = await cursor.fetchone()
+    assert row is not None
+    return int(row["id"])
+
+
+async def get_open_position_for_market_async(
+    conn: AsyncConnection,
+    condition_id: str,
+    token_id: str,
+) -> dict[str, Any] | None:
+    """Return the first open position row for a (condition, token) pair, or None.
+
+    Used for idempotency checks before opening a new position.
+
+    Args:
+        conn: Open async connection.
+        condition_id: The market condition ID.
+        token_id: The Polymarket token ID.
+
+    Returns:
+        A dict with at least ``"id"`` and ``"status"``, or ``None``.
+    """
+    cursor = await _execute_async(
+        conn,
+        """
+        SELECT id, status FROM positions
+        WHERE condition_id = ? AND token_id = ? AND status = 'open'
+        LIMIT 1
+        """,
+        (condition_id, token_id),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row
+    return dict(row)
+
+
+async def get_position_with_trade_async(
+    conn: AsyncConnection,
+    position_id: int,
+) -> dict[str, Any] | None:
+    """Return a position row joined with its trade side, or None.
+
+    Args:
+        conn: Open async connection.
+        position_id: The integer position row id.
+
+    Returns:
+        A dict with keys: ``id``, ``trade_id``, ``condition_id``,
+        ``token_id``, ``entry_price``, ``current_price``, ``size``,
+        ``status``, ``trade_side``. Returns ``None`` if no row matches.
+    """
+    cursor = await _execute_async(
+        conn,
+        """
+        SELECT p.id, p.trade_id, p.condition_id, p.token_id,
+               p.entry_price, p.current_price, p.size, p.status,
+               t.side AS trade_side
+        FROM positions p
+        JOIN trades t ON p.trade_id = t.id
+        WHERE p.id = ?
+        """,
+        (position_id,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row
+    return dict(row)
+
+
 __all__ = [
     "close_position_async",
     "get_market_question",
+    "get_open_position_for_market_async",
     "get_open_positions_with_metadata",
+    "get_position_with_trade_async",
     "get_trade_side",
+    "insert_position_async",
+    "insert_trade_async",
     "update_position_current_price",
+    "update_trade_status_async",
 ]

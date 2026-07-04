@@ -22,31 +22,13 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from weather_forecast.db import async_connection, queries_async
-from weather_forecast.operator.models import (
-    CloseResult,
-    CloseResults,
-    PositionView,
-    TradeSide,
-)
+from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
+from weather_forecast.operator.models import CloseResult, CloseResults, PositionView
 
 if TYPE_CHECKING:
     from weather_forecast.trader.clob import ClobClientWrapper
 
 logger = logging.getLogger(__name__)
-
-
-# Map a position's trade side to the order side required to close it.
-# ``trades.side`` is ``"BUY"`` (the trade was a BUY_YES) or ``"SELL"``
-# (the trade was a BUY_NO). Closing a long position is the opposite side.
-_CLOSE_SIDE: dict[TradeSide, str] = {
-    "BUY": "BUY_NO",  # close a BUY_YES long with a SELL
-    "SELL": "BUY_YES",  # close a BUY_NO long with a BUY
-}
-
-# Order statuses that mean the order is on the exchange (and the position
-# should be marked closed in the DB). Anything else (``failed``,
-# ``cancelled``, an unrecognised status) leaves the position open.
-_SUCCESS_STATUSES = frozenset({"dry_run", "filled", "submitted", "partially_filled"})
 
 
 def _row_to_position_view(row: dict[str, Any]) -> PositionView:
@@ -231,7 +213,7 @@ class OperatorService:
             )
 
         # 2. Submit the closing order. Wrap sync CLOB call in to_thread.
-        close_side = _CLOSE_SIDE[view.side]
+        close_side = CLOSE_SIDE_MAP[view.side]
         try:
             order_result = await asyncio.to_thread(
                 self._clob.place_limit_order,
@@ -254,7 +236,7 @@ class OperatorService:
             )
 
         # 3. Decide whether to mark closed based on the order status.
-        if order_result.status not in _SUCCESS_STATUSES:
+        if order_result.status not in SUCCESS_ORDER_STATUSES:
             return CloseResult(
                 position_id=position_id,
                 success=False,

@@ -301,7 +301,9 @@ def start_scheduler() -> GlobalScheduler:
     trigger_times = [
         (h, schedule_cfg.pipeline_delay_minutes) for h in schedule_cfg.model_update_hours
     ]
-    job = TradingPipelineJob(schedule=Schedule(trigger_times=trigger_times))
+    job = TradingPipelineJob(
+        schedule=Schedule(trigger_times=trigger_times),
+    )
     scheduler = GlobalScheduler(timezone="UTC")
     scheduler.register(job)
     scheduler.start()

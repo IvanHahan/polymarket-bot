@@ -1,0 +1,436 @@
+"""Trading service — event-driven order executor.
+
+Listens to three event types on the :class:`EventBus` and executes
+the corresponding trade operations:
+
+- ``position_open_request`` — open a new position (pipeline signal).
+- ``position_exit`` — close a position that hit a price target (price
+  monitor / close-on-target strategy).
+- ``position_close_request`` — close a position manually (operator bot).
+
+All order placement goes through :class:`ClobClientWrapper`; all
+persistence goes through the async ``queries`` module.  The service is
+the **single process-level owner** of CLOB write operations — no other
+module calls ``place_limit_order``.
+
+Lifecycle
+---------
+The service subclasses :class:`Service` (the process-level async
+abstraction).  :meth:`_run` subscribes to events, marks ``RUNNING``,
+then blocks forever on :class:`asyncio.Event`.  When stopped, it
+unsubscribes and cancels any in-flight handler tasks.
+
+Each bus handler is an async function registered directly with the
+:class:`EventBus`. The bus schedules the handler as a task on the
+main event loop; the handler tracks itself in ``_pending_tasks`` for
+graceful shutdown.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from weather_forecast.db import queries_async
+from weather_forecast.db.async_connection import get_async_connection
+from weather_forecast.events import get_bus
+from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
+from weather_forecast.services.service import Service
+
+if TYPE_CHECKING:
+    from weather_forecast.db.async_connection import AsyncConnection
+    from weather_forecast.trader.clob import ClobClientWrapper
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Event payload models
+# ---------------------------------------------------------------------------
+
+
+class OpenRequest(BaseModel):
+    """Payload for ``position_open_request`` events."""
+
+    run_id: str = Field(min_length=1)
+    condition_id: str = Field(min_length=1)
+    token_id: str = Field(min_length=1)
+    side: Literal["BUY_YES", "BUY_NO"]
+    price: float = Field(ge=0.01, le=0.99)
+    size: float = Field(gt=0.0)
+    market_question: str | None = None
+
+
+class ExitRequest(BaseModel):
+    """Payload for ``position_exit`` events."""
+
+    position_id: int = Field(gt=0)
+    token_id: str = Field(min_length=1)
+    exit_price: float = Field(ge=0.01, le=0.99)
+
+
+class CloseRequest(BaseModel):
+    """Payload for ``position_close_request`` events."""
+
+    position_id: int = Field(gt=0)
+
+
+# ---------------------------------------------------------------------------
+# Event type constants
+# ---------------------------------------------------------------------------
+
+_EVENT_OPEN = "position_open_request"
+_EVENT_EXIT = "position_exit"
+_EVENT_CLOSE = "position_close_request"
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
+class TradingServiceConfig(BaseSettings):
+    """Configuration for the trading service.
+
+    Reserved for future fields (order timeout, retry policy, etc.).
+    Currently a placeholder — all runtime configuration comes from
+    ``Settings`` via the injected ``ClobClientWrapper``.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", env_prefix="TRADING_SERVICE__")
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+
+class TradingService(Service):
+    """Event-driven trade executor.
+
+    Subscribes to three bus event types in :meth:`_run` via the
+    global :class:`EventBus` singleton (:func:`get_bus`), spawns
+    per-event async handlers, and owns the CLOB write path for the
+    entire process.
+
+    Args:
+        config: Service-specific configuration.
+        clob: A configured :class:`ClobClientWrapper` (sync).
+    """
+
+    def __init__(
+        self,
+        config: TradingServiceConfig,
+        clob: ClobClientWrapper,
+    ) -> None:
+        super().__init__("trading", "Trading Service")
+        self._config = config
+        self._bus = get_bus()
+        self._clob = clob
+        self._pending_tasks: set[asyncio.Task[None]] = set()
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def _run(self) -> None:
+        """Subscribe, mark running, block until cancelled."""
+        self._bus.set_loop()
+        self._bus.on(_EVENT_OPEN, self._on_open_request)
+        self._bus.on(_EVENT_EXIT, self._on_exit)
+        self._bus.on(_EVENT_CLOSE, self._on_close_request)
+
+        self._mark_running()
+        logger.info("TradingService: subscribed and running")
+
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self._bus.off(_EVENT_OPEN, self._on_open_request)
+            self._bus.off(_EVENT_EXIT, self._on_exit)
+            self._bus.off(_EVENT_CLOSE, self._on_close_request)
+            await self._cancel_pending()
+            logger.info("TradingService: stopped")
+
+    # ------------------------------------------------------------------
+    # Async handlers (called by bus; scheduled on the main event loop)
+    # ------------------------------------------------------------------
+
+    async def _on_open_request(self, payload: Any) -> None:
+        self._track_current_task()
+        try:
+            req = OpenRequest(**payload)
+        except Exception as exc:
+            logger.warning("TradingService: invalid open request: %s", exc)
+            return
+        await self._handle_open(req)
+
+    async def _on_exit(self, payload: Any) -> None:
+        self._track_current_task()
+        try:
+            req = ExitRequest(**payload)
+        except Exception as exc:
+            logger.warning("TradingService: invalid exit request: %s", exc)
+            return
+        await self._handle_exit(req)
+
+    async def _on_close_request(self, payload: Any) -> None:
+        self._track_current_task()
+        try:
+            req = CloseRequest(**payload)
+        except Exception as exc:
+            logger.warning("TradingService: invalid close request: %s", exc)
+            return
+        await self._handle_close(req)
+
+    def _track_current_task(self) -> None:
+        """Register the running task in ``_pending_tasks`` for cleanup."""
+        task = asyncio.current_task()
+        if task is not None:
+            self._pending_tasks.add(task)
+            task.add_done_callback(self._pending_tasks.discard)
+
+    # ------------------------------------------------------------------
+    # Async handlers (the actual business logic)
+    # ------------------------------------------------------------------
+
+    async def _handle_open(self, req: OpenRequest) -> None:
+        """Open a new position: idempotency check -> place order -> DB insert."""
+        conn = await get_async_connection()
+        try:
+            existing = await queries_async.get_open_position_for_market_async(
+                conn,
+                req.condition_id,
+                req.token_id,
+            )
+            if existing:
+                logger.info(
+                    "TradingService: skip open for condition=%s token=%s (position %d already open)",
+                    req.condition_id[:8],
+                    req.token_id[:8],
+                    existing["id"],
+                )
+                return
+
+            result = await self._place_order(req.token_id, req.price, req.size, req.side)
+            if result is None:
+                return
+
+            trade_id = f"{req.run_id}:{req.condition_id}:{req.token_id}:{req.side}"
+            trade_side = "BUY" if req.side == "BUY_YES" else "SELL"
+
+            try:
+                await queries_async.insert_trade_async(
+                    conn,
+                    {
+                        "id": trade_id,
+                        "run_id": req.run_id,
+                        "condition_id": req.condition_id,
+                        "token_id": req.token_id,
+                        "side": trade_side,
+                        "price": req.price,
+                        "size": req.size,
+                        "status": result.status,
+                        "order_id": result.order_id,
+                    },
+                )
+                position_id = await queries_async.insert_position_async(
+                    conn,
+                    {
+                        "trade_id": trade_id,
+                        "condition_id": req.condition_id,
+                        "token_id": req.token_id,
+                        "entry_price": req.price,
+                        "current_price": req.price,
+                        "size": req.size,
+                        "status": "open",
+                    },
+                )
+                logger.info(
+                    "TradingService: opened position id=%d token=%s price=%.2f size=%.2f",
+                    position_id,
+                    req.token_id[:8],
+                    req.price,
+                    req.size,
+                )
+            except Exception as exc:
+                logger.exception(
+                    "TradingService: DB insert failed for open token=%s: %s",
+                    req.token_id[:8],
+                    exc,
+                )
+        finally:
+            await conn.close()
+
+    async def _handle_exit(self, req: ExitRequest) -> None:
+        """Close a position that hit a price target (auto-exit)."""
+        conn = await get_async_connection()
+        try:
+            row = await self._load_position(conn, req.position_id)
+            if row is None:
+                return
+
+            close_side = CLOSE_SIDE_MAP[row["trade_side"]]
+            result = await self._place_order(req.token_id, req.exit_price, row["size"], close_side)
+            if result is None:
+                return
+
+            await self._record_close(
+                conn, req.position_id, row["trade_id"], req.exit_price, result.order_id
+            )
+        finally:
+            await conn.close()
+
+    async def _handle_close(self, req: CloseRequest) -> None:
+        """Close a position manually (operator bot request)."""
+        conn = await get_async_connection()
+        try:
+            row = await self._load_position(conn, req.position_id)
+            if row is None:
+                return
+
+            exit_price = await self._resolve_exit_price(row)
+            if exit_price is None:
+                return
+
+            close_side = CLOSE_SIDE_MAP[row["trade_side"]]
+            result = await self._place_order(row["token_id"], exit_price, row["size"], close_side)
+            if result is None:
+                return
+
+            await self._record_close(
+                conn, req.position_id, row["trade_id"], exit_price, result.order_id
+            )
+        finally:
+            await conn.close()
+
+    # ------------------------------------------------------------------
+    # Shared helpers
+    # ------------------------------------------------------------------
+
+    async def _place_order(
+        self,
+        token_id: str,
+        price: float,
+        size: float,
+        side: str,
+    ) -> Any | None:
+        """Place a limit order via the CLOB wrapper.
+
+        Returns the :class:`OrderResult` on success, or ``None`` if
+        the order failed / was rejected.
+        """
+        from weather_forecast.models.trade import OrderResult
+
+        try:
+            result: OrderResult = await asyncio.to_thread(
+                self._clob.place_limit_order,
+                token_id,
+                price,
+                size,
+                side,
+            )
+        except Exception as exc:
+            logger.exception(
+                "TradingService: place_limit_order raised for token=%s: %s",
+                token_id[:8],
+                exc,
+            )
+            return None
+
+        if result.status not in SUCCESS_ORDER_STATUSES:
+            logger.warning(
+                "TradingService: order rejected token=%s status=%s",
+                token_id[:8],
+                result.status,
+            )
+            return None
+
+        return result
+
+    async def _load_position(
+        self,
+        conn: AsyncConnection,
+        position_id: int,
+    ) -> dict[str, Any] | None:
+        """Load a position with trade side from the DB.
+
+        Args:
+            conn: Open async database connection.
+            position_id: The position row id.
+
+        Returns the row dict, or ``None`` if not found / not open.
+        """
+        row = await queries_async.get_position_with_trade_async(conn, position_id)
+        if row is None:
+            logger.warning("TradingService: position %d not found", position_id)
+            return None
+        if row["status"] != "open":
+            logger.warning(
+                "TradingService: position %d is not open (status=%s)",
+                position_id,
+                row["status"],
+            )
+            return None
+        return row
+
+    async def _resolve_exit_price(self, row: dict[str, Any]) -> float | None:
+        """Fetch the current midpoint; fall back to the cached price.
+
+        Returns ``None`` if neither source has a valid price.
+        """
+        try:
+            mid = await asyncio.to_thread(self._clob.get_midpoint_price, row["token_id"])
+        except Exception:
+            mid = None
+
+        if mid is not None and 0.01 <= mid <= 0.99:
+            return mid
+        if row.get("current_price") is not None:
+            return row["current_price"]  # type: ignore[no-any-return]
+        return None
+
+    async def _record_close(
+        self,
+        conn: AsyncConnection,
+        position_id: int,
+        trade_id: str,
+        exit_price: float,
+        order_id: str,
+    ) -> None:
+        """Update DB: mark position closed and trade status."""
+        try:
+            await queries_async.close_position_async(conn, position_id, exit_price)
+            await queries_async.update_trade_status_async(conn, trade_id, "closed", order_id)
+            logger.info(
+                "TradingService: closed position %d at %.4f",
+                position_id,
+                exit_price,
+            )
+        except Exception as exc:
+            logger.exception(
+                "TradingService: DB update failed for close position %d: %s",
+                position_id,
+                exc,
+            )
+
+    async def _cancel_pending(self) -> None:
+        """Cancel all in-flight handler tasks and wait for them to finish."""
+        if not self._pending_tasks:
+            return
+        for t in self._pending_tasks:
+            t.cancel()
+        await asyncio.gather(*self._pending_tasks, return_exceptions=True)
+
+
+__all__ = [
+    "CloseRequest",
+    "ExitRequest",
+    "OpenRequest",
+    "TradingService",
+    "TradingServiceConfig",
+]

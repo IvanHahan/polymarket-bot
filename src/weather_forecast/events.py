@@ -51,33 +51,49 @@ Example
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Type alias for event handlers. Sync callables that take a single
-# payload argument. The bus does not validate the payload shape;
-# subscribers are responsible for narrowing the type.
-EventHandler = Callable[[Any], None]
+# Type alias for event handlers. Supports both sync (returns None) and
+# async (returns a Coroutine) callables.
+EventHandler = Callable[[Any], Any]
 
 
 class EventBus:
-    """Synchronous in-process pub/sub bus.
+    """Pub/sub bus supporting both sync and async handlers.
 
     Order semantics: handlers for a given event type are called in the
     order they were subscribed. ``emit()`` iterates over a snapshot
     of the subscriber list, so a handler that subscribes or
     unsubscribes during dispatch does not affect the current call.
 
-    Thread safety: not thread-safe. Use within a single asyncio
-    event loop.
+    Thread safety
+    -------------
+    ``emit()`` is safe to call from any thread **after**
+    :meth:`set_loop` has been called from the asyncio thread.
+    Before ``set_loop`` is called (e.g. during early startup)
+    the bus uses the current running loop as a fallback, which is
+    only safe from the asyncio thread itself.
     """
 
     def __init__(self) -> None:
         self._subscribers: dict[str, list[EventHandler]] = {}
         self._failed_emits: int = 0
+        self._main_loop: asyncio.AbstractEventLoop | None = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        """Store a reference to the main event loop.
+
+        Must be called from the asyncio thread (typically in a
+        service's ``_run()``). Once set, ``emit()`` becomes
+        thread-safe for background-thread callers that dispatch
+        async handlers.
+        """
+        self._main_loop = loop or asyncio.get_running_loop()
 
     def on(self, event_type: str, handler: EventHandler) -> None:
         """Subscribe *handler* to events of *event_type*.
@@ -106,21 +122,48 @@ class EventBus:
     def emit(self, event_type: str, payload: Any) -> None:
         """Fire *payload* to all subscribers of *event_type*.
 
-        Handlers are called in subscription order. A handler that
-        raises is caught and logged; the next handler is still
-        called. The publisher never sees subscriber errors.
+        Sync handlers are called inline. Async handlers are scheduled
+        on the main event loop as :class:`asyncio.Task` instances and
+        are awaited by the loop — ``emit()`` itself does not block.
+
+        A handler that raises is caught and logged; the next handler
+        is still called. The publisher never sees subscriber errors.
         """
-        # Snapshot the list so handlers can subscribe / unsubscribe
-        # during dispatch without affecting this iteration.
         for handler in list(self._subscribers.get(event_type, ())):
             try:
-                handler(payload)
+                if asyncio.iscoroutinefunction(handler):
+                    self._emit_async(handler, payload)
+                else:
+                    handler(payload)
             except Exception:
                 self._failed_emits += 1
                 logger.exception(
                     "EventBus: handler for %r raised",
                     event_type,
                 )
+
+    def _emit_async(self, handler: EventHandler, payload: Any) -> None:
+        """Schedule an async handler on the appropriate event loop."""
+        loop = self._main_loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                logger.warning(
+                    "EventBus: no loop available for async handler %r — dropping",
+                    handler.__name__,
+                )
+                return
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+
+        if current_loop is loop:
+            loop.create_task(handler(payload))
+        else:
+            asyncio.run_coroutine_threadsafe(handler(payload), loop)
 
     def clear(self) -> None:
         """Remove all subscribers.
@@ -162,4 +205,30 @@ class EventBus:
         return event_type in self._subscribers
 
 
-__all__ = ["EventBus", "EventHandler"]
+# ---------------------------------------------------------------------------
+# Singleton accessor
+# ---------------------------------------------------------------------------
+
+_bus_instance: EventBus | None = None
+
+
+def get_bus() -> EventBus:
+    """Return the process-global :class:`EventBus` singleton.
+
+    The bus is created lazily on first access. Production code should
+    always call ``get_bus()`` rather than passing a ``bus`` reference
+    through constructors and function parameters.
+    """
+    global _bus_instance
+    if _bus_instance is None:
+        _bus_instance = EventBus()
+    return _bus_instance
+
+
+def reset_bus() -> None:
+    """Clear the singleton (for testing)."""
+    global _bus_instance
+    _bus_instance = None
+
+
+__all__ = ["EventBus", "EventHandler", "get_bus", "reset_bus"]

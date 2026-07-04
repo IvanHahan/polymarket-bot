@@ -160,24 +160,17 @@ class TestRunCityPipeline:
             "weather_forecast.pipeline.queries.insert_market",
             lambda m: inserted_markets.append(m),
         )
-        inserted_trades = []
-        monkeypatch.setattr(
-            "weather_forecast.pipeline.queries.insert_trade",
-            lambda t: inserted_trades.append(t),
-        )
-
         clob_mock = MagicMock()
         clob_mock.get_midpoint_price = lambda token_id: 0.20
-        clob_mock.place_limit_order = lambda **kwargs: SimpleNamespace(
-            status="dry_run",
-            order_id="",
-            filled_amount=0.0,
-            price=kwargs.get("price", 0),
-            size=kwargs.get("size", 0),
-        )
 
         gamma_mock = MagicMock()
         gamma_mock.fetch_weather_markets.return_value = MarketList(markets=[mock_market])
+
+        bus_mock = MagicMock()
+        monkeypatch.setattr(
+            "weather_forecast.pipeline.get_bus",
+            lambda: bus_mock,
+        )
 
         from weather_forecast.trader.sizing import DailyExposureTracker
 
@@ -196,8 +189,12 @@ class TestRunCityPipeline:
         assert result.success is True
         assert len(inserted_markets) == 1
         assert inserted_markets[0].condition_id == "cond-123"
-        assert len(inserted_trades) == 1
-        assert inserted_trades[0]["side"] == "BUY"
+        bus_mock.emit.assert_called_once()
+        args = bus_mock.emit.call_args[0]
+        assert args[0] == "position_open_request"
+        payload = args[1]
+        assert payload["condition_id"] == "cond-123"
+        assert payload["side"] == "BUY_YES"
 
     @pytest.mark.asyncio
     async def test_pipeline_fetch_failure(self, mock_settings, mock_city_config, monkeypatch):

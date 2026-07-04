@@ -470,6 +470,69 @@ def close_position(
 # ---------------------------------------------------------------------------
 
 
+def get_open_position_for_market(
+    condition_id: str,
+    token_id: str,
+) -> dict[str, Any] | None:
+    """Return the first open position row for a (condition, token) pair, or None.
+
+    Used for idempotency checks before opening a new position — if an
+    open position already exists for this market+token, the open request
+    is skipped.
+
+    Args:
+        condition_id: The market condition ID.
+        token_id: The Polymarket token ID.
+
+    Returns:
+        A dict with at least ``"id"`` and ``"status"``, or ``None``.
+    """
+    with get_connection() as conn:
+        cursor = _execute(
+            conn,
+            """
+            SELECT id, status FROM positions
+            WHERE condition_id = ? AND token_id = ? AND status = 'open'
+            LIMIT 1
+            """,
+            (condition_id, token_id),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row is not None else None
+
+
+def get_position_with_trade(position_id: int) -> dict[str, Any] | None:
+    """Return a position row joined with its trade side, or None.
+
+    The result includes the ``trade_side`` column (``"BUY"`` or
+    ``"SELL"``) from the related trade, which is needed to determine
+    the correct close side.
+
+    Args:
+        position_id: The integer position row id.
+
+    Returns:
+        A dict with keys: ``id``, ``trade_id``, ``condition_id``,
+        ``token_id``, ``entry_price``, ``current_price``, ``size``,
+        ``status``, ``trade_side``. Returns ``None`` if no row matches.
+    """
+    with get_connection() as conn:
+        cursor = _execute(
+            conn,
+            """
+            SELECT p.id, p.trade_id, p.condition_id, p.token_id,
+                   p.entry_price, p.current_price, p.size, p.status,
+                   t.side AS trade_side
+            FROM positions p
+            JOIN trades t ON p.trade_id = t.id
+            WHERE p.id = ?
+            """,
+            (position_id,),
+        )
+        row = cursor.fetchone()
+        return dict(row) if row is not None else None
+
+
 def get_trades_by_run(run_id: str) -> list[dict[str, Any]]:
     """Return all trades associated with a given pipeline run.
 

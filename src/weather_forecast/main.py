@@ -45,10 +45,12 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     """
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.telegrambot import OperatorBotService
+    from weather_forecast.services.trading_service import TradingService, TradingServiceConfig
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
     clob = ClobClientWrapper(settings)
+    services.register(TradingService(TradingServiceConfig(), clob))
     services.register(OperatorBotService(settings.operator_bot_config, clob))
     price_monitor_config = PriceMonitorConfig(
         price_target_delta=settings.exit_.price_target_delta,

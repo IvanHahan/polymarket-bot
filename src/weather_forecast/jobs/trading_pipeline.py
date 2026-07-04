@@ -24,7 +24,10 @@ class TradingPipelineJob(Job):
     paused, resumed, and inspected by the global scheduler.
     """
 
-    def __init__(self, schedule: Schedule | None = None) -> None:
+    def __init__(
+        self,
+        schedule: Schedule | None = None,
+    ) -> None:
         """Initialize the trading pipeline job.
 
         Args:

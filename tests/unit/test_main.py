@@ -42,12 +42,18 @@ class TestBuildServices:
     """Tests for the service registry builder."""
 
     def test_registers_both_services(self) -> None:
-        """The operator bot and price monitor are always registered."""
+        """All three services (trading, bot, price monitor) are registered."""
         with (
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
-            patch("weather_forecast.services.position_monitor.PositionMonitorService") as mock_mon_cls,
+            patch(
+                "weather_forecast.services.position_monitor.PositionMonitorService"
+            ) as mock_mon_cls,
+            patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
         ):
+            mock_trade = MagicMock()
+            mock_trade.service_id = "trading"
+            mock_trade_cls.return_value = mock_trade
             mock_bot = MagicMock()
             mock_bot.service_id = "operator_bot"
             mock_bot_cls.return_value = mock_bot
@@ -55,13 +61,20 @@ class TestBuildServices:
             mock_mon.service_id = "price_monitor"
             mock_mon_cls.return_value = mock_mon
             registry = _build_services(_settings())
+        assert "trading" in registry
         assert "operator_bot" in registry
         assert "price_monitor" in registry
-        assert len(registry) == 2
+        assert len(registry) == 3
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.exit_.price_target_delta`` is passed in the config."""
-        with patch("weather_forecast.services.position_monitor.PositionMonitorService") as mock_svc_cls:
+        with (
+            patch(
+                "weather_forecast.services.position_monitor.PositionMonitorService"
+            ) as mock_svc_cls,
+            patch("weather_forecast.services.trading_service.TradingService"),
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+        ):
             mock_svc = MagicMock()
             mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc

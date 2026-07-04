@@ -8,7 +8,9 @@ from __future__ import annotations
 from weather_forecast.db.connection import get_connection
 from weather_forecast.db.queries import (
     close_position,
+    get_open_position_for_market,
     get_open_positions,
+    get_position_with_trade,
     get_recent_forecasts,
     get_trades_by_run,
     insert_forecast,
@@ -23,7 +25,9 @@ from weather_forecast.db.queries import (
 __all__ = [
     "close_position",
     "get_connection",
+    "get_open_position_for_market",
     "get_open_positions",
+    "get_position_with_trade",
     "get_recent_forecasts",
     "get_trades_by_run",
     "insert_forecast",

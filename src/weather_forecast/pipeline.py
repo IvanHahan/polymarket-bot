@@ -22,6 +22,7 @@ from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
+from weather_forecast.events import get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import fetch_ensemble
 from weather_forecast.models.forecast import EnsembleForecast
@@ -60,8 +61,8 @@ class PipelineResult:
 class PipelineContext:
     """Shared context for a single pipeline execution.
 
-    Carries the run_id, settings, HTTP clients, and daily exposure tracker
-    across all city pipelines.
+    Carries the run_id, settings, HTTP clients, and daily exposure
+    tracker across all city pipelines.
     """
 
     run_id: str
@@ -326,46 +327,25 @@ def _process_market(
     else:
         target_price = max(market_price - 0.01, 0.01)
 
-    # Place order
-    try:
-        result = ctx.clob_wrapper.place_limit_order(
-            token_id=yes_token_id,
-            price=target_price,
-            size=pos.size,
-            side=side,
-        )
-        logger.info(
-            "[%s] Order result for %s: status=%s size=%.2f",
-            ctx.run_id,
-            market.condition_id[:8],
-            result.status,
-            pos.size,
-        )
-
-        # Record trade in DB
-        trade_id = str(uuid.uuid4())
-        queries.insert_trade(
-            {
-                "id": trade_id,
-                "run_id": ctx.run_id,
-                "condition_id": market.condition_id,
-                "token_id": yes_token_id,
-                "side": "BUY" if side == "BUY_YES" else "SELL",
-                "price": target_price,
-                "size": pos.size,
-                "status": result.status,
-                "order_id": result.order_id,
-            }
-        )
-        return True
-    except Exception as exc:  # noqa: BLE001
-        logger.error(
-            "[%s] Order placement failed for %s: %s",
-            ctx.run_id,
-            market.condition_id[:8],
-            exc,
-        )
-        return True  # Signal was found even if order failed
+    # Emit open request — TradingService owns CLOB + DB writes
+    get_bus().emit(
+        "position_open_request",
+        {
+            "run_id": ctx.run_id,
+            "condition_id": market.condition_id,
+            "token_id": yes_token_id,
+            "side": side,
+            "price": target_price,
+            "size": pos.size,
+        },
+    )
+    logger.info(
+        "[%s] Open request emitted for %s size=%.2f",
+        ctx.run_id,
+        market.condition_id[:8],
+        pos.size,
+    )
+    return True
 
 
 async def run_city_pipeline(
