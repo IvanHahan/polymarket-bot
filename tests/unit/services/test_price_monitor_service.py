@@ -1,4 +1,11 @@
-"""Unit tests for the WebSocket price monitor service (T-049)."""
+"""Unit tests for the WebSocket price monitor service (T-049, T-052).
+
+The monitor owns the WebSocket lifecycle and the watch list, both driven
+by :meth:`PositionMonitorService.refresh` (a DB reload + WS sub-task
+gate). The event-bus subscription lives in the companion
+:class:`~weather_forecast.services.position_watcher.PositionWatcher`
+(see ``test_position_watcher.py``).
+"""
 
 from __future__ import annotations
 
@@ -9,6 +16,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from websockets.exceptions import ConnectionClosed
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
@@ -38,14 +46,7 @@ def _reset_bus_each_test() -> None:
 
 
 class FakeWS:
-    """Async context manager + async iterator used to drive the WS loop.
-
-    The connect factory returns a list of these (one per reconnect
-    attempt); each yields a script of messages. After the script is
-    exhausted, the next ``__anext__`` raises :class:`StopAsyncIteration`,
-    the ``async with`` block exits, and the service enters the
-    backoff sleep before reconnecting.
-    """
+    """Async context manager + async iterator used to drive the WS loop."""
 
     def __init__(self, messages: list[str] | None = None) -> None:
         self._messages = list(messages or [])
@@ -76,13 +77,7 @@ class FakeWS:
 
 
 def make_fake_ws_factory(scripts: list[list[str]]) -> Any:
-    """Build a ``websockets.connect`` factory that returns FakeWS in order.
-
-    The factory is called once per connect attempt; each call returns
-    a new FakeWS with the next script. Stops yielding once the script
-    list is exhausted (subsequent calls return an empty FakeWS that
-    just exits the context manager — the WS loop sleeps + reconnects).
-    """
+    """Build a ``websockets.connect`` factory that returns FakeWS in order."""
     queue: list[list[str]] = list(scripts)
 
     def factory(*_args: Any, **_kwargs: Any) -> FakeWS:
@@ -96,6 +91,29 @@ def make_fake_ws_factory(scripts: list[list[str]]) -> Any:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _watch(
+    *,
+    token_id: str = "tk-1",
+    condition_id: str = "cond-1",
+    position_id: int = 1,
+    entry_price: float = 0.20,
+    size: float = 1.0,
+    direction: str = "BUY_YES",
+    target_delta: float = 0.20,
+    stop_loss_delta: float = 0.20,
+) -> PositionWatch:
+    return PositionWatch(
+        token_id=token_id,
+        condition_id=condition_id,
+        position_id=position_id,
+        entry_price=entry_price,
+        size=size,
+        direction=direction,
+        target_delta=target_delta,
+        stop_loss_delta=stop_loss_delta,
+    )
 
 
 def _row(
@@ -117,12 +135,31 @@ def _row(
         "size": size,
         "opened_at": "2026-07-03T00:00:00",
         "trade_side": side,
-        "market_question": "Will the highest temp in London be 20°C or below?",
+        "market_question": "Will the highest temp in London be 20C or below?",
     }
 
 
+class _FakeCursor:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = list(rows)
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+
+class _FakeConn:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    async def execute(self, _sql: str, _params: Any = None) -> _FakeCursor:
+        return _FakeCursor(self._rows)
+
+    async def close(self) -> None:
+        return None
+
+
 def _patched_db(rows: list[dict[str, Any]]) -> Any:
-    """Return a context-manager that patches the DB layer the service uses."""
+    """Patch the async DB layer the monitor uses in ``refresh()``."""
 
     async def fake_get_async_connection(*_args: Any, **_kwargs: Any) -> _FakeConn:
         return _FakeConn(rows)
@@ -142,213 +179,119 @@ def _patched_db(rows: list[dict[str, Any]]) -> Any:
     return _CM()
 
 
-class _FakeConn:
-    """Stand-in for an :class:`AsyncConnection`.
+def _patched_db_raising() -> Any:
+    """Patch the async DB layer to raise (simulates a DB outage)."""
 
-    The service does ``conn = await get_async_connection()`` then
-    ``await conn.execute(...)`` and ``await conn.close()`` (no
-    ``async with``). So we return a plain object with those two
-    awaitable methods.
-    """
+    async def raising(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("db down")
 
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self._rows = rows
+    class _CM:
+        def __enter__(self) -> _CM:
+            self._conn_patcher = patch(
+                "weather_forecast.services.position_monitor.async_connection.get_async_connection",
+                raising,
+            )
+            self._conn_patcher.__enter__()
+            return self
 
-    async def execute(self, _sql: str, _params: Any = None) -> _FakeCursor:
-        return _FakeCursor(self._rows)
+        def __exit__(self, *exc: Any) -> None:
+            self._conn_patcher.__exit__(*exc)
 
-    async def close(self) -> None:
-        return None
+    return _CM()
 
 
-class _FakeCursor:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self._rows = list(rows)
+def _ws_cm(scripts: list[list[str]] | None = None) -> Any:
+    """Context manager that patches ``websockets.connect`` with FakeWS."""
+    factory = make_fake_ws_factory(scripts or [[]])
 
-    async def fetchall(self) -> list[dict[str, Any]]:
-        return list(self._rows)
+    class _CM:
+        def __enter__(self) -> _CM:
+            self._patcher = patch(
+                "weather_forecast.services.position_monitor.websockets.connect", factory
+            )
+            self._patcher.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            self._patcher.__exit__(*exc)
+
+    return _CM()
 
 
 # ---------------------------------------------------------------------------
-# _should_exit
+# _should_exit / _should_stop_loss
 # ---------------------------------------------------------------------------
 
 
 class TestShouldExit:
-    """Tests for _should_exit helper."""
-
     def test_buy_yes_exit_when_price_rises(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.20,
-            size=1.0,
-            direction="BUY_YES",
-            target_delta=0.20,
-        )
+        pos = _watch(entry_price=0.20, direction="BUY_YES", target_delta=0.20)
         assert _should_exit(pos, 0.40) is True
         assert _should_exit(pos, 0.41) is True
         assert _should_exit(pos, 0.39) is False
         assert _should_exit(pos, 0.20) is False
 
     def test_buy_no_exit_when_price_falls(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.80,
-            size=1.0,
-            direction="BUY_NO",
-            target_delta=0.20,
-        )
+        pos = _watch(entry_price=0.80, direction="BUY_NO", target_delta=0.20)
         assert _should_exit(pos, 0.60) is True
         assert _should_exit(pos, 0.59) is True
         assert _should_exit(pos, 0.61) is False
         assert _should_exit(pos, 0.80) is False
 
     def test_default_target_delta(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.30,
-            size=1.0,
-            direction="BUY_YES",
-        )
+        pos = _watch(entry_price=0.30, direction="BUY_YES")
         assert pos.target_delta == 0.20
         assert _should_exit(pos, 0.50) is True
 
     def test_unknown_direction_never_exits(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.30,
-            size=1.0,
-            direction="BUY_WHATEVER",  # type: ignore[arg-type]
-        )
+        pos = _watch(entry_price=0.30, direction="BUY_WHATEVER")  # type: ignore[arg-type]
         assert _should_exit(pos, 0.99) is False
         assert _should_exit(pos, 0.01) is False
 
 
 class TestShouldStopLoss:
-    """Tests for _should_stop_loss helper."""
-
     def test_buy_yes_stop_when_price_falls(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.50,
-            size=1.0,
-            direction="BUY_YES",
-            stop_loss_delta=0.20,
-        )
+        pos = _watch(entry_price=0.50, direction="BUY_YES", stop_loss_delta=0.20)
         assert _should_stop_loss(pos, 0.30) is True
         assert _should_stop_loss(pos, 0.29) is True
         assert _should_stop_loss(pos, 0.31) is False
         assert _should_stop_loss(pos, 0.50) is False
 
     def test_buy_no_stop_when_price_rises(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.50,
-            size=1.0,
-            direction="BUY_NO",
-            stop_loss_delta=0.20,
-        )
+        pos = _watch(entry_price=0.50, direction="BUY_NO", stop_loss_delta=0.20)
         assert _should_stop_loss(pos, 0.70) is True
         assert _should_stop_loss(pos, 0.71) is True
         assert _should_stop_loss(pos, 0.69) is False
         assert _should_stop_loss(pos, 0.50) is False
 
     def test_default_stop_loss_delta(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.50,
-            size=1.0,
-            direction="BUY_YES",
-        )
+        pos = _watch(entry_price=0.50, direction="BUY_YES")
         assert pos.stop_loss_delta == 0.20
         assert _should_stop_loss(pos, 0.30) is True
 
     def test_unknown_direction_never_stops(self) -> None:
-        pos = PositionWatch(
-            token_id="tk-1",
-            condition_id="c",
-            position_id=1,
-            entry_price=0.50,
-            size=1.0,
-            direction="BUY_WHATEVER",  # type: ignore[arg-type]
-        )
+        pos = _watch(entry_price=0.50, direction="BUY_WHATEVER")  # type: ignore[arg-type]
         assert _should_stop_loss(pos, 0.01) is False
         assert _should_stop_loss(pos, 0.99) is False
 
 
 # ---------------------------------------------------------------------------
-# PositionWatch + ExitSignal
+# PositionWatch
 # ---------------------------------------------------------------------------
 
 
 class TestPositionWatch:
     def test_default_target_delta(self) -> None:
-        assert (
-            PositionWatch(
-                token_id="t",
-                condition_id="c",
-                position_id=1,
-                entry_price=0.5,
-                size=1.0,
-                direction="BUY_YES",
-            ).target_delta
-            == 0.20
-        )
+        assert _watch().target_delta == 0.20
 
     def test_explicit_target_delta(self) -> None:
-        assert (
-            PositionWatch(
-                token_id="t",
-                condition_id="c",
-                position_id=1,
-                entry_price=0.5,
-                size=1.0,
-                direction="BUY_YES",
-                target_delta=0.42,
-            ).target_delta
-            == 0.42
-        )
+        assert _watch(target_delta=0.42).target_delta == 0.42
 
     def test_default_stop_loss_delta(self) -> None:
-        assert (
-            PositionWatch(
-                token_id="t",
-                condition_id="c",
-                position_id=1,
-                entry_price=0.5,
-                size=1.0,
-                direction="BUY_YES",
-            ).stop_loss_delta
-            == 0.20
-        )
+        assert _watch().stop_loss_delta == 0.20
 
     def test_explicit_stop_loss_delta(self) -> None:
-        assert (
-            PositionWatch(
-                token_id="t",
-                condition_id="c",
-                position_id=1,
-                entry_price=0.5,
-                size=1.0,
-                direction="BUY_YES",
-                stop_loss_delta=0.15,
-            ).stop_loss_delta
-            == 0.15
-        )
+        assert _watch(stop_loss_delta=0.15).stop_loss_delta == 0.15
 
 
 # ---------------------------------------------------------------------------
@@ -366,186 +309,183 @@ class TestServiceConstruction:
         assert svc.service_id == "price_monitor"
         assert svc.name == "WebSocket Price Monitor"
 
-    def test_default_price_target_delta(self) -> None:
+    def test_empty_watch_list_at_construction(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        assert not svc.has_positions
+        assert svc._positions == {}
+
+    def test_default_deltas(self) -> None:
         assert PositionMonitorService(PriceMonitorConfig())._config.price_target_delta == 0.20
 
-    def test_custom_price_target_delta(self) -> None:
-        assert (
-            PositionMonitorService(
-                PriceMonitorConfig(price_target_delta=0.42)
-            )._config.price_target_delta
-            == 0.42
+    def test_custom_deltas(self) -> None:
+        svc = PositionMonitorService(
+            PriceMonitorConfig(price_target_delta=0.42, stop_loss_delta=0.15)
         )
-
-    def test_default_stop_loss_delta(self) -> None:
-        assert PositionMonitorService(PriceMonitorConfig())._config.stop_loss_delta == 0.20
-
-    def test_custom_stop_loss_delta(self) -> None:
-        assert (
-            PositionMonitorService(PriceMonitorConfig(stop_loss_delta=0.15))._config.stop_loss_delta
-            == 0.15
-        )
+        assert svc._config.price_target_delta == 0.42
+        assert svc._config.stop_loss_delta == 0.15
 
 
 # ---------------------------------------------------------------------------
-# Service: _run with no open positions
+# Service: refresh (DB reload + WS gating)
 # ---------------------------------------------------------------------------
 
 
-class TestRunNoPositions:
-    """Always-on subscriber: _run blocks until stopped, even with no positions."""
-
-    async def test_marks_running_and_does_not_start_ws(self) -> None:
-        with (
-            _patched_db([]),
-            patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-            ) as mock_connect,
-        ):
-            svc = PositionMonitorService(PriceMonitorConfig())
-            await svc.start()
-            await asyncio.sleep(0.05)
-            assert svc.status == ServiceStatus.RUNNING
-            assert svc._positions == {}
-            mock_connect.assert_not_called()
-            await svc.stop()
-        assert svc.status == ServiceStatus.STOPPED
-
-    async def test_subscribes_to_position_events(self) -> None:
-        with _patched_db([]):
-            svc = PositionMonitorService(PriceMonitorConfig())
-            await svc.start()
-            await asyncio.sleep(0.05)
-            bus = svc._bus
-            assert len(bus.subscribers("position_opened")) == 1
-            assert len(bus.subscribers("position_closed")) == 1
-            await svc.stop()
-
-
-# ---------------------------------------------------------------------------
-# Service: _run with open positions
-# ---------------------------------------------------------------------------
-
-
-class TestRunWithPositions:
-    async def test_marks_running_and_populates_positions(self) -> None:
+class TestRefresh:
+    async def test_loads_positions_from_db(self) -> None:
         rows = [_row(token_id="tk-1"), _row(token_id="tk-2", side="SELL")]
+        svc = PositionMonitorService(PriceMonitorConfig())
         with _patched_db(rows):
-            factory = make_fake_ws_factory([[]])
-            with patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-                factory,
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig())
-                # Use the base class's start() so the done-callback is wired.
-                await svc.start()
-                # Wait for RUNNING.
-                for _ in range(20):
-                    if svc.status == ServiceStatus.RUNNING:
-                        break
-                    await asyncio.sleep(0.01)
-                assert svc.status == ServiceStatus.RUNNING
-                assert set(svc._positions) == {"tk-1", "tk-2"}
-                # Stop cleanly.
-                await svc.stop()
-        assert svc.status == ServiceStatus.STOPPED
+            await svc.refresh()
+        assert set(svc._positions) == {"tk-1", "tk-2"}
 
     async def test_buy_maps_to_buy_yes(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
         with _patched_db([_row(side="BUY")]):
-            factory = make_fake_ws_factory([[]])
-            with patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-                factory,
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig())
-                task = asyncio.create_task(svc._run())
-                await asyncio.sleep(0.05)
-                assert svc._positions["tk-abc"].direction == "BUY_YES"
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+            await svc.refresh()
+        assert svc._positions["tk-abc"].direction == "BUY_YES"
 
     async def test_sell_maps_to_buy_no(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
         with _patched_db([_row(side="SELL")]):
-            factory = make_fake_ws_factory([[]])
-            with patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-                factory,
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig())
-                task = asyncio.create_task(svc._run())
-                await asyncio.sleep(0.05)
-                assert svc._positions["tk-abc"].direction == "BUY_NO"
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+            await svc.refresh()
+        assert svc._positions["tk-abc"].direction == "BUY_NO"
 
-    async def test_uses_price_target_delta(self) -> None:
+    async def test_deltas_come_from_config(self) -> None:
+        svc = PositionMonitorService(
+            PriceMonitorConfig(price_target_delta=0.42, stop_loss_delta=0.15)
+        )
         with _patched_db([_row()]):
-            factory = make_fake_ws_factory([[]])
-            with patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-                factory,
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig(price_target_delta=0.42))
-                task = asyncio.create_task(svc._run())
-                await asyncio.sleep(0.05)
-                assert svc._positions["tk-abc"].target_delta == 0.42
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+            await svc.refresh()
+        assert svc._positions["tk-abc"].target_delta == 0.42
+        assert svc._positions["tk-abc"].stop_loss_delta == 0.15
 
-    async def test_uses_stop_loss_delta(self) -> None:
-        with _patched_db([_row()]):
-            factory = make_fake_ws_factory([[]])
-            with patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-                factory,
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig(stop_loss_delta=0.15))
-                task = asyncio.create_task(svc._run())
-                await asyncio.sleep(0.05)
-                assert svc._positions["tk-abc"].stop_loss_delta == 0.15
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+    async def test_empty_db_clears_watch_list(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._positions["tk-1"] = _watch(token_id="tk-1")
+        with _patched_db([]):
+            await svc.refresh()
+        assert svc._positions == {}
 
-    async def test_subscribes_to_each_condition_id(self) -> None:
+    async def test_db_error_keeps_existing_watch_list(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._positions["tk-1"] = _watch(token_id="tk-1")
+        with _patched_db_raising():
+            await svc.refresh()
+        assert "tk-1" in svc._positions  # unchanged
+
+    async def test_starts_ws_when_positions_appear(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        with _ws_cm():
+            with _patched_db([_row()]):
+                await svc.refresh()
+            assert svc._ws_task is not None and not svc._ws_task.done()
+            await svc._stop_ws_loop()
+        assert svc._ws_task is None
+
+    async def test_stops_ws_when_list_empties(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        with _ws_cm():
+            with _patched_db([_row()]):
+                await svc.refresh()
+            assert svc._ws_task is not None
+            with _patched_db([]):
+                await svc.refresh()
+            assert svc._ws_task is None
+
+    async def test_subscribes_new_condition_on_active_connection(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._ws = FakeWS()  # pretend an active WS connection
+        svc._positions["tk-old"] = _watch(token_id="tk-old", condition_id="cond-old")
         rows = [
-            _row(token_id="tk-1", condition_id="cond-A"),
-            _row(token_id="tk-2", condition_id="cond-B"),
+            _row(token_id="tk-abc", condition_id="cond-new"),
+            _row(token_id="tk-old", condition_id="cond-old"),
         ]
         with _patched_db(rows):
-            captured: list[FakeWS] = []
-            queue: list[list[str]] = [[]]
-            sent_messages: list[str] = []
+            await svc.refresh()
+        sent = [json.loads(m)["market"] for m in svc._ws.sent]
+        assert "cond-new" in sent  # newly added → subscribed
+        assert "cond-old" not in sent  # already present → not re-subscribed
 
-            def factory(*_a: Any, **_k: Any) -> FakeWS:
-                ws = FakeWS(queue.pop(0) if queue else [])
-                captured.append(ws)
-                original_send = ws.send
 
-                async def send_capture(msg: str) -> None:
-                    sent_messages.append(msg)
-                    await original_send(msg)
+# ---------------------------------------------------------------------------
+# Service: lifecycle (overridden start / stop)
+# ---------------------------------------------------------------------------
 
-                ws.send = send_capture  # type: ignore[method-assign]
-                return ws
 
-            with patch(
-                "weather_forecast.services.position_monitor.websockets.connect",
-                factory,
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig())
-                task = asyncio.create_task(svc._run())
-                await asyncio.sleep(0.05)
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+class TestLifecycle:
+    async def test_start_marks_running_and_refreshes(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        with _patched_db([]):
+            await svc.start()
+            assert svc.status == ServiceStatus.RUNNING
+            assert svc._positions == {}  # refresh ran (empty DB)
+            await svc.stop()
+        assert svc.status == ServiceStatus.STOPPED
 
-        assert len(sent_messages) == 2
-        cids = {json.loads(m)["market"] for m in sent_messages}
-        assert cids == {"cond-A", "cond-B"}
+    async def test_start_loads_positions_from_db(self) -> None:
+        with _patched_db([_row(token_id="tk-1")]), _ws_cm():
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            assert svc.status == ServiceStatus.RUNNING
+            assert "tk-1" in svc._positions
+            await svc.stop()
+        assert svc.status == ServiceStatus.STOPPED
+
+    async def test_stop_before_start_is_noop(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        await svc.stop()
+        assert svc.status == ServiceStatus.STOPPED
+
+    async def test_start_is_idempotent(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        with _patched_db([]):
+            await svc.start()
+            await svc.start()  # second start is a no-op
+            assert svc.status == ServiceStatus.RUNNING
+            await svc.stop()
+        assert svc.status == ServiceStatus.STOPPED
+
+    async def test_stop_is_idempotent(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        await svc.stop()
+        await svc.stop()
+        assert svc.status == ServiceStatus.STOPPED
+
+
+# ---------------------------------------------------------------------------
+# Service: reconnection
+# ---------------------------------------------------------------------------
+
+
+class TestReconnection:
+    async def test_reconnect_after_connection_closed(self) -> None:
+        """A ConnectionClosed from the first socket triggers a reconnect."""
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._positions["tk-1"] = _watch(token_id="tk-1")
+        connect_calls: list[int] = []
+
+        def factory(*_a: Any, **_k: Any) -> FakeWS:
+            connect_calls.append(len(connect_calls) + 1)
+
+            class _ConnClosed(FakeWS):
+                async def __anext__(self) -> str:  # type: ignore[override]
+                    raise ConnectionClosed(None, None)  # type: ignore[arg-type]
+
+            if connect_calls[-1] == 1:
+                return _ConnClosed([])
+            return FakeWS([])
+
+        with (
+            patch("weather_forecast.services.position_monitor.websockets.connect", factory),
+            patch("weather_forecast.services.position_monitor._INITIAL_BACKOFF_SECONDS", 0.01),
+        ):
+            svc._start_ws_loop()
+            for _ in range(50):
+                await asyncio.sleep(0.02)
+                if len(connect_calls) >= 2:
+                    break
+            assert len(connect_calls) >= 2
+            await svc._stop_ws_loop()
 
 
 # ---------------------------------------------------------------------------
@@ -554,15 +494,10 @@ class TestRunWithPositions:
 
 
 class TestHandleMessage:
-    """Message handling tests — these call ``_handle_message`` directly.
-
-    The tests are sync (no asyncio) because ``_handle_message`` is a sync
-    method.  The bus's ``emit()`` dispatches sync-handlers inline, so no
-    running event loop is needed for the mock handlers.
-    """
+    """Message handling tests — call ``_handle_message`` directly."""
 
     def _build(self) -> PositionMonitorService:
-        svc = PositionMonitorService(PriceMonitorConfig(price_target_delta=0.20))
+        svc = PositionMonitorService(PriceMonitorConfig())
         svc._positions["tk-abc"] = PositionWatch(
             token_id="tk-abc",
             condition_id="cond-1",
@@ -651,102 +586,3 @@ class TestHandleMessage:
         svc._bus.emit = bad_emit  # type: ignore[method-assign]
         svc._handle_message(json.dumps({"asset_id": "tk-abc", "price": "0.46"}))
         assert "tk-abc" not in svc._positions
-
-
-# ---------------------------------------------------------------------------
-# Service: reconnection
-# ---------------------------------------------------------------------------
-
-
-class TestReconnection:
-    async def test_reconnect_after_connection_closed(self) -> None:
-        """A ConnectionClosed from the first script triggers a reconnect."""
-        with _patched_db([_row()]):
-            connect_calls: list[int] = []
-            queue: list[list[str]] = [[], []]  # two empty scripts (just connect + exit)
-
-            def factory(*_a: Any, **_k: Any) -> FakeWS:
-                connect_calls.append(len(connect_calls) + 1)
-                # First call: raise ConnectionClosed on first message
-                if connect_calls[-1] == 1:
-
-                    class _ConnClosed(FakeWS):
-                        async def __anext__(self) -> str:  # type: ignore[override]
-                            from websockets.exceptions import ConnectionClosed
-
-                            raise ConnectionClosed(None, None)  # type: ignore[arg-type]
-
-                    return _ConnClosed([])
-                return FakeWS(queue.pop(0) if queue else [])
-
-            with (
-                patch(
-                    "weather_forecast.services.position_monitor.websockets.connect",
-                    factory,
-                ),
-                patch(
-                    "weather_forecast.services.position_monitor._INITIAL_BACKOFF_SECONDS",
-                    0.01,
-                ),
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig())
-                task = asyncio.create_task(svc._run())
-                # Wait for at least 2 connect attempts
-                for _ in range(50):
-                    await asyncio.sleep(0.02)
-                    if len(connect_calls) >= 2:
-                        break
-                assert len(connect_calls) >= 2
-                task.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
-
-
-# ---------------------------------------------------------------------------
-# Service: lifecycle via the base class's default start/stop
-# ---------------------------------------------------------------------------
-
-
-class TestLifecycle:
-    """Lifecycle tests for the always-on subscriber (T-052)."""
-
-    async def test_no_positions_stays_running_until_stopped(self) -> None:
-        with _patched_db([]):
-            svc = PositionMonitorService(PriceMonitorConfig())
-            await svc.start()
-            for _ in range(20):
-                if svc.status == ServiceStatus.RUNNING:
-                    break
-                await asyncio.sleep(0.01)
-            assert svc.status == ServiceStatus.RUNNING
-            assert svc._positions == {}
-            await svc.stop()
-        assert svc.status == ServiceStatus.STOPPED
-
-    async def test_with_positions_starts_ws_and_stops_cleanly(self) -> None:
-        with _patched_db([_row()]):
-            factory = make_fake_ws_factory([[]])
-            with (
-                patch(
-                    "weather_forecast.services.position_monitor.websockets.connect",
-                    factory,
-                ),
-                patch(
-                    "weather_forecast.services.position_monitor._INITIAL_BACKOFF_SECONDS",
-                    0.01,
-                ),
-            ):
-                svc = PositionMonitorService(PriceMonitorConfig())
-                await svc.start()
-                for _ in range(20):
-                    if svc.status == ServiceStatus.RUNNING:
-                        break
-                    await asyncio.sleep(0.01)
-                assert svc.status == ServiceStatus.RUNNING
-                await svc.stop()
-        assert svc.status == ServiceStatus.STOPPED
-
-    async def test_stop_before_start_is_noop(self) -> None:
-        svc = PositionMonitorService(PriceMonitorConfig())
-        await svc.stop()
-        assert svc.status == ServiceStatus.STOPPED

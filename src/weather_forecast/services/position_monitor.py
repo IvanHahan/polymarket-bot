@@ -5,29 +5,29 @@ WebSocket for the open positions, and emits a ``position_exit`` event
 via the :class:`EventBus` when a position's price moves by the configured
 delta.
 
-Lifecycle (T-052)
------------------
-The service is an **always-on subscriber**: ``_run`` subscribes to
-``position_opened`` and ``position_closed`` events on the bus, marks
-``RUNNING``, and blocks until cancelled. The WebSocket loop is a
-sub-task that only runs while the ``_positions`` dict is non-empty:
+Lifecycle (T-052 split)
+-----------------------
+This service owns **the WebSocket lifecycle and the watch list**, both
+driven by a single :meth:`PositionMonitorService.refresh` entry point:
 
-- **Startup:** ``_load_initial_positions`` queries the DB for any open
-  positions that predate the process; if any exist, it starts the WS
-  sub-task.
-- **Open event:** ``_on_position_opened`` adds the token to the watch
-  list; if the WS loop is not running, starts it. If the WS is already
-  connected, it subscribes the new ``condition_id`` on the open socket.
-- **Close event:** ``_on_position_closed`` removes the token from the
-  watch list; if the dict is now empty, stops the WS sub-task.
-- **Exit signal:** when ``_handle_message`` detects an exit, it emits
-  ``position_exit`` on the bus and removes the position from the watch
-  list immediately (prevents repeat signals). The trading service
-  consumes ``position_exit``, closes the position, and emits
-  ``position_closed`` — the monitor receives that as a backup cleanup.
-- **Shutdown:** the base class's ``stop()`` cancels the ``_run`` task;
-  the ``finally`` block unsubscribes from events and stops the WS
-  sub-task.
+- :meth:`start` (overridden) calls :meth:`refresh` once on startup
+  (so a restarted process picks up pre-existing open positions from the
+  DB) and marks ``RUNNING``. The WebSocket runs as a **sub-task** that
+  is only started when the watch list is non-empty; :meth:`stop` stops
+  that sub-task.
+- :meth:`refresh` reloads the open positions from the DB, rebuilds the
+  watch list, subscribes any newly-added ``condition_id`` on an active
+  connection, and gates the WS sub-task (starts it when the first
+  position appears, stops it when the list empties). A DB error is
+  caught and logged — the monitor keeps its existing watch list and
+  stays ``RUNNING``.
+- The companion :class:`~weather_forecast.services.position_watcher.PositionWatcher`
+  subscribes to ``position_opened`` / ``position_closed`` on the bus and
+  calls :meth:`refresh` on each — it knows nothing about the DB or the WS.
+- When a tick trips an exit, ``_handle_message`` emits ``position_exit``
+  on the bus and pops the position inline (prevents repeat signals); the
+  next ``refresh`` realigns the watch list with the DB.
+- **Shutdown:** :meth:`stop` cancels the WS sub-task and marks stopped.
 """
 
 from __future__ import annotations
@@ -47,8 +47,7 @@ from websockets.exceptions import ConnectionClosed
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.events import get_bus
 from weather_forecast.operator.service import _row_to_position_view
-from weather_forecast.services.service import Service
-from weather_forecast.services.trading_service import PositionClosedEvent, PositionOpenedEvent
+from weather_forecast.services.service import Service, ServiceStatus
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 class PriceMonitorConfig(BaseSettings):
     """Configuration for the WebSocket price monitor service.
+
+    The deltas are the fallback values used when (re)building the watch
+    list from the DB — the DB row carries no per-position exit config.
 
     Attributes:
         price_target_delta: The price improvement required to trigger
@@ -166,13 +168,6 @@ def _should_exit(position: PositionWatch, current_price: float) -> bool:
     For ``BUY_YES`` positions: exit if price has risen by at least
     ``target_delta``. For ``BUY_NO`` positions: exit if price has
     fallen by at least ``target_delta``.
-
-    Args:
-        position: The position being monitored.
-        current_price: The latest market price.
-
-    Returns:
-        True if the take-profit condition is met.
     """
     if position.direction == "BUY_YES":
         return current_price >= position.entry_price + position.target_delta
@@ -187,27 +182,12 @@ def _should_stop_loss(position: PositionWatch, current_price: float) -> bool:
     For ``BUY_YES`` positions: stop if price has fallen by at least
     ``stop_loss_delta``. For ``BUY_NO`` positions: stop if price has
     risen by at least ``stop_loss_delta``.
-
-    Args:
-        position: The position being monitored.
-        current_price: The latest market price.
-
-    Returns:
-        True if the stop-loss condition is met.
     """
     if position.direction == "BUY_YES":
         return current_price <= position.entry_price - position.stop_loss_delta
     if position.direction == "BUY_NO":
         return current_price >= position.entry_price + position.stop_loss_delta
     return False
-
-
-# ---------------------------------------------------------------------------
-# Event type constants
-# ---------------------------------------------------------------------------
-
-_EVENT_OPENED = "position_opened"
-_EVENT_CLOSED = "position_closed"
 
 
 # ---------------------------------------------------------------------------
@@ -218,16 +198,14 @@ _EVENT_CLOSED = "position_closed"
 class PositionMonitorService(Service):
     """WebSocket-based price monitor for open positions.
 
-    Lifecycle (always-on subscriber, T-052):
-
-    - ``_run`` subscribes to ``position_opened`` and ``position_closed``
-      on the :class:`EventBus`, marks ``RUNNING``, pre-populates the
-      watch list from the DB, and blocks until cancelled.
-    - The WebSocket loop runs as a sub-task that is started when the
-      first position arrives and stopped when the last one leaves.
-    - When an exit condition is detected, the monitor emits
-      ``position_exit`` on the bus for the ``TradingService`` to
-      consume, and removes the position from its watch list.
+    Always-on (registered with the
+    :class:`~weather_forecast.services.registry.ServiceRegistry`):
+    :meth:`start` refreshes the watch list from the DB and marks
+    ``RUNNING``; :meth:`stop` stops the WS sub-task. The WebSocket runs
+    as a sub-task gated by the watch list — :meth:`refresh` starts it
+    when the first position arrives and stops it when the list empties.
+    ``start`` / ``stop`` override the base class directly (the monitor
+    manages its own sub-task rather than a long-running ``_run``).
     """
 
     def __init__(self, config: PriceMonitorConfig) -> None:
@@ -235,121 +213,67 @@ class PositionMonitorService(Service):
         self._config = config
         self._positions: dict[str, PositionWatch] = {}
         self._bus = get_bus()
-        self._ws_task: asyncio.Task[None] | None = None
         self._ws: Any | None = None
-        self._gate = asyncio.Event()
+        self._ws_task: asyncio.Task[None] | None = None
 
-    async def _run(self) -> None:
-        """Subscribe, load initial positions, block until cancelled.
+    # ------------------------------------------------------------------
+    # Lifecycle (overrides the base class — see ADR-008)
+    # ------------------------------------------------------------------
 
-        The service stays RUNNING for the lifetime of the process.
-        The WS loop sub-task starts/stops based on the watch list.
+    async def start(self) -> None:
+        """Start the monitor: refresh the watch list, then mark running.
+
+        :meth:`refresh` loads open positions from the DB and starts the
+        WS sub-task if there is anything to watch. Overrides the base
+        class: the monitor manages its own WS sub-task rather than
+        owning a long-running ``_run`` task.
         """
-        self._bus.set_loop()
-        self._bus.on(_EVENT_OPENED, self._on_position_opened)
-        self._bus.on(_EVENT_CLOSED, self._on_position_closed)
-
+        if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
+            return
+        self._mark_starting()
+        await self.refresh()
         self._mark_running()
-        logger.info("PositionMonitor: subscribed and running")
+        logger.info("PositionMonitor: started")
 
-        await self._load_initial_positions()
+    async def stop(self) -> None:
+        """Stop the monitor: stop the WS sub-task and mark stopped."""
+        if self._status in (ServiceStatus.STOPPED, ServiceStatus.PAUSED):
+            return
+        await self._stop_ws_loop()
+        self._mark_stopped()
+        logger.info("PositionMonitor: stopped")
 
-        try:
-            await self._gate.wait()
-        finally:
-            self._bus.off(_EVENT_OPENED, self._on_position_opened)
-            self._bus.off(_EVENT_CLOSED, self._on_position_closed)
-            await self._stop_ws_loop()
-            logger.info("PositionMonitor: stopped")
+    async def _run(self) -> None:  # pragma: no cover
+        """Unused — :meth:`start` and :meth:`stop` are overridden directly."""
+        raise NotImplementedError
 
-    # ------------------------------------------------------------------
-    # Event handlers (called by the bus; each runs as a task)
-    # ------------------------------------------------------------------
+    async def refresh(self) -> None:
+        """Reload open positions from the DB and gate the WS sub-task.
 
-    async def _on_position_opened(self, payload: Any) -> None:
-        """Add a newly opened position to the watch list.
-
-        If the WS loop is not running, starts it. If it is running,
-        subscribes the new ``condition_id`` on the open connection.
+        Rebuilds ``_positions`` from the current DB state (the single
+        source of truth), subscribes any newly-added ``condition_id`` on
+        an active connection, and starts / stops the WS sub-task so the
+        socket only runs while there is something to watch. A DB error
+        is caught and logged — the existing watch list is kept and the
+        service stays ``RUNNING``.
         """
         try:
-            event = PositionOpenedEvent(**payload)
-        except Exception as exc:
-            logger.warning("PositionMonitor: invalid position_opened: %s", exc)
+            conn = await async_connection.get_async_connection()
+            try:
+                rows = await queries_async.get_open_positions_with_metadata(conn)
+            finally:
+                await conn.close()
+        except Exception:
+            logger.exception("PositionMonitor: refresh failed; keeping current watch list")
             return
 
-        if event.token_id in self._positions:
-            return
-
-        self._positions[event.token_id] = PositionWatch(
-            token_id=event.token_id,
-            condition_id=event.condition_id,
-            position_id=event.position_id,
-            entry_price=event.entry_price,
-            size=event.size,
-            direction=event.direction,
-            target_delta=event.target_delta,
-            stop_loss_delta=event.stop_loss_delta,
-        )
-
-        logger.info(
-            "PositionMonitor: added token=%s (%d watching)",
-            event.token_id[:8],
-            len(self._positions),
-        )
-
-        if self._ws_task is None or self._ws_task.done():
-            self._start_ws_loop()
-        else:
-            await self._subscribe_condition(event.condition_id)
-
-    async def _on_position_closed(self, payload: Any) -> None:
-        """Remove a closed position from the watch list.
-
-        If the watch list is now empty, stops the WS loop.
-        """
-        try:
-            event = PositionClosedEvent(**payload)
-        except Exception as exc:
-            logger.warning("PositionMonitor: invalid position_closed: %s", exc)
-            return
-
-        removed = self._positions.pop(event.token_id, None)
-        if removed is None:
-            if not self._positions:
-                await self._stop_ws_loop()
-            return
-
-        logger.info(
-            "PositionMonitor: removed token=%s (%d remaining)",
-            event.token_id[:8],
-            len(self._positions),
-        )
-
-        if not self._positions:
-            await self._stop_ws_loop()
-
-    # ------------------------------------------------------------------
-    # Initial load
-    # ------------------------------------------------------------------
-
-    async def _load_initial_positions(self) -> None:
-        """Query the DB for pre-existing open positions and seed the watch list.
-
-        Starts the WS sub-task if any positions are found.
-        """
-        conn = await async_connection.get_async_connection()
-        try:
-            rows = await queries_async.get_open_positions_with_metadata(conn)
-        finally:
-            await conn.close()
-
-        if not rows:
-            return
-
+        new_positions: dict[str, PositionWatch] = {}
         for row in rows:
             view = _row_to_position_view(row)
-            self._positions[view.token_id] = PositionWatch(
+            # Subscribe a newly-added condition on an already-connected socket.
+            if view.token_id not in self._positions and self._ws is not None:
+                await self._subscribe_condition(view.condition_id)
+            new_positions[view.token_id] = PositionWatch(
                 token_id=view.token_id,
                 condition_id=view.condition_id,
                 position_id=view.id,
@@ -360,22 +284,29 @@ class PositionMonitorService(Service):
                 stop_loss_delta=self._config.stop_loss_delta,
             )
 
-        logger.info(
-            "PositionMonitor: loaded %d initial open position(s)",
-            len(self._positions),
-        )
+        self._positions = new_positions
 
-        self._start_ws_loop()
+        if self._positions and (self._ws_task is None or self._ws_task.done()):
+            self._start_ws_loop()
+        elif not self._positions and self._ws_task is not None and not self._ws_task.done():
+            await self._stop_ws_loop()
+
+        logger.info("PositionMonitor: refresh -> %d position(s)", len(self._positions))
+
+    @property
+    def has_positions(self) -> bool:
+        """Whether the watch list is non-empty."""
+        return bool(self._positions)
 
     # ------------------------------------------------------------------
-    # WS loop management
+    # WS sub-task management
     # ------------------------------------------------------------------
 
     def _start_ws_loop(self) -> None:
         """Start the WS sub-task if not already running."""
         if self._ws_task is not None and not self._ws_task.done():
             return
-        self._ws_task = asyncio.create_task(self._ws_loop(), name="position_monitor_ws")
+        self._ws_task = asyncio.create_task(self._ws_loop(), name="price_monitor_ws")
 
     async def _stop_ws_loop(self) -> None:
         """Cancel and await the WS sub-task."""
@@ -400,11 +331,11 @@ class PositionMonitorService(Service):
                 )
 
     async def _ws_loop(self) -> None:
-        """Connect, subscribe, listen; reconnect with exponential backoff.
+        """Connect, subscribe the watch list, listen; reconnect with backoff.
 
-        The loop runs as a sub-task that is started/stopped based on the
-        watch list. Cancellation (via ``_stop_ws_loop``) propagates at
-        the next ``await`` point.
+        The loop runs as a sub-task that is started / stopped by
+        :meth:`refresh`. Cancellation (via :meth:`_stop_ws_loop`)
+        propagates at the next ``await`` point.
         """
         backoff = _INITIAL_BACKOFF_SECONDS
 
@@ -447,10 +378,10 @@ class PositionMonitorService(Service):
         """Parse a WebSocket message and check exit conditions.
 
         When an exit is detected, emits ``position_exit`` on the bus
-        and removes the position from the watch list. The ``TradingService``
-        consumes ``position_exit``, closes the position, and emits
-        ``position_closed`` — which this service receives as a backup
-        cleanup (the inline pop prevents repeat signals for the same tick).
+        and removes the position from the watch list. The
+        ``TradingService`` consumes ``position_exit``, closes the
+        position, and emits ``position_closed`` — the watcher forwards
+        it to :meth:`refresh`, which realigns the watch list with the DB.
         """
         if isinstance(message, bytes):
             try:
@@ -511,12 +442,7 @@ class PositionMonitorService(Service):
         self._positions.pop(token_id, None)
 
     def _on_exit(self, signal: ExitSignal) -> None:
-        """Emit ``position_exit`` on the bus for the ``TradingService``.
-
-        The trading service will close the position and emit
-        ``position_closed``, which this service subscribes to as a
-        backup cleanup.
-        """
+        """Emit ``position_exit`` on the bus for the ``TradingService``."""
         self._bus.emit(
             "position_exit",
             {
@@ -529,9 +455,9 @@ class PositionMonitorService(Service):
 
 __all__ = [
     "ExitSignal",
+    "PositionMonitorService",
     "PositionWatch",
     "PriceMonitorConfig",
-    "PositionMonitorService",
     "_should_exit",
     "_should_stop_loss",
 ]

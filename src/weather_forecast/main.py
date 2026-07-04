@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 from weather_forecast.config import get_settings
 from weather_forecast.jobs.scheduler import start_scheduler
 from weather_forecast.services import ServiceRegistry
-from weather_forecast.services.position_monitor import PriceMonitorConfig
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -37,15 +36,24 @@ def _build_services(settings: Settings) -> ServiceRegistry:
       ``position_close_request`` on the bus, and emits
       ``position_opened`` / ``position_closed`` after each DB commit.
     - The Telegram operator bot (always enabled when configured).
-    - The WebSocket position monitor — always-on subscriber. It
-      subscribes to ``position_opened`` / ``position_closed`` events
-      and only runs the WS loop while there are positions to watch.
+    - The ``PositionMonitorService`` — always-on WebSocket price monitor.
+      ``_run`` refreshes the watch list from the DB on startup and blocks;
+      the WS runs as a sub-task only while there are positions to watch.
+    - The ``PositionWatcher`` — always-on event-bus subscriber that calls
+      ``PositionMonitorService.refresh()`` on ``position_opened`` /
+      ``position_closed`` events. Registered after the monitor so the
+      monitor has refreshed before events start flowing.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
-    starts first, last registered stops first. The monitor is registered
-    after the bot so the monitor's network loop stops first on shutdown.
+    starts first, last registered stops first. The watcher is registered
+    after the monitor so the monitor's WS sub-task stops first on
+    shutdown.
     """
-    from weather_forecast.services.position_monitor import PositionMonitorService
+    from weather_forecast.services.position_monitor import (
+        PositionMonitorService,
+        PriceMonitorConfig,
+    )
+    from weather_forecast.services.position_watcher import PositionWatcher
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.services.trading_service import TradingService, TradingServiceConfig
     from weather_forecast.trader.clob import ClobClientWrapper
@@ -66,7 +74,9 @@ def _build_services(settings: Settings) -> ServiceRegistry:
         price_target_delta=settings.exit_.price_target_delta,
         stop_loss_delta=settings.exit_.stop_loss_delta,
     )
-    services.register(PositionMonitorService(price_monitor_config))
+    monitor = PositionMonitorService(price_monitor_config)
+    services.register(monitor)
+    services.register(PositionWatcher(monitor))
     return services
 
 
