@@ -18,6 +18,7 @@ from weather_forecast.services.position_monitor import (
     PositionWatch,
     PriceMonitorConfig,
     _should_exit,
+    _should_stop_loss,
 )
 
 # ---------------------------------------------------------------------------
@@ -216,6 +217,60 @@ class TestShouldExit:
         assert _should_exit(pos, 0.01) is False
 
 
+class TestShouldStopLoss:
+    """Tests for _should_stop_loss helper."""
+
+    def test_buy_yes_stop_when_price_falls(self) -> None:
+        pos = PositionWatch(
+            token_id="tk-1",
+            condition_id="c",
+            entry_price=0.50,
+            size=1.0,
+            direction="BUY_YES",
+            stop_loss_delta=0.20,
+        )
+        assert _should_stop_loss(pos, 0.30) is True
+        assert _should_stop_loss(pos, 0.29) is True
+        assert _should_stop_loss(pos, 0.31) is False
+        assert _should_stop_loss(pos, 0.50) is False
+
+    def test_buy_no_stop_when_price_rises(self) -> None:
+        pos = PositionWatch(
+            token_id="tk-1",
+            condition_id="c",
+            entry_price=0.50,
+            size=1.0,
+            direction="BUY_NO",
+            stop_loss_delta=0.20,
+        )
+        assert _should_stop_loss(pos, 0.70) is True
+        assert _should_stop_loss(pos, 0.71) is True
+        assert _should_stop_loss(pos, 0.69) is False
+        assert _should_stop_loss(pos, 0.50) is False
+
+    def test_default_stop_loss_delta(self) -> None:
+        pos = PositionWatch(
+            token_id="tk-1",
+            condition_id="c",
+            entry_price=0.50,
+            size=1.0,
+            direction="BUY_YES",
+        )
+        assert pos.stop_loss_delta == 0.20
+        assert _should_stop_loss(pos, 0.30) is True
+
+    def test_unknown_direction_never_stops(self) -> None:
+        pos = PositionWatch(
+            token_id="tk-1",
+            condition_id="c",
+            entry_price=0.50,
+            size=1.0,
+            direction="BUY_WHATEVER",  # type: ignore[arg-type]
+        )
+        assert _should_stop_loss(pos, 0.01) is False
+        assert _should_stop_loss(pos, 0.99) is False
+
+
 # ---------------------------------------------------------------------------
 # PositionWatch + ExitSignal
 # ---------------------------------------------------------------------------
@@ -247,6 +302,31 @@ class TestPositionWatch:
             == 0.42
         )
 
+    def test_default_stop_loss_delta(self) -> None:
+        assert (
+            PositionWatch(
+                token_id="t",
+                condition_id="c",
+                entry_price=0.5,
+                size=1.0,
+                direction="BUY_YES",
+            ).stop_loss_delta
+            == 0.20
+        )
+
+    def test_explicit_stop_loss_delta(self) -> None:
+        assert (
+            PositionWatch(
+                token_id="t",
+                condition_id="c",
+                entry_price=0.5,
+                size=1.0,
+                direction="BUY_YES",
+                stop_loss_delta=0.15,
+            ).stop_loss_delta
+            == 0.15
+        )
+
 
 # ---------------------------------------------------------------------------
 # Service: construction
@@ -272,6 +352,15 @@ class TestServiceConstruction:
                 PriceMonitorConfig(price_target_delta=0.42)
             )._config.price_target_delta
             == 0.42
+        )
+
+    def test_default_stop_loss_delta(self) -> None:
+        assert PositionMonitorService(PriceMonitorConfig())._config.stop_loss_delta == 0.20
+
+    def test_custom_stop_loss_delta(self) -> None:
+        assert (
+            PositionMonitorService(PriceMonitorConfig(stop_loss_delta=0.15))._config.stop_loss_delta
+            == 0.15
         )
 
 
@@ -373,6 +462,21 @@ class TestRunWithPositions:
                 with pytest.raises(asyncio.CancelledError):
                     await task
 
+    async def test_uses_stop_loss_delta(self) -> None:
+        with _patched_db([_row()]):
+            factory = make_fake_ws_factory([[]])
+            with patch(
+                "weather_forecast.services.position_monitor.websockets.connect",
+                factory,
+            ):
+                svc = PositionMonitorService(PriceMonitorConfig(stop_loss_delta=0.15))
+                task = asyncio.create_task(svc._run())
+                await asyncio.sleep(0.05)
+                assert svc._positions["tk-abc"].stop_loss_delta == 0.15
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
     async def test_subscribes_to_each_condition_id(self) -> None:
         rows = [
             _row(token_id="tk-1", condition_id="cond-A"),
@@ -440,6 +544,20 @@ class TestHandleMessage:
         assert signals[0].entry_price == 0.25
         assert signals[0].current_price == 0.46
         assert signals[0].direction == "BUY_YES"
+        assert signals[0].reason == "take_profit"
+        assert "tk-abc" not in svc._positions
+
+    def test_emits_stop_loss_signal_and_removes_position(self) -> None:
+        from weather_forecast.services.position_monitor import ExitSignal
+
+        signals: list[ExitSignal] = []
+        svc = self._build()
+        svc._on_exit = signals.append  # type: ignore[method-assign]
+        svc._handle_message(json.dumps({"asset_id": "tk-abc", "price": "0.04"}))
+        assert len(signals) == 1
+        assert signals[0].token_id == "tk-abc"
+        assert signals[0].reason == "stop_loss"
+        assert signals[0].current_price == 0.04
         assert "tk-abc" not in svc._positions
 
     def test_ignores_unknown_token(self) -> None:

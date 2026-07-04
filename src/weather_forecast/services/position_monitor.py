@@ -71,13 +71,16 @@ class PriceMonitorConfig(BaseSettings):
 
     Attributes:
         price_target_delta: The price improvement required to trigger
-            an exit signal (default 0.20, matching
+            a take-profit exit signal (default 0.20, matching
             ``Settings.exit_.price_target_delta``).
+        stop_loss_delta: The adverse price move that triggers
+            a stop-loss exit signal (default 0.20).
     """
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="PRICE_MONITOR__")
 
     price_target_delta: float = Field(default=0.20, ge=0.0, le=1.0)
+    stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
 
 
 # Polymarket CLOB WebSocket endpoint
@@ -98,16 +101,17 @@ _SUBSCRIBE_TEMPLATE = {"type": "subscribe", "channel": "live_activity", "market"
 
 
 class ExitSignal:
-    """An exit signal emitted when a price target is hit.
+    """An exit signal emitted when a price target or stop loss is hit.
 
     Attributes:
         token_id: The Polymarket token ID.
         condition_id: The market condition ID.
         entry_price: The price at which the position was entered.
         current_price: The current market price.
-        target_delta: The price improvement that triggered the signal.
+        target_delta: The price move that triggered the signal.
         direction: ``"BUY_YES"`` or ``"BUY_NO"`` — the side of the
             original trade.
+        reason: ``"take_profit"`` or ``"stop_loss"``.
     """
 
     def __init__(
@@ -118,6 +122,7 @@ class ExitSignal:
         current_price: float,
         target_delta: float,
         direction: str,
+        reason: str,
     ) -> None:
         self.token_id = token_id
         self.condition_id = condition_id
@@ -125,6 +130,7 @@ class ExitSignal:
         self.current_price = current_price
         self.target_delta = target_delta
         self.direction = direction
+        self.reason = reason
 
 
 @dataclass
@@ -137,8 +143,10 @@ class PositionWatch:
         entry_price: Price at which the position was opened.
         size: Position size in shares.
         direction: ``"BUY_YES"`` or ``"BUY_NO"``.
-        target_delta: Price improvement required to trigger exit
-            (default 0.20, matching ``Settings.exit_.price_target_delta``).
+        target_delta: Price improvement required to trigger a
+            take-profit exit (default 0.20).
+        stop_loss_delta: Adverse price move that triggers a
+            stop-loss exit (default 0.20).
     """
 
     token_id: str
@@ -147,10 +155,11 @@ class PositionWatch:
     size: float
     direction: str
     target_delta: float = 0.20
+    stop_loss_delta: float = 0.20
 
 
 def _should_exit(position: PositionWatch, current_price: float) -> bool:
-    """Check whether the current price warrants an exit signal.
+    """Check whether the current price warrants a take-profit signal.
 
     For ``BUY_YES`` positions: exit if price has risen by at least
     ``target_delta``. For ``BUY_NO`` positions: exit if price has
@@ -161,12 +170,33 @@ def _should_exit(position: PositionWatch, current_price: float) -> bool:
         current_price: The latest market price.
 
     Returns:
-        True if the exit condition is met.
+        True if the take-profit condition is met.
     """
     if position.direction == "BUY_YES":
         return current_price >= position.entry_price + position.target_delta
     if position.direction == "BUY_NO":
         return current_price <= position.entry_price - position.target_delta
+    return False
+
+
+def _should_stop_loss(position: PositionWatch, current_price: float) -> bool:
+    """Check whether the current price warrants a stop-loss signal.
+
+    For ``BUY_YES`` positions: stop if price has fallen by at least
+    ``stop_loss_delta``. For ``BUY_NO`` positions: stop if price has
+    risen by at least ``stop_loss_delta``.
+
+    Args:
+        position: The position being monitored.
+        current_price: The latest market price.
+
+    Returns:
+        True if the stop-loss condition is met.
+    """
+    if position.direction == "BUY_YES":
+        return current_price <= position.entry_price - position.stop_loss_delta
+    if position.direction == "BUY_NO":
+        return current_price >= position.entry_price + position.stop_loss_delta
     return False
 
 
@@ -232,6 +262,7 @@ class PositionMonitorService(Service):
                 size=view.size,
                 direction="BUY_YES" if view.side == "BUY" else "BUY_NO",
                 target_delta=self._config.price_target_delta,
+                stop_loss_delta=self._config.stop_loss_delta,
             )
 
         self._mark_running()
@@ -308,7 +339,16 @@ class PositionMonitorService(Service):
             return
 
         position = self._positions.get(token_id)
-        if position is None or not _should_exit(position, current_price):
+        if position is None:
+            return
+
+        if _should_exit(position, current_price):
+            reason = "take_profit"
+            delta = position.target_delta
+        elif _should_stop_loss(position, current_price):
+            reason = "stop_loss"
+            delta = position.stop_loss_delta
+        else:
             return
 
         signal = ExitSignal(
@@ -316,15 +356,17 @@ class PositionMonitorService(Service):
             condition_id=position.condition_id,
             entry_price=position.entry_price,
             current_price=current_price,
-            target_delta=position.target_delta,
+            target_delta=delta,
             direction=position.direction,
+            reason=reason,
         )
         logger.info(
-            "PriceMonitor: exit signal token=%s entry=%.4f current=%.4f delta=%.4f direction=%s",
+            "PriceMonitor: %s signal token=%s entry=%.4f current=%.4f delta=%.4f direction=%s",
+            reason,
             position.token_id[:8],
             position.entry_price,
             current_price,
-            position.target_delta,
+            delta,
             position.direction,
         )
         try:
@@ -348,4 +390,6 @@ __all__ = [
     "PositionWatch",
     "PriceMonitorConfig",
     "PositionMonitorService",
+    "_should_exit",
+    "_should_stop_loss",
 ]
