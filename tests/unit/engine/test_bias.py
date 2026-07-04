@@ -11,9 +11,9 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
+from weather_forecast.db.connection import get_connection
 from weather_forecast.engine.bias import (
     BiasFactor,
-    MIN_OVERLAP_DAYS,
     apply_bias,
     compute_bias,
     compute_bias_for_ensemble,
@@ -23,9 +23,7 @@ from weather_forecast.engine.bias import (
     recalculate_bias_for_city,
     store_bias_factor,
 )
-from weather_forecast.db.connection import get_connection
 from weather_forecast.models.forecast import Forecast, StationData
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -130,9 +128,7 @@ class TestComputeBias:
         assert factor.model_name == "ecmwf"
         assert factor.std == pytest.approx(0.0, abs=0.001)
 
-    def test_insufficient_data_fallback_to_zero(
-        self, short_station_data, short_forecast
-    ):
+    def test_insufficient_data_fallback_to_zero(self, short_station_data, short_forecast):
         """When overlap < MIN_OVERLAP_DAYS, bias falls back to 0.0."""
         factor = compute_bias(short_station_data, short_forecast)
 
@@ -299,9 +295,7 @@ class TestComputeBiasForEnsemble:
             dates=dates,
         )
 
-        factors = compute_bias_for_ensemble(
-            station, [forecast1, forecast2]
-        )
+        factors = compute_bias_for_ensemble(station, [forecast1, forecast2])
 
         assert len(factors) == 2
         ecmwf = next(f for f in factors if f.model_name == "ecmwf")
@@ -329,9 +323,7 @@ class TestComputeBiasForEnsemble:
             dates=["2025-12-01"],  # No overlap
         )
 
-        factors = compute_bias_for_ensemble(
-            sample_station_data, [forecast_good, forecast_bad]
-        )
+        factors = compute_bias_for_ensemble(sample_station_data, [forecast_good, forecast_bad])
 
         assert len(factors) == 1
         assert factors[0].model_name == "ecmwf"

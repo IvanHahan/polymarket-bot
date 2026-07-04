@@ -8,7 +8,6 @@ import pytest
 
 from weather_forecast.services import Service, ServiceRegistry, ServiceSnapshot, ServiceStatus
 
-
 # ----------------------------------------------------------------------
 # Test doubles
 # ----------------------------------------------------------------------

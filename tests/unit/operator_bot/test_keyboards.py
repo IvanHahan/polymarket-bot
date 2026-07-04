@@ -12,6 +12,7 @@ import os
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
+from weather_forecast.jobs import JobSnapshot  # noqa: E402
 from weather_forecast.operator.models import PositionView  # noqa: E402
 from weather_forecast.operator_bot.callbacks import (  # noqa: E402
     ConfirmCallback,
@@ -26,7 +27,6 @@ from weather_forecast.operator_bot.keyboards import (  # noqa: E402
     scheduler_keyboard,
     status_menu_keyboard,
 )
-from weather_forecast.jobs import JobSnapshot  # noqa: E402
 
 
 def _make_view(pid: int, *, market_question: str | None = None, cond: str = "c1") -> PositionView:

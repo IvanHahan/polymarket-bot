@@ -11,14 +11,15 @@ import pytest
 
 from weather_forecast.trader.sizing import (
     DailyExposureTracker,
-    PositionSize,
     compute_kelly_fraction,
     size_position,
     size_position_with_exposure,
 )
 
 
-def _mock_settings(kelly_fraction: float = 0.25, max_position: float = 5.0, max_daily: float = 50.0):
+def _mock_settings(
+    kelly_fraction: float = 0.25, max_position: float = 5.0, max_daily: float = 50.0
+):
     """Return a minimal mock settings object."""
     return SimpleNamespace(
         trading=SimpleNamespace(
@@ -86,12 +87,8 @@ class TestComputeKellyFraction:
             lambda: _mock_settings(kelly_fraction=0.25),
         )
 
-        half = compute_kelly_fraction(
-            forecast_prob=0.60, market_price=0.40, fraction=0.50
-        )
-        quarter = compute_kelly_fraction(
-            forecast_prob=0.60, market_price=0.40, fraction=0.25
-        )
+        half = compute_kelly_fraction(forecast_prob=0.60, market_price=0.40, fraction=0.50)
+        quarter = compute_kelly_fraction(forecast_prob=0.60, market_price=0.40, fraction=0.25)
 
         assert half == pytest.approx(quarter * 2, abs=0.001)
 
@@ -103,9 +100,7 @@ class TestComputeKellyFraction:
             lambda: _mock_settings(kelly_fraction=0.25),
         )
 
-        result = compute_kelly_fraction(
-            forecast_prob=0.60, market_price=0.40, fraction=1.0
-        )
+        result = compute_kelly_fraction(forecast_prob=0.60, market_price=0.40, fraction=1.0)
 
         assert result > 0
 

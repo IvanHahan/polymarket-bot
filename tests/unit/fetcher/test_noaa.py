@@ -216,7 +216,10 @@ class TestFetchNOAA:
     """Tests for ``_fetch_noaa`` with mocked HTTP responses."""
 
     def test_success_list_response(
-        self, station_id: str, date_range: tuple[date, date], sample_noaa_records: list[dict[str, Any]]
+        self,
+        station_id: str,
+        date_range: tuple[date, date],
+        sample_noaa_records: list[dict[str, Any]],
     ) -> None:
         """A plain JSON list response is returned as records."""
         start, end = date_range
@@ -232,7 +235,10 @@ class TestFetchNOAA:
         mock_client.get.assert_called_once()
 
     def test_success_dict_with_results(
-        self, station_id: str, date_range: tuple[date, date], sample_noaa_records: list[dict[str, Any]]
+        self,
+        station_id: str,
+        date_range: tuple[date, date],
+        sample_noaa_records: list[dict[str, Any]],
     ) -> None:
         """A dict with ``results`` key unwraps the inner list."""
         start, end = date_range
@@ -708,9 +714,7 @@ class TestFetchStationDataAsync:
         """Async fetch returns correct ``StationData``."""
         start, end = date_range
 
-        with patch(
-            "weather_forecast.fetcher.noaa.httpx.AsyncClient"
-        ) as mock_async_client_cls:
+        with patch("weather_forecast.fetcher.noaa.httpx.AsyncClient") as mock_async_client_cls:
             mock_response = MagicMock()
             mock_response.status_code = 200
             mock_response.json.return_value = sample_noaa_records
@@ -749,9 +753,7 @@ class TestFetchStationDataAsync:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(sample_noaa_records))
 
-        with patch(
-            "weather_forecast.fetcher.noaa.httpx.AsyncClient"
-        ) as mock_async_client_cls:
+        with patch("weather_forecast.fetcher.noaa.httpx.AsyncClient") as mock_async_client_cls:
             result = await fetch_station_data_async(
                 station_id,
                 station_name,
@@ -775,9 +777,7 @@ class TestFetchStationDataAsync:
         """Async HTTP errors are surfaced as ``NOAARequestError``."""
         start, end = date_range
 
-        with patch(
-            "weather_forecast.fetcher.noaa.httpx.AsyncClient"
-        ) as mock_async_client_cls:
+        with patch("weather_forecast.fetcher.noaa.httpx.AsyncClient") as mock_async_client_cls:
             mock_response = MagicMock()
             mock_response.status_code = 404
             mock_response.text = "Not Found"
@@ -798,9 +798,7 @@ class TestFetchStationDataAsync:
                 )
 
     @pytest.mark.asyncio
-    async def test_invalid_date_range_raises(
-        self, station_id: str, station_name: str
-    ) -> None:
+    async def test_invalid_date_range_raises(self, station_id: str, station_name: str) -> None:
         """`end` before `start` raises `ValueError` in async path."""
         with pytest.raises(ValueError, match="must not be before"):
             await fetch_station_data_async(

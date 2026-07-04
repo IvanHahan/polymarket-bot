@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 import pytest
+
 from weather_forecast.models.market import MarketList
 from weather_forecast.pipeline import (
     PipelineContext,

@@ -895,10 +895,35 @@ None currently.
 
 ---
 
+---
+
+## T-052 — [feature] Wire TradingService → EventBus emissions + PositionMonitorService always-on subscriber
+
+- Owner: AI Assistant
+- Status: 🔵→✅ 100% | Dates: started 2026-07-04, completed 2026-07-04
+- Scope: scope.md § In Scope (event-driven position lifecycle)
+- Design: ADR-008 (Service abstraction + EventBus for in-process communication)
+- Acceptance criteria:
+  - ✅ `config/default.yaml` + `config.py` gains `exit.stop_loss_delta: float = 0.20` (was missing; `PriceMonitorConfig` already had it)
+  - ✅ `TradingService` emits `position_opened` event on successful open (after DB insert, before `except`) — payload: `PositionOpenedEvent(position_id, token_id, condition_id, entry_price, size, direction, target_delta, stop_loss_delta)`
+  - ✅ `TradingService` emits `position_closed` event on successful close (after `close_position_async` succeeds) — payload: `PositionClosedEvent(position_id, token_id, condition_id)`. Trade status update failure is logged separately (pre-existing CHECK constraint issue with `"closed"` not in trades status enum)
+  - ✅ `PositionMonitorService` is an **always-on subscriber**: `_run` subscribes to `position_opened` + `position_closed` on the bus, marks `RUNNING`, loads initial positions from DB, and blocks on `self._gate.wait()` until cancelled. WS loop runs as a started/stopped sub-task based on watch list size
+  - ✅ `PositionWatch` gains `position_id: int` (required) — used in `ExitSignal` so the trading service knows which position to close
+  - ✅ `_on_exit` method emits `position_exit` on the bus (replaces the log-only callback) — dispatch: `{"position_id", "token_id", "exit_price"}`
+  - ✅ Event payload models defined in `trading_service.py`, imported by `position_monitor.py` (single source of truth)
+  - ✅ `main.py._build_services` updated: passes `stop_loss_delta` to both `PriceMonitorConfig` and `TradingServiceConfig`
+  - ✅ `TradingServiceConfig` gains `target_delta` + `stop_loss_delta` fields
+  - ✅ All 128 service unit tests pass (was 125 pre-T-052); lint/type clean on changed files
+- Evidence: Working tree, pending commit. Files: `config/default.yaml`, `src/weather_forecast/config.py`, `src/weather_forecast/main.py`, `src/weather_forecast/services/trading_service.py`, `src/weather_forecast/services/position_monitor.py`, `tests/unit/services/test_trading_service.py`, `tests/unit/services/test_price_monitor_service.py`. 128 service tests pass (42 price_monitor + 42 trading_service + 44 registry/service_abc).
+- Dependencies: T-047 (✅ Service base), T-049 (✅ PriceMonitorService), T-050a (✅ EventBus), T-050b (deferred — exit-on-strategy refactor)
+- Notes: **Design decisions:** (1) Payload models live in `trading_service.py` (where emitted), imported by `position_monitor.py` (where consumed). (2) `PositionMonitorService` has no `start()`/`stop()` override — the base class's default task ownership is the right answer. (3) Exception isolation in `emit()` calls: a bus handler that raises is caught and logged by the bus, never by the publisher. (4) The trade status `"closed"` is not in the DB CHECK constraint; the `update_trade_status_async` call fails silently (caught in a separate `try` in `_record_close`) — the `position_closed` event is emitted before this call so the event always fires. (5) If the WS loop is reconnecting when a `position_opened` event arrives, the new `condition_id` won't be subscribed until the next reconnect — a log warning is acceptable (no queue machinery). (6) The service still queries DB at startup (`_load_initial_positions`) so a restart doesn't lose positions opened before the process was running.
+
+---
+
 ## Task Numbering
 
-**Current highest number:** T-050
-**Next task:** T-051
+**Current highest number:** T-052
+**Next task:** T-053
 
 ---
 

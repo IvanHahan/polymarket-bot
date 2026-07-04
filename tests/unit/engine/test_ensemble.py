@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from weather_forecast.engine.ensemble import EnsembleResult, compute_ensemble
@@ -170,6 +169,7 @@ class TestComputeEnsemble:
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
 
         from pydantic import ValidationError
+
         with pytest.raises(ValidationError, match="at least one model"):
             EnsembleForecast(
                 city="London",

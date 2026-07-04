@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from weather_forecast.fetcher.gamma import GAMMA_API_BASE, GammaAPIError, GammaClient
+from weather_forecast.fetcher.gamma import GAMMA_API_BASE, GammaClient
 from weather_forecast.models.market import Market, MarketList
 
 from .conftest import skip_if_unreachable

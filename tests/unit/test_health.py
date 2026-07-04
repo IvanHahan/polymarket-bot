@@ -15,8 +15,6 @@ import httpx
 import pytest
 
 from weather_forecast.health import (
-    CRITICAL_CHECKS,
-    CLOB_API_URL,
     OPEN_METEO_URL,
     CheckResult,
     HealthReport,
@@ -26,7 +24,6 @@ from weather_forecast.health import (
     check_wallet_key,
     run_all_checks,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers

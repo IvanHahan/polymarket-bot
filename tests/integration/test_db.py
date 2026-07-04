@@ -64,9 +64,7 @@ def test_schema_tables_exist() -> None:
     """All tables from the initial migration should be present."""
     conn = get_connection(":memory:")
 
-    cursor = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-    )
+    cursor = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
     tables = {row["name"] for row in cursor.fetchall()}
 
     for table in _EXPECTED_TABLES:
@@ -80,9 +78,7 @@ def test_schema_indexes_exist() -> None:
     """All indexes from the initial migration should be present."""
     conn = get_connection(":memory:")
 
-    cursor = conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name"
-    )
+    cursor = conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
     indexes = {row["name"] for row in cursor.fetchall()}
 
     for index in _EXPECTED_INDEXES:

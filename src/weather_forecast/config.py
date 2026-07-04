@@ -139,6 +139,7 @@ class ExitConfig(BaseModel):
     """Exit rules sub-config."""
 
     price_target_delta: float = Field(ge=0.0, le=1.0, default=0.20)
+    stop_loss_delta: float = Field(ge=0.0, le=1.0, default=0.20)
     hold_to_resolution: bool = True
 
 

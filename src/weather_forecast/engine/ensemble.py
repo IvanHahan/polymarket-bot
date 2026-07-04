@@ -34,7 +34,7 @@ class EnsembleResult(BaseModel):
 def compute_ensemble(
     ensemble_forecast: EnsembleForecast,
     target_date: str | None = None,
-    settings = None,
+    settings=None,
 ) -> EnsembleResult:
     """Compute weighted ensemble statistics from multiple model forecasts.
 
@@ -84,12 +84,7 @@ def compute_ensemble(
         settings = get_settings()
     weights_config = settings.models.weights
 
-    weights = np.array(
-        [
-            weights_config.get(name, 1.0)
-            for name in model_names
-        ]
-    )
+    weights = np.array([weights_config.get(name, 1.0) for name in model_names])
     weights = weights / weights.sum()
 
     temps_array = np.array(temps)

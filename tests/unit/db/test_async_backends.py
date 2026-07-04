@@ -69,13 +69,9 @@ class TestAsyncConnectionFacade:
         ) as mock_pg_connect:
             # Use a unique URL so the test doesn't accidentally hit
             # the real database.
-            result = await async_connection._connect_by_url(
-                "postgresql://u:p@localhost:5432/test"
-            )
+            result = await async_connection._connect_by_url("postgresql://u:p@localhost:5432/test")
             assert result == "fake-conn"
-            mock_pg_connect.assert_awaited_once_with(
-                "postgresql://u:p@localhost:5432/test"
-            )
+            mock_pg_connect.assert_awaited_once_with("postgresql://u:p@localhost:5432/test")
 
     async def test_postgres_alias_scheme_also_dispatches(self) -> None:
         """``postgres://`` (no 'ql') is an accepted alias."""
@@ -83,13 +79,9 @@ class TestAsyncConnectionFacade:
             "weather_forecast.db.postgres_async_backend.connect",
             new=AsyncMock(return_value="fake-conn"),
         ) as mock_pg_connect:
-            result = await async_connection._connect_by_url(
-                "postgres://u:p@localhost:5432/test"
-            )
+            result = await async_connection._connect_by_url("postgres://u:p@localhost:5432/test")
             assert result == "fake-conn"
-            mock_pg_connect.assert_awaited_once_with(
-                "postgres://u:p@localhost:5432/test"
-            )
+            mock_pg_connect.assert_awaited_once_with("postgres://u:p@localhost:5432/test")
 
 
 class TestPostgresAsyncBackend:
@@ -177,9 +169,8 @@ class TestPostgresAsyncBackend:
         # sqlite one. The header comment may mention AUTOINCREMENT as
         # a translation note, so we only check the CREATE TABLE bodies.
         bigserial_in_bodies = "BIGSERIAL" in sql and (
-            "CREATE TABLE" in sql and sql.split("CREATE TABLE")[1].startswith(
-                " runs"
-            )
+            "CREATE TABLE" in sql
+            and sql.split("CREATE TABLE")[1].startswith(" runs")
             or "BIGSERIAL" in sql
         )
         assert "BIGSERIAL" in sql, "postgres migration should use BIGSERIAL"

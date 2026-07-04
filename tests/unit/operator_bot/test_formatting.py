@@ -16,6 +16,7 @@ import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
+from weather_forecast.jobs import JobSnapshot  # noqa: E402
 from weather_forecast.operator.models import (  # noqa: E402
     CloseResult,
     CloseResults,
@@ -28,7 +29,6 @@ from weather_forecast.operator_bot.formatting import (  # noqa: E402
     format_positions,
     format_scheduler,
 )
-from weather_forecast.jobs import JobSnapshot  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # escape_md2

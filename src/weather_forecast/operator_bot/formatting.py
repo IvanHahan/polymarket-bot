@@ -12,12 +12,12 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from weather_forecast.jobs import JobSnapshot
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
     PositionView,
 )
-from weather_forecast.jobs import JobSnapshot
 
 #: MarkdownV2 reserved characters (per Telegram Bot API docs).
 _RESERVED = set(r"_*[]()~`>#+-=|{}.!")

@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import os
-import sqlite3
-from datetime import date, timedelta
+from datetime import date
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
+
+# Import script functions directly (script adds src/ to sys.path)
+import sys
 
 import pytest
 
 from weather_forecast.db.connection import get_connection
 
-# Import script functions directly (script adds src/ to sys.path)
-import sys
 sys.path.insert(0, "src")
 from scripts.paper_trade import (
     DailySummary,
@@ -103,20 +103,30 @@ class TestBuildDailySummary:
         records = [
             PaperTradeRecord(
                 timestamp="2026-05-24T10:00:00",
-                run_id="run-1", city="London",
-                market_question="", bucket_temp=20.0,
-                forecast_prob=0.30, market_price=0.20,
-                edge=0.10, signal="BUY_YES",
-                hypothetical_size=5.0, hypothetical_pnl=1.0,
+                run_id="run-1",
+                city="London",
+                market_question="",
+                bucket_temp=20.0,
+                forecast_prob=0.30,
+                market_price=0.20,
+                edge=0.10,
+                signal="BUY_YES",
+                hypothetical_size=5.0,
+                hypothetical_pnl=1.0,
                 direction_correct=True,
             ),
             PaperTradeRecord(
                 timestamp="2026-05-24T11:00:00",
-                run_id="run-1", city="London",
-                market_question="", bucket_temp=21.0,
-                forecast_prob=0.15, market_price=0.25,
-                edge=0.10, signal="BUY_NO",
-                hypothetical_size=5.0, hypothetical_pnl=1.0,
+                run_id="run-1",
+                city="London",
+                market_question="",
+                bucket_temp=21.0,
+                forecast_prob=0.15,
+                market_price=0.25,
+                edge=0.10,
+                signal="BUY_NO",
+                hypothetical_size=5.0,
+                hypothetical_pnl=1.0,
                 direction_correct=True,
             ),
         ]
@@ -135,20 +145,30 @@ class TestBuildDailySummary:
         records = [
             PaperTradeRecord(
                 timestamp="2026-05-24T10:00:00",
-                run_id="run-1", city="London",
-                market_question="", bucket_temp=20.0,
-                forecast_prob=0.30, market_price=0.20,
-                edge=0.10, signal="BUY_YES",
-                hypothetical_size=5.0, hypothetical_pnl=1.0,
+                run_id="run-1",
+                city="London",
+                market_question="",
+                bucket_temp=20.0,
+                forecast_prob=0.30,
+                market_price=0.20,
+                edge=0.10,
+                signal="BUY_YES",
+                hypothetical_size=5.0,
+                hypothetical_pnl=1.0,
                 direction_correct=True,
             ),
             PaperTradeRecord(
                 timestamp="2026-05-25T10:00:00",
-                run_id="run-2", city="London",
-                market_question="", bucket_temp=21.0,
-                forecast_prob=0.15, market_price=0.25,
-                edge=0.10, signal="BUY_NO",
-                hypothetical_size=5.0, hypothetical_pnl=-1.0,
+                run_id="run-2",
+                city="London",
+                market_question="",
+                bucket_temp=21.0,
+                forecast_prob=0.15,
+                market_price=0.25,
+                edge=0.10,
+                signal="BUY_NO",
+                hypothetical_size=5.0,
+                hypothetical_pnl=-1.0,
                 direction_correct=False,
             ),
         ]
@@ -176,7 +196,17 @@ class TestLoadPaperTrades:
             """INSERT INTO trades
                 (id, run_id, condition_id, token_id, side, price, size, status, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            ("trade-2", "run-1", "cond-2", "tk-2", "BUY", 0.30, 3.0, "filled", "2026-05-24T10:06:00"),
+            (
+                "trade-2",
+                "run-1",
+                "cond-2",
+                "tk-2",
+                "BUY",
+                0.30,
+                3.0,
+                "filled",
+                "2026-05-24T10:06:00",
+            ),
         )
         in_memory_db.commit()
 
@@ -208,11 +238,16 @@ class TestExportCsv:
         records = [
             PaperTradeRecord(
                 timestamp="2026-05-24T10:00:00",
-                run_id="run-1", city="London",
-                market_question="Q", bucket_temp=20.0,
-                forecast_prob=0.30, market_price=0.20,
-                edge=0.10, signal="BUY_YES",
-                hypothetical_size=5.0, hypothetical_pnl=1.0,
+                run_id="run-1",
+                city="London",
+                market_question="Q",
+                bucket_temp=20.0,
+                forecast_prob=0.30,
+                market_price=0.20,
+                edge=0.10,
+                signal="BUY_YES",
+                hypothetical_size=5.0,
+                hypothetical_pnl=1.0,
                 direction_correct=True,
             ),
         ]
@@ -254,6 +289,7 @@ class TestExportJson:
 
         assert path.exists()
         import json
+
         data = json.loads(path.read_text())
         assert len(data) == 1
         assert data[0]["date"] == "2026-05-24"

@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import os
-import sqlite3
-from datetime import date, timedelta
+from datetime import date
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
+
+import sys
 
 import pytest
 
 from weather_forecast.db.connection import get_connection
 
-import sys
 sys.path.insert(0, "src")
 from scripts.metrics import MetricsSummary, _get_metrics
 
@@ -27,14 +27,14 @@ def metrics_db(monkeypatch):
     for i in range(5):
         conn.execute(
             "INSERT INTO runs (id, status, started_at) VALUES (?, ?, ?)",
-            (f"run-{i}", "completed", f"2026-05-{20+i}T10:00:00"),
+            (f"run-{i}", "completed", f"2026-05-{20 + i}T10:00:00"),
         )
 
     # Insert forecasts
     for i in range(10):
         conn.execute(
             "INSERT INTO forecasts (run_id, city, model, forecast_date, temperature) VALUES (?, ?, ?, ?, ?)",
-            (f"run-{i % 5}", "London", "ecmwf", f"2026-05-{20+i}", 20.0 + i),
+            (f"run-{i % 5}", "London", "ecmwf", f"2026-05-{20 + i}", 20.0 + i),
         )
 
     # Insert trades
@@ -44,8 +44,17 @@ def metrics_db(monkeypatch):
             """INSERT INTO trades
                 (id, run_id, condition_id, token_id, side, price, size, status, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (f"trade-{i}", f"run-{i % 5}", f"cond-{i}", f"tk-{i}",
-             "BUY", 0.20 + i * 0.01, 5.0, status, f"2026-05-{20+i}T10:05:00"),
+            (
+                f"trade-{i}",
+                f"run-{i % 5}",
+                f"cond-{i}",
+                f"tk-{i}",
+                "BUY",
+                0.20 + i * 0.01,
+                5.0,
+                status,
+                f"2026-05-{20 + i}T10:05:00",
+            ),
         )
 
     # Insert positions (some open, some closed)

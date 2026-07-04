@@ -520,9 +520,7 @@ class TestOperatorConfig:
         assert cfg.telegram_bot_token is None
         assert cfg.telegram_chat_id is None
 
-    def test_settings_includes_operator(
-        self, valid_env_vars: None
-    ) -> None:
+    def test_settings_includes_operator(self, valid_env_vars: None) -> None:
         """Settings has an `operator` sub-config (type check)."""
         settings = Settings()
         assert isinstance(settings.operator, OperatorConfig)
@@ -543,9 +541,7 @@ class TestOperatorConfig:
         cfg = OperatorConfig(telegram_chat_id=None)
         assert cfg.telegram_chat_id is None
 
-    def test_chat_id_accepts_yaml_int(
-        self, valid_env_vars: None, temp_yaml: Path
-    ) -> None:
+    def test_chat_id_accepts_yaml_int(self, valid_env_vars: None, temp_yaml: Path) -> None:
         """YAML int form binds cleanly."""
         cfg = OperatorConfig(telegram_chat_id=123)
         assert cfg.telegram_chat_id == 123

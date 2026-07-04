@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from weather_forecast.jobs import JobSnapshot
 from weather_forecast.operator.models import PositionView
 from weather_forecast.operator_bot.callbacks import (
     ConfirmCallback,
@@ -24,7 +25,6 @@ from weather_forecast.operator_bot.callbacks import (
     SchedulerJobCallback,
     StatusCallback,
 )
-from weather_forecast.jobs import JobSnapshot
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:

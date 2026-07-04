@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import time
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
 from weather_forecast.config import Settings
-from weather_forecast.models.trade import OrderResult, TradeSignal
+from weather_forecast.models.trade import TradeSignal
 from weather_forecast.trader.clob import (
     ClobClientWrapper,
     OrderValidationError,
     WalletNotConfiguredError,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixtures

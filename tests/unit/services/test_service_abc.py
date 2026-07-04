@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
 
-import pytest
-
-from weather_forecast.services import Service, ServiceSnapshot, ServiceStatus
+from weather_forecast.services import Service, ServiceStatus
 
 # ----------------------------------------------------------------------
 # Test doubles

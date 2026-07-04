@@ -204,8 +204,7 @@ class DailyExposureTracker:
         self._used += approved
         if approved < amount:
             logger.warning(
-                "Daily exposure capped: requested %.2f, approved %.2f, "
-                "remaining %.2f",
+                "Daily exposure capped: requested %.2f, approved %.2f, remaining %.2f",
                 amount,
                 approved,
                 self.remaining,

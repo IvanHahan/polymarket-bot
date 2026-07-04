@@ -86,6 +86,8 @@ class CloseRequest(BaseModel):
 _EVENT_OPEN = "position_open_request"
 _EVENT_EXIT = "position_exit"
 _EVENT_CLOSE = "position_close_request"
+_EVENT_OPENED = "position_opened"
+_EVENT_CLOSED = "position_closed"
 
 
 # ---------------------------------------------------------------------------
@@ -93,15 +95,41 @@ _EVENT_CLOSE = "position_close_request"
 # ---------------------------------------------------------------------------
 
 
+class PositionOpenedEvent(BaseModel):
+    """Payload for ``position_opened`` events."""
+
+    position_id: int = Field(gt=0)
+    token_id: str = Field(min_length=1)
+    condition_id: str = Field(min_length=1)
+    entry_price: float = Field(ge=0.01, le=0.99)
+    size: float = Field(gt=0.0)
+    direction: str
+    target_delta: float = Field(ge=0.0, le=1.0)
+    stop_loss_delta: float = Field(ge=0.0, le=1.0)
+
+
+class PositionClosedEvent(BaseModel):
+    """Payload for ``position_closed`` events."""
+
+    position_id: int = Field(gt=0)
+    token_id: str = Field(min_length=1)
+    condition_id: str = Field(min_length=1)
+
+
 class TradingServiceConfig(BaseSettings):
     """Configuration for the trading service.
 
-    Reserved for future fields (order timeout, retry policy, etc.).
-    Currently a placeholder — all runtime configuration comes from
-    ``Settings`` via the injected ``ClobClientWrapper``.
+    Attributes:
+        target_delta: Default target delta for positions opened by
+            this service (passed to market as the exit condition).
+        stop_loss_delta: Default stop-loss delta for positions opened
+            by this service.
     """
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="TRADING_SERVICE__")
+
+    target_delta: float = Field(default=0.20, ge=0.0, le=1.0)
+    stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +285,19 @@ class TradingService(Service):
                     req.price,
                     req.size,
                 )
+                self._bus.emit(
+                    _EVENT_OPENED,
+                    {
+                        "position_id": position_id,
+                        "token_id": req.token_id,
+                        "condition_id": req.condition_id,
+                        "entry_price": req.price,
+                        "size": req.size,
+                        "direction": req.side,
+                        "target_delta": self._config.target_delta,
+                        "stop_loss_delta": self._config.stop_loss_delta,
+                    },
+                )
             except Exception as exc:
                 logger.exception(
                     "TradingService: DB insert failed for open token=%s: %s",
@@ -280,7 +321,13 @@ class TradingService(Service):
                 return
 
             await self._record_close(
-                conn, req.position_id, row["trade_id"], req.exit_price, result.order_id
+                conn,
+                req.position_id,
+                row["trade_id"],
+                req.exit_price,
+                result.order_id,
+                row["token_id"],
+                row["condition_id"],
             )
         finally:
             await conn.close()
@@ -303,7 +350,13 @@ class TradingService(Service):
                 return
 
             await self._record_close(
-                conn, req.position_id, row["trade_id"], exit_price, result.order_id
+                conn,
+                req.position_id,
+                row["trade_id"],
+                exit_price,
+                result.order_id,
+                row["token_id"],
+                row["condition_id"],
             )
         finally:
             await conn.close()
@@ -401,20 +454,40 @@ class TradingService(Service):
         trade_id: str,
         exit_price: float,
         order_id: str,
+        token_id: str,
+        condition_id: str,
     ) -> None:
-        """Update DB: mark position closed and trade status."""
+        """Update DB: mark position closed and trade status. Emit ``position_closed``."""
         try:
             await queries_async.close_position_async(conn, position_id, exit_price)
-            await queries_async.update_trade_status_async(conn, trade_id, "closed", order_id)
-            logger.info(
-                "TradingService: closed position %d at %.4f",
-                position_id,
-                exit_price,
-            )
         except Exception as exc:
             logger.exception(
-                "TradingService: DB update failed for close position %d: %s",
+                "TradingService: failed to close position %d: %s",
                 position_id,
+                exc,
+            )
+            return
+
+        logger.info(
+            "TradingService: closed position %d at %.4f",
+            position_id,
+            exit_price,
+        )
+        self._bus.emit(
+            _EVENT_CLOSED,
+            {
+                "position_id": position_id,
+                "token_id": token_id,
+                "condition_id": condition_id,
+            },
+        )
+
+        try:
+            await queries_async.update_trade_status_async(conn, trade_id, "closed", order_id)
+        except Exception as exc:
+            logger.exception(
+                "TradingService: failed to update trade status for %s: %s",
+                trade_id,
                 exc,
             )
 
@@ -431,6 +504,8 @@ __all__ = [
     "CloseRequest",
     "ExitRequest",
     "OpenRequest",
+    "PositionClosedEvent",
+    "PositionOpenedEvent",
     "TradingService",
     "TradingServiceConfig",
 ]

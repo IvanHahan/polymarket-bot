@@ -18,18 +18,15 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
 sys.path.insert(0, "src")
 
-from weather_forecast.config import get_cities, get_settings
-from weather_forecast.db.connection import get_connection
-from weather_forecast.engine.bias import compute_bias
+from weather_forecast.config import get_cities
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
@@ -141,19 +138,25 @@ def _build_historical_ensemble(
         lon=cfg.lon,
         model_forecasts={
             "best_match": Forecast(
-                city=cfg.name, lat=cfg.lat, lon=cfg.lon,
+                city=cfg.name,
+                lat=cfg.lat,
+                lon=cfg.lon,
                 model_name="best_match",
                 temperatures=[actual_temp + noise[0]],
                 dates=[date_str],
             ),
             "ecmwf": Forecast(
-                city=cfg.name, lat=cfg.lat, lon=cfg.lon,
+                city=cfg.name,
+                lat=cfg.lat,
+                lon=cfg.lon,
                 model_name="ecmwf",
                 temperatures=[actual_temp + noise[1]],
                 dates=[date_str],
             ),
             "gfs": Forecast(
-                city=cfg.name, lat=cfg.lat, lon=cfg.lon,
+                city=cfg.name,
+                lat=cfg.lat,
+                lon=cfg.lon,
                 model_name="gfs",
                 temperatures=[actual_temp + noise[2]],
                 dates=[date_str],
@@ -224,9 +227,7 @@ def _simulate_trade(
     if signal is None:
         return None
 
-    pos = size_position(
-        forecast_prob, market_price, bankroll=1000, fraction=kelly_fraction
-    )
+    pos = size_position(forecast_prob, market_price, bankroll=1000, fraction=kelly_fraction)
 
     if pos.size <= 0:
         return None
@@ -296,8 +297,14 @@ def _run_backtest_for_params(
             market_price = 0.20 + (hash(f"{date_str}-{bucket_temp}") % 60) / 100.0
 
             trade = _simulate_trade(
-                target, city, bucket_temp, market_price,
-                ensemble, min_edge, kelly_fraction, actual_temp,
+                target,
+                city,
+                bucket_temp,
+                market_price,
+                ensemble,
+                min_edge,
+                kelly_fraction,
+                actual_temp,
             )
             if trade is not None:
                 trades.append(trade)
@@ -389,7 +396,7 @@ def _parameter_sweep(
 def _print_results(result: BacktestResult) -> None:
     """Print a single backtest result to stdout."""
     print(f"\n{'=' * 50}")
-    print(f"Backtest Results")
+    print("Backtest Results")
     print(f"{'=' * 50}")
     print(f"Parameters: min_edge={result.min_edge}, kelly_fraction={result.kelly_fraction}")
     print(f"Total trades:   {result.total_trades}")
@@ -432,9 +439,7 @@ def _export_json_report(
 
 def main() -> int:
     """CLI entry-point for the backtest script."""
-    parser = argparse.ArgumentParser(
-        description="Backtest the weather forecast trading strategy"
-    )
+    parser = argparse.ArgumentParser(description="Backtest the weather forecast trading strategy")
     parser.add_argument(
         "--city",
         type=str,
@@ -496,7 +501,11 @@ def main() -> int:
         _print_results(best)
     else:
         result = _run_backtest_for_params(
-            args.city, start, end, args.min_edge, args.kelly_fraction,
+            args.city,
+            start,
+            end,
+            args.min_edge,
+            args.kelly_fraction,
             store_trades=args.trades,
         )
         _print_results(result)

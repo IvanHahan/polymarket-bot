@@ -18,13 +18,17 @@ from weather_forecast.main import _build_services, amain  # noqa: E402
 def _settings(
     *,
     price_target_delta: float = 0.20,
+    stop_loss_delta: float = 0.20,
 ) -> SimpleNamespace:
     """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
     from weather_forecast.services.operator_bot_config import OperatorBotConfig
 
     return SimpleNamespace(
         dry_run=True,
-        exit_=SimpleNamespace(price_target_delta=price_target_delta),
+        exit_=SimpleNamespace(
+            price_target_delta=price_target_delta,
+            stop_loss_delta=stop_loss_delta,
+        ),
         operator_bot_config=OperatorBotConfig(
             telegram_bot_token="test-token",
             telegram_chat_id=111,
@@ -198,8 +202,8 @@ class TestOperatorBotServiceContract:
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            from weather_forecast.services.telegrambot import OperatorBotService
             from weather_forecast.services import ServiceStatus
+            from weather_forecast.services.telegrambot import OperatorBotService
 
             svc = OperatorBotService(MagicMock(), MagicMock())
             await svc.start()
@@ -220,8 +224,8 @@ class TestOperatorBotServiceContract:
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            from weather_forecast.services.telegrambot import OperatorBotService
             from weather_forecast.services import ServiceStatus
+            from weather_forecast.services.telegrambot import OperatorBotService
 
             svc = OperatorBotService(MagicMock(), MagicMock())
             await svc.start()
@@ -234,8 +238,8 @@ class TestOperatorBotServiceContract:
 
     async def test_stop_before_start_is_noop(self) -> None:
         """``stop()`` before ``start()`` is a no-op (no task, no bot)."""
-        from weather_forecast.services.telegrambot import OperatorBotService
         from weather_forecast.services import ServiceStatus
+        from weather_forecast.services.telegrambot import OperatorBotService
 
         svc = OperatorBotService(MagicMock(), MagicMock())
         await svc.stop()

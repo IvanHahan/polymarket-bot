@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.operator_bot.callbacks import SchedulerJobCallback  # noqa: E402
 from weather_forecast.jobs import GlobalScheduler, JobSnapshot  # noqa: E402
+from weather_forecast.operator_bot.callbacks import SchedulerJobCallback  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -280,9 +280,7 @@ def _parse_hourly_to_daily_max(
     if not isinstance(times, list):
         raise OpenMeteoParseError(f"Missing or invalid 'time' in {model_name} hourly data")
     if not isinstance(temperatures, list):
-        raise OpenMeteoParseError(
-            f"Missing or invalid '{temp_field}' in {model_name} hourly data"
-        )
+        raise OpenMeteoParseError(f"Missing or invalid '{temp_field}' in {model_name} hourly data")
     if len(times) != len(temperatures):
         raise OpenMeteoParseError(
             f"Mismatched lengths in {model_name}: times={len(times)}, temps={len(temperatures)}"
@@ -462,9 +460,7 @@ async def fetch_ensemble(
             model_forecasts[model] = result
 
     if not model_forecasts:
-        raise OpenMeteoError(
-            f"All model fetches failed for {city}: {'; '.join(errors)}"
-        )
+        raise OpenMeteoError(f"All model fetches failed for {city}: {'; '.join(errors)}")
 
     # Log partial failures but don't raise — engine can work with partial data
     if errors:

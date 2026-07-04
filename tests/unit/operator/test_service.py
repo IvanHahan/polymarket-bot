@@ -255,9 +255,7 @@ class TestCloseResults:
 class TestServiceNotFoundPaths:
     """Early-return paths: no DB row means no CLOB call, no DB write."""
 
-    async def test_close_unknown_position_returns_failure(
-        self, mock_clob: MagicMock
-    ) -> None:
+    async def test_close_unknown_position_returns_failure(self, mock_clob: MagicMock) -> None:
         """A non-existent position id returns a failure result (not an exception)."""
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         result = await service.close_position_manual(9999)
@@ -266,9 +264,7 @@ class TestServiceNotFoundPaths:
         # CLOB must NOT be called when the position doesn't exist.
         assert mock_clob.place_limit_order.call_count == 0
 
-    async def test_list_open_on_empty_db_returns_empty(
-        self, mock_clob: MagicMock
-    ) -> None:
+    async def test_list_open_on_empty_db_returns_empty(self, mock_clob: MagicMock) -> None:
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         assert await service.list_open_positions() == []
 

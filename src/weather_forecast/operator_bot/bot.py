@@ -21,6 +21,7 @@ from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.enums import ParseMode
 from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
 
+from weather_forecast.jobs import GlobalScheduler
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator_bot.auth import build_auth_middleware
 from weather_forecast.operator_bot.handlers import (
@@ -29,7 +30,6 @@ from weather_forecast.operator_bot.handlers import (
     build_scheduler_router,
     build_start_router,
 )
-from weather_forecast.jobs import GlobalScheduler
 from weather_forecast.services.operator_bot_config import (  # noqa: TC001
     OperatorBotConfig,
 )

@@ -32,16 +32,18 @@ def _build_services(settings: Settings) -> ServiceRegistry:
 
     Registers every long-lived service the process should own:
 
-    - The Telegram operator bot (always enabled).
-    - The WebSocket price monitor (always). It self-gates on
-      open positions: if the DB has no open positions when ``start()``
-      is called, the service stays ``STOPPED`` and the WS thread is
-      never started.
+    - The ``TradingService`` — event-driven trade executor. Subscribes
+      to ``position_open_request``, ``position_exit``, and
+      ``position_close_request`` on the bus, and emits
+      ``position_opened`` / ``position_closed`` after each DB commit.
+    - The Telegram operator bot (always enabled when configured).
+    - The WebSocket position monitor — always-on subscriber. It
+      subscribes to ``position_opened`` / ``position_closed`` events
+      and only runs the WS loop while there are positions to watch.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
-    starts first, last registered stops first. The bot is registered
-    before the monitor so the monitor's network thread stops first
-    on shutdown.
+    starts first, last registered stops first. The monitor is registered
+    after the bot so the monitor's network loop stops first on shutdown.
     """
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.telegrambot import OperatorBotService
@@ -50,10 +52,19 @@ def _build_services(settings: Settings) -> ServiceRegistry:
 
     services = ServiceRegistry()
     clob = ClobClientWrapper(settings)
-    services.register(TradingService(TradingServiceConfig(), clob))
+    services.register(
+        TradingService(
+            TradingServiceConfig(
+                target_delta=settings.exit_.price_target_delta,
+                stop_loss_delta=settings.exit_.stop_loss_delta,
+            ),
+            clob,
+        )
+    )
     services.register(OperatorBotService(settings.operator_bot_config, clob))
     price_monitor_config = PriceMonitorConfig(
         price_target_delta=settings.exit_.price_target_delta,
+        stop_loss_delta=settings.exit_.stop_loss_delta,
     )
     services.register(PositionMonitorService(price_monitor_config))
     return services

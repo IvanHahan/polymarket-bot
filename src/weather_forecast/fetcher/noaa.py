@@ -211,9 +211,7 @@ def _fetch_noaa(
         )
 
     if response.status_code >= 500:
-        raise NOAARequestError(
-            f"NOAA server error {response.status_code} for station {station_id}"
-        )
+        raise NOAARequestError(f"NOAA server error {response.status_code} for station {station_id}")
 
     if response.status_code != 200:
         raise NOAARequestError(
@@ -248,8 +246,7 @@ def _fetch_noaa(
 
     if not isinstance(records, list):
         raise NOAAParseError(
-            f"NOAA records for station {station_id} are not a list "
-            f"(got {type(records).__name__})"
+            f"NOAA records for station {station_id} are not a list (got {type(records).__name__})"
         )
 
     return records
@@ -578,9 +575,7 @@ async def fetch_station_data_async(
             elif isinstance(payload, list):
                 records = payload
             else:
-                raise NOAAParseError(
-                    f"Unexpected NOAA JSON structure for station {station_id}"
-                )
+                raise NOAAParseError(f"Unexpected NOAA JSON structure for station {station_id}")
 
         if use_cache:
             try:

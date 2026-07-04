@@ -475,6 +475,148 @@ class TestHandleClose:
 
 
 # ===========================================================================
+# Event emission tests (T-052)
+# ===========================================================================
+
+
+class TestPositionOpenedEmission:
+    """``_handle_open`` emits ``position_opened`` on the bus."""
+
+    @pytest.fixture(autouse=True)
+    def _setup_bus(self, service: TradingService) -> None:
+        self._handler = MagicMock()
+        service._bus.on("position_opened", self._handler)
+
+    async def test_emits_on_successful_open(
+        self,
+        service: TradingService,
+        db_path: str,
+    ) -> None:
+        conn = connection.get_connection(db_path)
+        try:
+            _seed_run(conn, "r-open-emit")
+        finally:
+            conn.close()
+
+        req = OpenRequest(
+            run_id="r-open-emit",
+            condition_id="c-open-emit",
+            token_id="tok-open-emit",
+            side="BUY_YES",
+            price=0.50,
+            size=2.0,
+        )
+        await service._handle_open(req)
+        self._handler.assert_called_once()
+        payload = self._handler.call_args[0][0]
+        assert payload["token_id"] == "tok-open-emit"
+        assert payload["direction"] == "BUY_YES"
+        assert payload["target_delta"] == 0.20
+        assert payload["stop_loss_delta"] == 0.20
+
+    async def test_does_not_emit_on_idempotent_skip(
+        self,
+        service: TradingService,
+        db_path: str,
+    ) -> None:
+        _seed_position(db_path, condition_id="c-idem", token_id="tok-idem")
+
+        req = OpenRequest(
+            run_id="r-idem",
+            condition_id="c-idem",
+            token_id="tok-idem",
+            side="BUY_YES",
+            price=0.50,
+            size=1.0,
+        )
+        await service._handle_open(req)
+        self._handler.assert_not_called()
+
+    async def test_does_not_emit_on_clob_failure(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+    ) -> None:
+        mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
+
+        req = OpenRequest(
+            run_id="r-fail",
+            condition_id="c-fail",
+            token_id="tok-fail",
+            side="BUY_YES",
+            price=0.50,
+            size=1.0,
+        )
+        await service._handle_open(req)
+        self._handler.assert_not_called()
+
+
+class TestPositionClosedEmission:
+    """``_record_close`` emits ``position_closed`` on the bus."""
+
+    @pytest.fixture(autouse=True)
+    def _setup_bus(self, service: TradingService) -> None:
+        self._handler = MagicMock()
+        service._bus.on("position_closed", self._handler)
+
+    async def test_emits_on_exit(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        _seed_position(db_path, position_id=901, trade_id="t-exit-emit", token_id="tok-exit-e")
+
+        req = ExitRequest(position_id=901, token_id="tok-exit-e", exit_price=0.60)
+        await service._handle_exit(req)
+
+        self._handler.assert_called_once()
+        payload = self._handler.call_args[0][0]
+        assert payload["position_id"] == 901
+        assert payload["token_id"] == "tok-exit-e"
+        assert payload["condition_id"] is not None
+
+    async def test_does_not_emit_on_nonexistent_position(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+    ) -> None:
+        req = ExitRequest(position_id=9999, token_id="tok-xxx", exit_price=0.60)
+        await service._handle_exit(req)
+        self._handler.assert_not_called()
+
+    async def test_emits_on_manual_close(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        _seed_position(db_path, position_id=902, trade_id="t-close-emit", token_id="tok-close-e")
+        mock_clob.get_midpoint_price.return_value = 0.55
+
+        req = CloseRequest(position_id=902)
+        await service._handle_close(req)
+
+        self._handler.assert_called_once()
+        payload = self._handler.call_args[0][0]
+        assert payload["position_id"] == 902
+        assert payload["token_id"] == "tok-close-e"
+
+    async def test_does_not_emit_on_clob_failure(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        _seed_position(db_path, position_id=903, trade_id="t-close-fail", token_id="tok-close-f")
+        mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
+
+        req = ExitRequest(position_id=903, token_id="tok-close-f", exit_price=0.60)
+        await service._handle_exit(req)
+        self._handler.assert_not_called()
+
+
+# ===========================================================================
 # _spawn / _cancel_pending
 # ===========================================================================
 

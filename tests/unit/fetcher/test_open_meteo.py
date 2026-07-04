@@ -231,13 +231,9 @@ class TestFetchSingleModelBestMatch:
 
         async with httpx.AsyncClient() as client:
             # First fetch — should hit the API
-            forecast1 = await fetch_single_model(
-                client, "London", 51.5074, -0.1278, "best_match"
-            )
+            forecast1 = await fetch_single_model(client, "London", 51.5074, -0.1278, "best_match")
             # Second fetch — should read from cache
-            forecast2 = await fetch_single_model(
-                client, "London", 51.5074, -0.1278, "best_match"
-            )
+            forecast2 = await fetch_single_model(client, "London", 51.5074, -0.1278, "best_match")
 
         assert forecast1.temperatures == forecast2.temperatures
         assert forecast1.dates == forecast2.dates
@@ -508,9 +504,7 @@ class TestFetchEnsemble:
         )
 
         async with httpx.AsyncClient() as client:
-            ensemble = await fetch_ensemble(
-                client, "London", 51.5074, -0.1278, use_cache=False
-            )
+            ensemble = await fetch_ensemble(client, "London", 51.5074, -0.1278, use_cache=False)
 
         assert isinstance(ensemble, EnsembleForecast)
         assert ensemble.city == "London"
@@ -541,7 +535,9 @@ class TestFetchEnsemble:
         assert ensemble.all_model_names() == ["best_match"]
 
     @respx.mock
-    async def test_fetch_ensemble_partial_failure(self, best_match_response: dict[str, Any]) -> None:
+    async def test_fetch_ensemble_partial_failure(
+        self, best_match_response: dict[str, Any]
+    ) -> None:
         """One model failing should not prevent others from being returned."""
         respx.get("https://api.open-meteo.com/v1/forecast").mock(
             return_value=httpx.Response(200, json=best_match_response)
@@ -554,9 +550,7 @@ class TestFetchEnsemble:
         )
 
         async with httpx.AsyncClient() as client:
-            ensemble = await fetch_ensemble(
-                client, "London", 51.5074, -0.1278, use_cache=False
-            )
+            ensemble = await fetch_ensemble(client, "London", 51.5074, -0.1278, use_cache=False)
 
         # best_match succeeded, ecmwf and gfs failed after retries
         assert ensemble.all_model_names() == ["best_match"]
@@ -576,9 +570,7 @@ class TestFetchEnsemble:
 
         async with httpx.AsyncClient() as client:
             with pytest.raises(OpenMeteoError, match="All model fetches failed"):
-                await fetch_ensemble(
-                    client, "London", 51.5074, -0.1278, use_cache=False
-                )
+                await fetch_ensemble(client, "London", 51.5074, -0.1278, use_cache=False)
 
 
 # ---------------------------------------------------------------------------
@@ -606,7 +598,9 @@ class TestModelParsing:
         assert before <= forecast.timestamp <= after
 
     @respx.mock
-    async def test_forecast_serialization_roundtrip(self, best_match_response: dict[str, Any]) -> None:
+    async def test_forecast_serialization_roundtrip(
+        self, best_match_response: dict[str, Any]
+    ) -> None:
         """Forecast can be serialized to dict and back."""
         respx.get("https://api.open-meteo.com/v1/forecast").mock(
             return_value=httpx.Response(200, json=best_match_response)
@@ -643,9 +637,7 @@ class TestModelParsing:
         )
 
         async with httpx.AsyncClient() as client:
-            ensemble = await fetch_ensemble(
-                client, "London", 51.5074, -0.1278, use_cache=False
-            )
+            ensemble = await fetch_ensemble(client, "London", 51.5074, -0.1278, use_cache=False)
 
         temps = ensemble.model_temperatures_for_date("2026-05-24")
         assert temps["best_match"] == 18.5
@@ -671,9 +663,7 @@ class TestModelParsing:
         )
 
         async with httpx.AsyncClient() as client:
-            ensemble = await fetch_ensemble(
-                client, "London", 51.5074, -0.1278, use_cache=False
-            )
+            ensemble = await fetch_ensemble(client, "London", 51.5074, -0.1278, use_cache=False)
 
         with pytest.raises(ValueError, match="not found"):
             ensemble.model_temperatures_for_date("1999-01-01")
