@@ -45,9 +45,10 @@ def _settings(
 class TestBuildServices:
     """Tests for the service registry builder."""
 
-    def test_registers_all_four_services(self) -> None:
-        """All four services (trading, bot, monitor, watcher) are registered."""
+    def test_registers_all_five_services(self) -> None:
+        """All five services (scheduler, trading, bot, monitor, watcher) are registered."""
         with (
+            patch("weather_forecast.main.start_scheduler") as mock_start,
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
             patch(
@@ -56,6 +57,9 @@ class TestBuildServices:
             patch("weather_forecast.services.position_watcher.PositionWatcher") as mock_watcher_cls,
             patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
         ):
+            mock_scheduler = MagicMock()
+            mock_scheduler.service_id = "scheduler"
+            mock_start.return_value = mock_scheduler
             mock_trade = MagicMock()
             mock_trade.service_id = "trading"
             mock_trade_cls.return_value = mock_trade
@@ -69,15 +73,17 @@ class TestBuildServices:
             mock_watcher.service_id = "position_watcher"
             mock_watcher_cls.return_value = mock_watcher
             registry = _build_services(_settings())
+        assert "scheduler" in registry
         assert "trading" in registry
         assert "operator_bot" in registry
         assert "price_monitor" in registry
         assert "position_watcher" in registry
-        assert len(registry) == 4
+        assert len(registry) == 5
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.exit_.price_target_delta`` is passed in the config."""
         with (
+            patch("weather_forecast.main.start_scheduler"),
             patch(
                 "weather_forecast.services.position_monitor.PositionMonitorService"
             ) as mock_svc_cls,
@@ -96,6 +102,7 @@ class TestBuildServices:
     def test_watcher_receives_monitor_instance(self) -> None:
         """The watcher is constructed with the monitor instance."""
         with (
+            patch("weather_forecast.main.start_scheduler"),
             patch(
                 "weather_forecast.services.position_monitor.PositionMonitorService"
             ) as mock_mon_cls,
@@ -152,7 +159,9 @@ class TestAmainAsyncFlow:
                 await task
 
             mock_registry.stop_all.assert_awaited_once()
-            mock_scheduler.shutdown.assert_called_once_with(wait=True)
+            # Scheduler shutdown is handled by the registry (service lifecycle),
+            # so shutdown() is NOT called directly by amain anymore.
+            mock_scheduler.shutdown.assert_not_called()
 
     async def test_registers_signal_handlers_for_sigterm_and_sigint(self) -> None:
         """``amain`` registers SIGTERM and SIGINT handlers on the running loop."""
@@ -203,7 +212,9 @@ class TestAmainAsyncFlow:
                 await amain()
 
             mock_registry.stop_all.assert_awaited_once()
-            mock_scheduler.shutdown.assert_called_once_with(wait=True)
+            # Scheduler shutdown is handled by the registry (service lifecycle),
+            # so shutdown() is NOT called directly by amain anymore.
+            mock_scheduler.shutdown.assert_not_called()
 
 
 # ----------------------------------------------------------------------

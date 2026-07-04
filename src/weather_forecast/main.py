@@ -31,6 +31,8 @@ def _build_services(settings: Settings) -> ServiceRegistry:
 
     Registers every long-lived service the process should own:
 
+    - The ``GlobalScheduler`` — runs the trading pipeline on a cron
+      schedule via APScheduler.
     - The ``TradingService`` — event-driven trade executor. Subscribes
       to ``position_open_request``, ``position_exit``, and
       ``position_close_request`` on the bus, and emits
@@ -45,9 +47,10 @@ def _build_services(settings: Settings) -> ServiceRegistry:
       monitor has refreshed before events start flowing.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
-    starts first, last registered stops first. The watcher is registered
-    after the monitor so the monitor's WS sub-task stops first on
-    shutdown.
+    starts first, last registered stops first. The scheduler is
+    registered first so it starts before dependent services. The
+    watcher is registered after the monitor so the monitor's WS sub-task
+    stops first on shutdown.
     """
     from weather_forecast.services.position_monitor import (
         PositionMonitorService,
@@ -59,6 +62,8 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
+    scheduler = start_scheduler()
+    services.register(scheduler)
     clob = ClobClientWrapper(settings)
     services.register(
         TradingService(
@@ -83,14 +88,15 @@ def _build_services(settings: Settings) -> ServiceRegistry:
 async def amain() -> None:
     """Async main: drive the event loop, supervise services.
 
-    Sets up the scheduler, builds the service registry, starts all
+    Builds the service registry (which creates and registers the
+    scheduler alongside every other long-lived service), starts all
     services (each service.start() returns once its task is
     scheduled — it does not block for the service's lifetime), then
     blocks on a shutdown event until SIGTERM/SIGINT. The finally block
-    stops all services and shuts down the scheduler.
+    stops all services — the scheduler is stopped by the registry
+    along with every other service.
     """
     settings = get_settings()
-    scheduler = start_scheduler()
     services = _build_services(settings)
 
     loop = asyncio.get_running_loop()
@@ -108,13 +114,10 @@ async def amain() -> None:
         logger.info("All services started; awaiting shutdown signal")
         await shutdown_event.wait()
     finally:
-        # Best-effort: stop all services regardless of how we got here
-        # (signal, cancellation, or an exception escaping start_all).
         try:
             await services.stop_all()
         except Exception:  # noqa: BLE001
             logger.exception("Error during service shutdown")
-        scheduler.shutdown(wait=True)
 
 
 def main() -> None:
@@ -125,7 +128,7 @@ def main() -> None:
     loop, drives ``amain`` to completion, and closes the loop on exit.
     The signal handlers installed in ``amain`` set a shutdown event
     that ``amain`` awaits; on signal, ``amain`` enters its ``finally``
-    block to stop services and shut down the scheduler.
+    block to stop all services.
     """
     logging.basicConfig(
         level=logging.INFO,

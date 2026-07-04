@@ -17,10 +17,13 @@ from typing import TYPE_CHECKING, cast
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.config import get_settings
 from weather_forecast.jobs.job import Job, JobContext, Schedule
 from weather_forecast.jobs.trading_pipeline import TradingPipelineJob
+from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -71,7 +74,19 @@ class JobSnapshot:
     schedule: list[tuple[int, int]]
 
 
-class GlobalScheduler:
+class SchedulerConfig(BaseSettings):
+    """Configuration for the global scheduler.
+
+    Attributes:
+        timezone: Timezone for cron evaluation (default UTC).
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", env_prefix="SCHEDULER__")
+
+    timezone: str = Field(default="UTC")
+
+
+class GlobalScheduler(Service):
     """Global scheduler that manages scheduled jobs.
 
     Responsibilities:
@@ -82,13 +97,14 @@ class GlobalScheduler:
         - Support pause/resume and manual trigger.
     """
 
-    def __init__(self, timezone: str = "UTC") -> None:
+    def __init__(self, config: SchedulerConfig) -> None:
         """Initialize the scheduler.
 
         Args:
-            timezone: Timezone for cron evaluation (default UTC).
+            config: Validated scheduler configuration.
         """
-        self._timezone = timezone
+        super().__init__("scheduler", "Global Scheduler")
+        self._timezone = config.timezone
         self._jobs: dict[str, Job] = {}
         self._apscheduler: BackgroundScheduler | None = None
         self._shutdown_event = threading.Event()
@@ -118,25 +134,52 @@ class GlobalScheduler:
         self._jobs.pop(job_id, None)
         self._trigger_ids.pop(job_id, None)
 
-    def start(self) -> None:
-        """Start the background scheduler and install signal handlers."""
+    async def _run(self) -> None:
+        """Not used — scheduler is thread-based, managed via start/stop overrides."""
+        raise NotImplementedError("GlobalScheduler uses start/stop overrides")
+
+    async def start(self) -> None:
+        """Start the background scheduler and register cron triggers.
+
+        Service lifecycle override — APScheduler is thread-based so there
+        is no asyncio task to manage. Idempotent: no-op if the engine is
+        already running.
+        """
         if self._apscheduler is not None and self._apscheduler.running:
             logger.warning("GlobalScheduler already running")
             return
-
+        self._mark_starting()
         self._apscheduler = BackgroundScheduler(timezone=self._timezone)
-
         for job in self._jobs.values():
             if not job.is_paused:
                 self._schedule_job(job)
-
         self._apscheduler.start()
         for job in self._jobs.values():
             self._update_next_run(job)
+        self._mark_running()
         logger.info("GlobalScheduler started with %d job(s)", len(self._jobs))
 
+    async def stop(self) -> None:
+        """Stop the scheduler gracefully.
+
+        Service lifecycle override — shuts down the APScheduler engine
+        and marks the service stopped. Idempotent: no-op if already
+        stopped.
+        """
+        if self._apscheduler is None:
+            self._mark_stopped()
+            return
+        self._shutdown_event.set()
+        self._apscheduler.shutdown(wait=True)
+        self._apscheduler = None
+        self._mark_stopped()
+        logger.info("GlobalScheduler shut down")
+
     def shutdown(self, wait: bool = True) -> None:
-        """Shut down the scheduler gracefully.
+        """Shut down the scheduler gracefully (sync, backward-compat).
+
+        Prefer the async :meth:`stop` for lifecycle-managed shutdown.
+        This method bypasses the Service status tracking.
 
         Args:
             wait: If True, waits for the currently executing job to finish.
@@ -145,6 +188,7 @@ class GlobalScheduler:
         if self._apscheduler is not None:
             self._apscheduler.shutdown(wait=wait)
             self._apscheduler = None
+        self._mark_stopped()
         logger.info("GlobalScheduler shut down (wait=%s)", wait)
 
     def run_job_now(self, job_id: str) -> None:
@@ -291,10 +335,15 @@ class GlobalScheduler:
 
 
 def start_scheduler() -> GlobalScheduler:
-    """Create, configure, and start the global scheduler from settings.
+    """Create, configure, and register the trading pipeline job.
+
+    Creates a :class:`GlobalScheduler` with the trading pipeline job
+    registered and sets the module-level singleton. The scheduler is
+    **not started** here — the Service lifecycle (via
+    :meth:`ServiceRegistry.start_all`) handles starting.
 
     Returns:
-        A running GlobalScheduler instance with the trading pipeline registered.
+        A configured GlobalScheduler instance (not yet running).
     """
     settings = get_settings()
     schedule_cfg = settings.schedule
@@ -304,8 +353,8 @@ def start_scheduler() -> GlobalScheduler:
     job = TradingPipelineJob(
         schedule=Schedule(trigger_times=trigger_times),
     )
-    scheduler = GlobalScheduler(timezone="UTC")
+    config = SchedulerConfig(timezone="UTC")
+    scheduler = GlobalScheduler(config)
     scheduler.register(job)
-    scheduler.start()
     set_global_scheduler(scheduler)
     return scheduler
