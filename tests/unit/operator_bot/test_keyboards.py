@@ -43,18 +43,35 @@ def _make_view(
     cond: str = "c1",
     entry_price: float = 0.50,
     current_price: float = 0.50,
+    direction: str = "YES",
 ) -> PositionView:
-    return PositionView(
+    """Build a single-leg Position for keyboard tests (T-059).
+
+    T-059: ``PositionView`` is now an alias for :class:`Position`.
+    The old ``market_question`` field is no longer on the model (it
+    lives on the join with ``markets``); the helper accepts it for
+    API compatibility but the keyboard code reads ``condition_id``
+    from the leg instead.
+    """
+    from weather_forecast.models.position import PositionLeg
+
+    leg = PositionLeg(
         id=pid,
-        trade_id=f"t{pid}",
+        position_id=pid,
         condition_id=cond,
         token_id=f"tok{pid}",
-        side="BUY",
+        direction=direction,  # type: ignore[arg-type]
         entry_price=entry_price,
         current_price=current_price,
         size=1.0,
         opened_at="2026-07-03 12:00:00",
-        market_question=market_question,
+        order_id="order-1",
+    )
+    return PositionView(
+        id=pid,
+        run_id=f"r{pid}",
+        opened_at="2026-07-03 12:00:00",
+        legs=[leg],
     )
 
 
@@ -160,25 +177,16 @@ class TestPositionsKeyboard:
         assert cba.action == "close_all"
         assert cbp.action == "close_profitable"
 
-    def test_long_question_trims_button_text(self) -> None:
-        """A > 64-char question results in a trimmed button label."""
-        # Build a question long enough to overflow the 64-char button
-        # limit after the ``Close #N `` prefix and the split-on-?
-        # truncation. The keyboard splits the question on "?" and
-        # takes the first 24 chars, but if the full label is still
-        # > 64 we trim and add "...".
-        long_q = (
-            "Will the highest temperature in Greater Metropolitan London "
-            "be above 22C tomorrow afternoon or evening (UTC)?" * 4
-        )
-        kb = positions_keyboard([_make_view(1, market_question=long_q)], profitable_threshold=0.0)
+    def test_long_condition_id_truncated_to_8_chars(self) -> None:
+        """T-059: the button label uses the first 8 chars of the leg's
+        condition_id. A long condition_id is truncated, not the whole
+        label (the label is always short).
+        """
+        long_cond = "cond-" + "x" * 80
+        kb = positions_keyboard([_make_view(1, cond=long_cond)], profitable_threshold=0.0)
         button_text = kb.inline_keyboard[0][0].text
-        # The label is either the trimmed form (with "...") or the
-        # short form (under 64 chars). The trim kicks in only when
-        # ``len(button_text) > 64``.
-        assert len(button_text) <= 67
-        if button_text != f"Close #1 {long_q.split('?')[0][:24]}":
-            assert button_text.endswith("...")
+        # The condition prefix is truncated to 8 chars.
+        assert button_text == "Close #1 cond-xxx"
 
     def test_no_question_uses_short_condition_id(self) -> None:
         kb = positions_keyboard(

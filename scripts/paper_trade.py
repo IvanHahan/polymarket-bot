@@ -276,9 +276,7 @@ async def _run_paper_trade(
     results = await strategy.run_cities(city_keys=city_keys)
 
     total_signals = sum(r.signals_found for r in results)
-    print(
-        f"Strategy complete: {len(results)} cities, {total_signals} signals"
-    )
+    print(f"Strategy complete: {len(results)} cities, {total_signals} signals")
 
     # Load records from DB
     conn = get_connection()

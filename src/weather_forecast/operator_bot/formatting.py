@@ -13,10 +13,10 @@ from __future__ import annotations
 from datetime import datetime
 
 from weather_forecast.jobs import JobSnapshot
+from weather_forecast.models.position import Position
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
-    PositionView,
     StatisticsView,
 )
 from weather_forecast.services.service import ServiceSnapshot
@@ -54,8 +54,13 @@ def escape_md2(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def format_positions(positions: list[PositionView]) -> str:
+def format_positions(positions: list[Position]) -> str:
     """Render the open-positions list as a MarkdownV2 message.
+
+    A position with one or more legs renders one line per leg (the
+    leg is the atomic unit of exposure; the position is the
+    aggregate). For a single-leg position (today's case) this is
+    one line per position.
 
     Args:
         positions: Positions to render (most-recently-opened first).
@@ -72,18 +77,22 @@ def format_positions(positions: list[PositionView]) -> str:
         )
 
     lines: list[str] = ["*Open positions*", ""]
-    for idx, p in enumerate(positions, start=1):
-        # Numeric index for human reference (1-based; matches the
-        # "Close #N" button label).
-        side_marker = "🟢" if p.side == "BUY" else "🔴"
-        current = f"@ `{p.current_price:.4f}`" if p.current_price is not None else "@ _unknown_"
-        question = p.market_question or f"condition `{p.condition_id[:8]}`"
-        lines.append(
-            f"{idx}\\. {side_marker} *#{escape_md2(str(p.id))}* "
-            f"\\| entry `{p.entry_price:.4f}` {current} "
-            f"\\| size `{p.size:g}`"
-        )
-        lines.append(f"   {escape_md2(question)}")
+    idx = 0
+    for p in positions:
+        for leg in p.open_legs:
+            idx += 1
+            side_marker = "🟢" if leg.direction == "YES" else "🔴"
+            current = (
+                f"@ `{leg.current_price:.4f}`" if leg.current_price is not None else "@ _unknown_"
+            )
+            condition = f"condition `{leg.condition_id[:8]}`"
+            lines.append(
+                f"{idx}\\. {side_marker} *#{escape_md2(str(p.id))}* "
+                f"\\({escape_md2(leg.direction)}\\) "
+                f"\\| entry `{leg.entry_price:.4f}` {current} "
+                f"\\| size `{leg.size:g}`"
+            )
+            lines.append(f"   {escape_md2(condition)}")
     lines.append("")
     lines.append(f"_Total:_ {len(positions)} open position{'s' if len(positions) != 1 else ''}")
     return "\n".join(lines)

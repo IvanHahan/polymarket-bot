@@ -1,9 +1,9 @@
-"""WebSocket price monitor as a Service (T-049, T-052).
+"""WebSocket price monitor as a Service (T-049, T-052, T-059).
 
 The bot's long-lived price monitor: subscribes to the Polymarket CLOB
 WebSocket for the open positions, and emits a ``position_exit`` event
-via the :class:`EventBus` when a position's price moves by the configured
-delta.
+via the :class:`EventBus` when a position's legs collectively hit the
+take-profit or stop-loss threshold.
 
 Lifecycle (T-052 split)
 -----------------------
@@ -16,7 +16,7 @@ driven by a single :meth:`PositionMonitorService.refresh` entry point:
   is only started when the watch list is non-empty; :meth:`stop` stops
   that sub-task.
 - :meth:`refresh` reloads the open positions from the DB, rebuilds the
-  watch list, subscribes any newly-added ``condition_id`` on an active
+  watch list, subscribes any newly-added condition on an active
   connection, and gates the WS sub-task (starts it when the first
   position appears, stops it when the list empties). A DB error is
   caught and logged — the monitor keeps its existing watch list and
@@ -28,6 +28,20 @@ driven by a single :meth:`PositionMonitorService.refresh` entry point:
   on the bus and pops the position inline (prevents repeat signals); the
   next ``refresh`` realigns the watch list with the DB.
 - **Shutdown:** :meth:`stop` cancels the WS sub-task and marks stopped.
+
+Multi-leg (T-059)
+-----------------
+A position contains one or more :class:`PositionLeg` rows. The
+monitor subscribes to every leg's ``token_id`` (positions with
+multiple legs span multiple WS subscriptions). On each tick the
+monitor updates the matching leg's ``current_price`` and evaluates
+the position's exit conditions:
+
+- **Take-profit** fires when every open leg has crossed its price
+  target AND the position's aggregate net P&L (after estimated
+  close fees) is positive.
+- **Stop-loss** fires when any open leg has crossed its stop-loss
+  threshold. Stop-loss is price-only (cut losses fast).
 """
 
 from __future__ import annotations
@@ -36,7 +50,6 @@ import asyncio
 import contextlib
 import json
 import logging
-from dataclasses import dataclass
 from typing import Any
 
 import websockets
@@ -47,7 +60,8 @@ from websockets.exceptions import ConnectionClosed
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import get_bus
-from weather_forecast.operator.service import _row_to_position_view
+from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.operator.service import _row_to_position
 from weather_forecast.services.service import Service, ServiceStatus
 
 logger = logging.getLogger(__name__)
@@ -62,7 +76,8 @@ class PriceMonitorConfig(BaseSettings):
     """Configuration for the WebSocket price monitor service.
 
     The deltas are the fallback values used when (re)building the watch
-    list from the DB — the DB row carries no per-position exit config.
+    list from the DB — the DB row carries no per-position exit config
+    (positions are written with the configured default deltas).
 
     Attributes:
         price_target_delta: The price improvement required to trigger
@@ -99,14 +114,15 @@ class ExitSignal:
     """An exit signal emitted when a price target or stop loss is hit.
 
     Attributes:
-        token_id: The Polymarket token ID.
+        token_id: The Polymarket token ID that triggered the signal
+            (the leg's token, not the position's).
         condition_id: The market condition ID.
         position_id: The position row ID.
-        entry_price: The price at which the position was entered.
-        current_price: The current market price.
+        leg_id: The leg row ID that triggered the signal.
+        entry_price: The price at which the leg was entered.
+        current_price: The current market price (the leg's tick).
         target_delta: The price move that triggered the signal.
-        direction: ``"BUY_YES"`` or ``"BUY_NO"`` — the side of the
-            original trade.
+        direction: ``"YES"`` or ``"NO"`` — the leg's direction.
         reason: ``"take_profit"`` or ``"stop_loss"``.
     """
 
@@ -115,6 +131,7 @@ class ExitSignal:
         token_id: str,
         condition_id: str,
         position_id: int,
+        leg_id: int,
         entry_price: float,
         current_price: float,
         target_delta: float,
@@ -124,6 +141,7 @@ class ExitSignal:
         self.token_id = token_id
         self.condition_id = condition_id
         self.position_id = position_id
+        self.leg_id = leg_id
         self.entry_price = entry_price
         self.current_price = current_price
         self.target_delta = target_delta
@@ -131,140 +149,106 @@ class ExitSignal:
         self.reason = reason
 
 
-@dataclass
-class PositionWatch:
-    """An open position being watched by the monitor.
-
-    Attributes:
-        token_id: Polymarket token ID.
-        condition_id: Market condition ID.
-        position_id: Position row ID.
-        entry_price: Price at which the position was entered.
-        size: Position size in shares.
-        direction: ``"BUY_YES"`` or ``"BUY_NO"``.
-        target_delta: Price improvement required to trigger a
-            take-profit exit (default 0.20). The take-profit is
-            **fee-aware**: it also requires the net P&L (after the
-            open-leg fee already paid and the estimated close-leg
-            fee) to be positive. See :func:`_should_exit`.
-        stop_loss_delta: Adverse price move that triggers a
-            stop-loss exit (default 0.20). Stop-loss is
-            **price-only** — we want to cut losses fast, not wait
-            for fees to "recover".
-        fee_rate: Polymarket taker fee rate that applied at open
-            time (denormalized from the trade for the close-fee
-            estimate). ``None`` for pre-fee-tracking positions; the
-            monitor treats ``None`` as zero fees.
-        open_fee: Open-leg fee already paid (USDC), snapshotted from
-            ``positions.fees_paid`` when the watch was created.
-            ``0.0`` for pre-fee-tracking positions.
-    """
-
-    token_id: str
-    condition_id: str
-    position_id: int
-    entry_price: float
-    size: float
-    direction: str
-    target_delta: float = 0.20
-    stop_loss_delta: float = 0.20
-    fee_rate: float | None = None
-    open_fee: float = 0.0
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
-def _gross_pnl(position: PositionWatch, current_price: float) -> float:
-    """Compute the gross (pre-fee) mark-to-market P&L for a position.
+def _leg_gross_pnl(leg: PositionLeg, current_price: float) -> float:
+    """Compute the gross (pre-fee) mark-to-market P&L for a leg.
 
     Positive when the price has moved in our favour; negative when
-    against us. ``BUY_YES``: profit when current > entry. ``BUY_NO``:
-    profit when current < entry.
+    against us. ``YES``: profit when current > entry. ``NO``: profit
+    when current < entry.
     """
-    if position.direction == "BUY_YES":
-        return (current_price - position.entry_price) * position.size
-    if position.direction == "BUY_NO":
-        return (position.entry_price - current_price) * position.size
-    return 0.0
+    if leg.direction == "YES":
+        return (current_price - leg.entry_price) * leg.size
+    return (leg.entry_price - current_price) * leg.size
 
 
-def _estimated_net_pnl(position: PositionWatch, current_price: float) -> float:
-    """Compute the estimated net P&L if the position were closed now.
+def _position_estimated_net_pnl(position: Position) -> float | None:
+    """Compute the estimated net P&L if all open legs were closed now.
 
-    Net of the open-leg fee already paid (snapshotted on the watch)
-    and the estimated close-leg fee computed via the conservative
-    taker-fee model. For pre-fee-tracking positions
-    (``fee_rate is None``) the result is just the gross P&L.
+    Net of the open-leg fees already paid (cumulative) and the
+    estimated close-leg fees for the open legs (computed via the
+    conservative taker-fee model). Closed legs contribute their
+    already-realised net P&L (gross at exit - closed-leg fees).
+
+    Returns ``None`` if any leg is missing a mark price (no
+    current_price for an open leg, no exit_price for a closed leg).
+    For pre-fee-tracking legs (``fee_rate is None``) the open-leg
+    fee is the leg's recorded ``fees_paid`` (which is 0.0 for
+    pre-fee-tracking legs); the close-leg fee is 0.0 too.
     """
-    gross = _gross_pnl(position, current_price)
-    if position.fee_rate is None:
-        return gross
-    close_fee = compute_taker_fee(position.size, current_price, position.fee_rate)
-    return gross - position.open_fee - close_fee
+    total = 0.0
+    for leg in position.legs:
+        if leg.status == "closed":
+            price = leg.exit_price
+        else:
+            price = leg.current_price
+        if price is None:
+            return None
+        if leg.direction == "YES":
+            gross = (price - leg.entry_price) * leg.size
+        else:
+            gross = (leg.entry_price - price) * leg.size
+        # Leg's net contribution: gross minus its cumulative fees_paid
+        # (which is open-fee for open legs, open+close for closed).
+        total += gross - leg.fees_paid
+        # Add the estimated close fee for still-open legs
+        if leg.status == "open" and leg.fee_rate is not None:
+            total -= compute_taker_fee(leg.size, price, leg.fee_rate)
+    return total
 
 
-def _should_exit(position: PositionWatch, current_price: float) -> bool:
-    """Check whether the current price warrants a take-profit signal.
+def _should_take_profit(position: Position) -> bool:
+    """Check whether a position warrants a take-profit signal.
 
     Two checks, both must pass:
 
-    1. **Price target** — for ``BUY_YES`` positions: exit if price
-       has risen by at least ``target_delta``. For ``BUY_NO``
-       positions: exit if price has fallen by at least
-       ``target_delta``.
-    2. **Net P&L is positive** — the position is actually
-       profitable AFTER fees. We estimate the close-leg fee from
-       the position's stored ``fee_rate`` and the current price,
-       then subtract it (plus the open-leg fee already paid) from
-       the gross mark-to-market. The position only exits if this
-       estimate is positive. The rationale: at the conservative
-       taker-fee rate (0.05 for weather, 0.07 for crypto), a small
-       price move (e.g. 0.025) can be entirely consumed by the
-       open + close fees — exiting on the price target alone
-       would lock in a small loss for the operator. The fee-aware
-       check ensures we never exit a position that is, on net, a
-       loss.
+    1. **Price target** — for every open leg, the leg's current price
+       has crossed its per-leg target (the leg's price target is the
+       position's ``target_delta`` for YES-legs: ``entry + target``;
+       for NO-legs: ``entry - target``).
+    2. **Net P&L is positive** — the position's aggregate estimated
+       net P&L (after estimated close fees) is positive.
 
-    For pre-fee-tracking positions (``fee_rate is None``) the
-    fee check is skipped — these are dev artefacts from before the
-    fee-tracking migration and should not be fee-aware.
+    The fee-aware check is skipped for legs without a fee_rate
+    (pre-fee-tracking); the existing price-target behavior is
+    preserved for those.
     """
-    if position.direction == "BUY_YES":
-        price_target_hit = current_price >= position.entry_price + position.target_delta
-    elif position.direction == "BUY_NO":
-        price_target_hit = current_price <= position.entry_price - position.target_delta
-    else:
-        return False
-
-    if not price_target_hit:
-        return False
-
-    # Fee-aware check: the position must be net profitable.
-    if position.fee_rate is None:
-        return True
-    return _estimated_net_pnl(position, current_price) > 0
+    for leg in position.open_legs:
+        price = leg.current_price
+        if price is None:
+            return False
+        if leg.direction == "YES":
+            if price < leg.entry_price + position.target_delta:
+                return False
+        else:  # NO
+            if price > leg.entry_price - position.target_delta:
+                return False
+    net_pnl = _position_estimated_net_pnl(position)
+    return net_pnl is not None and net_pnl > 0
 
 
-def _should_stop_loss(position: PositionWatch, current_price: float) -> bool:
-    """Check whether the current price warrants a stop-loss signal.
+def _should_stop_loss(position: Position) -> PositionLeg | None:
+    """Check whether any open leg has crossed its stop-loss threshold.
 
-    For ``BUY_YES`` positions: stop if price has fallen by at least
-    ``stop_loss_delta``. For ``BUY_NO`` positions: stop if price has
-    risen by at least ``stop_loss_delta``.
-
-    Stop-loss is **price-only**: we want to cut losses fast, not
-    wait for fees to "recover" or for the price to swing back.
-    The fee on the closing order is paid regardless and is
-    accounted for in the position's ``fees_paid`` at close time.
+    Returns the first crossing leg (or None). Stop-loss is
+    price-only — we cut losses fast, we do not wait for fees to
+    "recover".
     """
-    if position.direction == "BUY_YES":
-        return current_price <= position.entry_price - position.stop_loss_delta
-    if position.direction == "BUY_NO":
-        return current_price >= position.entry_price + position.stop_loss_delta
-    return False
+    for leg in position.open_legs:
+        price = leg.current_price
+        if price is None:
+            continue
+        if leg.direction == "YES":
+            if price <= leg.entry_price - position.stop_loss_delta:
+                return leg
+        else:  # NO
+            if price >= leg.entry_price + position.stop_loss_delta:
+                return leg
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +272,7 @@ class PositionMonitorService(Service):
     def __init__(self, config: PriceMonitorConfig) -> None:
         super().__init__("price_monitor", "WebSocket Price Monitor")
         self._config = config
-        self._positions: dict[str, PositionWatch] = {}
+        self._positions: dict[int, Position] = {}
         self._bus = get_bus()
         self._ws: Any | None = None
         self._ws_task: asyncio.Task[None] | None = None
@@ -298,13 +282,7 @@ class PositionMonitorService(Service):
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Start the monitor: refresh the watch list, then mark running.
-
-        :meth:`refresh` loads open positions from the DB and starts the
-        WS sub-task if there is anything to watch. Overrides the base
-        class: the monitor manages its own WS sub-task rather than
-        owning a long-running ``_run`` task.
-        """
+        """Start the monitor: refresh the watch list, then mark running."""
         if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
             return
         self._mark_starting()
@@ -328,8 +306,8 @@ class PositionMonitorService(Service):
         """Reload open positions from the DB and gate the WS sub-task.
 
         Rebuilds ``_positions`` from the current DB state (the single
-        source of truth), subscribes any newly-added ``condition_id`` on
-        an active connection, and starts / stops the WS sub-task so the
+        source of truth), subscribes any newly-added condition on an
+        active connection, and starts / stops the WS sub-task so the
         socket only runs while there is something to watch. A DB error
         is caught and logged — the existing watch list is kept and the
         service stays ``RUNNING``.
@@ -337,37 +315,22 @@ class PositionMonitorService(Service):
         try:
             conn = await async_connection.get_async_connection()
             try:
-                rows = await queries_async.get_open_positions_with_metadata(conn)
+                rows = await queries_async.get_open_positions_with_legs(conn)
             finally:
                 await conn.close()
         except Exception:
             logger.exception("PositionMonitor: refresh failed; keeping current watch list")
             return
 
-        new_positions: dict[str, PositionWatch] = {}
+        new_positions: dict[int, Position] = {}
         for row in rows:
-            view = _row_to_position_view(row)
-            # Subscribe a newly-added condition on an already-connected socket.
-            if view.token_id not in self._positions and self._ws is not None:
-                await self._subscribe_condition(view.condition_id)
-            new_positions[view.token_id] = PositionWatch(
-                token_id=view.token_id,
-                condition_id=view.condition_id,
-                position_id=view.id,
-                entry_price=view.entry_price,
-                size=view.size,
-                direction="BUY_YES" if view.side == "BUY" else "BUY_NO",
-                target_delta=self._config.price_target_delta,
-                stop_loss_delta=self._config.stop_loss_delta,
-                # Feed the fee-aware exit check: the position's
-                # denormalized fee_rate (set by the trading service
-                # at open time) and the cumulative open-leg fee
-                # already paid (== positions.fees_paid for an open
-                # position; the close-leg fee is added at close
-                # time and is not the monitor's concern).
-                fee_rate=view.fee_rate,
-                open_fee=view.fees_paid,
-            )
+            pos = _row_to_position(row["position"], row["legs"])
+            # Subscribe any newly-added condition on an active connection.
+            if pos.id not in self._positions and self._ws is not None:
+                for leg in pos.legs:
+                    if leg.status == "open":
+                        await self._subscribe_condition(leg.condition_id)
+            new_positions[pos.id] = pos
 
         self._positions = new_positions
 
@@ -416,12 +379,7 @@ class PositionMonitorService(Service):
                 )
 
     async def _ws_loop(self) -> None:
-        """Connect, subscribe the watch list, listen; reconnect with backoff.
-
-        The loop runs as a sub-task that is started / stopped by
-        :meth:`refresh`. Cancellation (via :meth:`_stop_ws_loop`)
-        propagates at the next ``await`` point.
-        """
+        """Connect, subscribe the watch list, listen; reconnect with backoff."""
         backoff = _INITIAL_BACKOFF_SECONDS
 
         while True:
@@ -432,7 +390,11 @@ class PositionMonitorService(Service):
                     ping_timeout=10,
                 ) as ws:
                     self._ws = ws
-                    condition_ids = {p.condition_id for p in self._positions.values()}
+                    condition_ids: set[str] = set()
+                    for pos in self._positions.values():
+                        for leg in pos.legs:
+                            if leg.status == "open":
+                                condition_ids.add(leg.condition_id)
                     for cid in condition_ids:
                         await ws.send(json.dumps({**_SUBSCRIBE_TEMPLATE, "market": cid}))
                     backoff = _INITIAL_BACKOFF_SECONDS
@@ -488,43 +450,63 @@ class PositionMonitorService(Service):
         except (ValueError, TypeError):
             return
 
-        position = self._positions.get(token_id)
-        if position is None:
+        # Find the position/leg pair for this token
+        position, leg = self._find_by_token(token_id)
+        if position is None or leg is None:
             return
 
-        if _should_exit(position, current_price):
-            reason = "take_profit"
-            delta = position.target_delta
-        elif _should_stop_loss(position, current_price):
-            reason = "stop_loss"
-            delta = position.stop_loss_delta
-        else:
-            return
+        # Update the leg's current_price on the in-memory Position.
+        # ``PositionLeg`` is a frozen Pydantic model (the persisted
+        # state is immutable), so we bypass the freeze with
+        # ``object.__setattr__`` — this is the canonical Pydantic
+        # idiom for in-place mutation of a frozen model and is safe
+        # because the model is local to this service. The DB is
+        # updated separately by the operator service's
+        # ``_fetch_and_update_current_price`` for UI display; the
+        # monitor's job is the in-memory tick state.
+        object.__setattr__(leg, "current_price", current_price)
 
-        signal = ExitSignal(
-            token_id=position.token_id,
-            condition_id=position.condition_id,
-            position_id=position.position_id,
-            entry_price=position.entry_price,
-            current_price=current_price,
-            target_delta=delta,
-            direction=position.direction,
-            reason=reason,
-        )
-        logger.info(
-            "PositionMonitor: %s signal token=%s entry=%.4f current=%.4f delta=%.4f direction=%s",
-            reason,
-            position.token_id[:8],
-            position.entry_price,
-            current_price,
-            delta,
-            position.direction,
-        )
-        try:
-            self._on_exit(signal)
-        except Exception:
-            logger.exception("PositionMonitor: exit callback raised an exception")
-        self._positions.pop(token_id, None)
+        if _should_take_profit(position):
+            self._on_exit(
+                ExitSignal(
+                    token_id=leg.token_id,
+                    condition_id=leg.condition_id,
+                    position_id=position.id,
+                    leg_id=leg.id,
+                    entry_price=leg.entry_price,
+                    current_price=current_price,
+                    target_delta=position.target_delta,
+                    direction=leg.direction,
+                    reason="take_profit",
+                )
+            )
+            self._positions.pop(position.id, None)
+        elif (stop_leg := _should_stop_loss(position)) is not None:
+            self._on_exit(
+                ExitSignal(
+                    token_id=stop_leg.token_id,
+                    condition_id=stop_leg.condition_id,
+                    position_id=position.id,
+                    leg_id=stop_leg.id,
+                    entry_price=stop_leg.entry_price,
+                    current_price=current_price,
+                    target_delta=position.stop_loss_delta,
+                    direction=stop_leg.direction,
+                    reason="stop_loss",
+                )
+            )
+            self._positions.pop(position.id, None)
+
+    def _find_by_token(
+        self,
+        token_id: str,
+    ) -> tuple[Position | None, PositionLeg | None]:
+        """Find the position + leg whose ``token_id`` matches the tick."""
+        for pos in self._positions.values():
+            for leg in pos.legs:
+                if leg.token_id == token_id:
+                    return pos, leg
+        return None, None
 
     def _on_exit(self, signal: ExitSignal) -> None:
         """Emit ``position_exit`` on the bus for the ``TradingService``."""
@@ -532,6 +514,7 @@ class PositionMonitorService(Service):
             "position_exit",
             {
                 "position_id": signal.position_id,
+                "leg_id": signal.leg_id,
                 "token_id": signal.token_id,
                 "exit_price": signal.current_price,
             },
@@ -541,8 +524,7 @@ class PositionMonitorService(Service):
 __all__ = [
     "ExitSignal",
     "PositionMonitorService",
-    "PositionWatch",
     "PriceMonitorConfig",
-    "_should_exit",
     "_should_stop_loss",
+    "_should_take_profit",
 ]

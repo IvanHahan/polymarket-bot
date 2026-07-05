@@ -25,13 +25,10 @@ from collections.abc import Sequence  # noqa: TC003  (used at runtime in execute
 from pathlib import Path
 from typing import Any
 
-# Reuse the sync migration paths so the async and sync tests exercise
-# the exact same DDL. New migrations append to this tuple in lockstep
-# with their postgres-side siblings — see ``migrations/README.md`` rule 2.
-_MIGRATION_PATHS: tuple[Path, ...] = (
-    Path(__file__).resolve().parents[3] / "migrations" / "001_initial.sql",
-    Path(__file__).resolve().parents[3] / "migrations" / "002_trade_fees.sql",
-)
+# Path to the project's single schema file (T-059). Reuses the same
+# schema as the sync sqlite backend; the schema is dialect-portable
+# apart from a small translation layer in the postgres backend.
+_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 
 class AsyncSqliteCursor:
@@ -139,29 +136,9 @@ class AsyncSqliteConnection:
 
 
 def _ensure_schema(sync_conn: sqlite3.Connection) -> None:
-    """Run the project's migrations (sync, one-shot at first connect).
-
-    Reuses :data:`migrations/001_initial.sql` and
-    :data:`migrations/002_trade_fees.sql` exactly as the sync
-    :mod:`weather_forecast.db.sqlite_backend` does — no async-specific
-    migration file. Idempotency for re-runs is handled the same way
-    (tolerate ``duplicate column`` on ``ADD COLUMN``); statements are
-    executed one at a time so a duplicate-column error on one does
-    not abort the rest of the migration.
-    """
-    from weather_forecast.db.sqlite_backend import _strip_line_comments
-
-    for path in _MIGRATION_PATHS:
-        sql = _strip_line_comments(path.read_text(encoding="utf-8"))
-        for raw in sql.split(";"):
-            stmt = raw.strip()
-            if not stmt:
-                continue
-            try:
-                sync_conn.execute(stmt)
-            except sqlite3.OperationalError as exc:
-                if "duplicate column" not in str(exc):
-                    raise
+    """Run the project schema against *sync_conn* (sync, one-shot)."""
+    sql = _SCHEMA_PATH.read_text(encoding="utf-8")
+    sync_conn.executescript(sql)
 
 
 async def connect(database: str) -> AsyncSqliteConnection:

@@ -6,6 +6,10 @@ Two things must hold:
   2. The renderers produce MarkdownV2-safe strings (no raw
      underscores / asterisks / brackets in the output that would
      break the parser).
+
+T-059: ``format_positions`` consumes :class:`Position` (a list of
+:class:`PositionLeg` rows). Single-leg positions work without a
+code change; multi-leg positions render one line per leg.
 """
 
 from __future__ import annotations
@@ -18,10 +22,10 @@ import pytest
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.jobs import JobSnapshot  # noqa: E402
+from weather_forecast.models.position import Position, PositionLeg  # noqa: E402
 from weather_forecast.operator.models import (  # noqa: E402
     CloseResult,
     CloseResults,
-    PositionView,
     StatisticsView,
 )
 from weather_forecast.operator_bot.formatting import (  # noqa: E402
@@ -87,60 +91,71 @@ class TestFormatPositions:
         assert "__" not in out.replace("\\\\_", "").replace("__", "")
 
     def test_single_position(self) -> None:
-        p = PositionView(
+        leg = PositionLeg(
             id=1,
-            trade_id="t1",
+            position_id=1,
             condition_id="c1",
             token_id="tok1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.55,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
-            market_question="Will the temperature in London be 22°C?",
+        )
+        p = Position(
+            id=1,
+            run_id="r1",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
         assert "Open positions" in out
         assert "#1" in out
         assert "0.5000" in out
         assert "0.5500" in out
-        assert "Will the temperature" in out
-        # No raw underscores in the question text (would break parser).
-        # The question has none anyway, but this pins the invariant.
+        assert "c1" in out
 
     def test_escapes_market_question_special_chars(self) -> None:
-        """A question with reserved chars is rendered with backslashes."""
-        p = PositionView(
+        """Reserved chars in condition_id are escaped."""
+        leg = PositionLeg(
             id=2,
-            trade_id="t2",
-            condition_id="c2",
+            position_id=2,
+            condition_id="cond (special)_chars",
             token_id="tok2",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
             current_price=0.40,
             size=2.0,
             opened_at="2026-07-03 12:00:00",
-            market_question="Will it rain (or hail)?",
+        )
+        p = Position(
+            id=2,
+            run_id="r2",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
-        # Parentheses must be escaped.
+        # Parentheses in the (truncated) condition display are escaped.
         assert "\\(" in out
         assert "\\)" in out
-        # But the text content is still there.
-        assert "rain" in out
-        assert "hail" in out
 
     def test_handles_no_current_price(self) -> None:
-        p = PositionView(
+        leg = PositionLeg(
             id=3,
-            trade_id="t3",
+            position_id=3,
             condition_id="c3",
             token_id="tok3",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=None,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
+        )
+        p = Position(
+            id=3,
+            run_id="r3",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
         # The "no current price" marker is present.
@@ -148,52 +163,91 @@ class TestFormatPositions:
 
     def test_uses_short_id_when_no_question(self) -> None:
         """A position without a cached question falls back to condition_id prefix."""
-        p = PositionView(
+        leg = PositionLeg(
             id=4,
-            trade_id="t4",
+            position_id=4,
             condition_id="abc12345xyz",
             token_id="tok4",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.50,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
-            market_question=None,
+        )
+        p = Position(
+            id=4,
+            run_id="r4",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
         assert "abc12345" in out
 
     def test_pluralisation(self) -> None:
         """``Total:`` line uses ``position`` / ``positions`` correctly."""
-        one = PositionView(
+        leg1 = PositionLeg(
             id=1,
-            trade_id="t1",
+            position_id=1,
             condition_id="c1",
             token_id="tok1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.50,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
         )
-        out = format_positions([one])
+        p1 = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg1])
+        out = format_positions([p1])
         # Singular: 1 open position (no 's' before the trailing chars).
         assert out.endswith("1 open position")
 
-        two = PositionView(
+        leg2 = PositionLeg(
             id=2,
-            trade_id="t2",
+            position_id=2,
             condition_id="c2",
             token_id="tok2",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
             current_price=0.50,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
         )
-        out = format_positions([one, two])
+        p2 = Position(id=2, run_id="r2", opened_at="2026-07-03 12:00:00", legs=[leg2])
+        out = format_positions([p1, p2])
         # Plural: 2 open positions
         assert out.endswith("2 open positions")
+
+    def test_multi_leg_position_renders_one_line_per_leg(self) -> None:
+        """A position with 2 legs renders both legs as separate entries."""
+        leg1 = PositionLeg(
+            id=10,
+            position_id=5,
+            condition_id="c1",
+            token_id="yes-tok",
+            direction="YES",
+            entry_price=0.30,
+            current_price=0.35,
+            size=10.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        leg2 = PositionLeg(
+            id=11,
+            position_id=5,
+            condition_id="c1",
+            token_id="no-tok",
+            direction="NO",
+            entry_price=0.70,
+            current_price=0.65,
+            size=10.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        p = Position(id=5, run_id="r5", opened_at="2026-07-03 12:00:00", legs=[leg1, leg2])
+        out = format_positions([p])
+        # Two legs -> two lines, both with the same position id prefix.
+        assert "YES" in out
+        assert "NO" in out
+        # One position aggregate
+        assert "1 open position" in out
 
 
 # ---------------------------------------------------------------------------

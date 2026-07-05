@@ -185,7 +185,13 @@ class TestExecute:
         assert result.success is True
         assert result.data == {
             "cities": [
-                {"city": "London", "run_id": "abc", "success": True, "error": "", "signals_found": 2}
+                {
+                    "city": "London",
+                    "run_id": "abc",
+                    "success": True,
+                    "error": "",
+                    "signals_found": 2,
+                }
             ],
             "total": 1,
             "signals": 2,
@@ -255,8 +261,11 @@ class TestEvaluateMarket:
         )
         clob = MagicMock()
         result = strategy._evaluate_market(
-            market, mock_ensemble, SimpleNamespace(name="London"),
-            "r1", clob,
+            market,
+            mock_ensemble,
+            SimpleNamespace(name="London"),
+            "r1",
+            clob,
         )
         assert result is False
 
@@ -270,13 +279,19 @@ class TestEvaluateMarket:
         )
         clob = MagicMock()
         result = strategy._evaluate_market(
-            market, mock_ensemble, SimpleNamespace(name="London"),
-            "r1", clob,
+            market,
+            mock_ensemble,
+            SimpleNamespace(name="London"),
+            "r1",
+            clob,
         )
         assert result is False
 
     def test_clob_failure_returns_false(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace, mock_market: SimpleNamespace
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
     ) -> None:
         clob = MagicMock()
         clob.get_midpoint_price.side_effect = RuntimeError("CLOB down")
@@ -284,12 +299,18 @@ class TestEvaluateMarket:
         from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
-            mean=21.0, std=0.5, model_count=2, model_names=["ecmwf", "gfs"],
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
             confidence="high",
         )
 
         with (
-            patch("weather_forecast.strategies.weather_strategy.compute_ensemble", return_value=ensemble_result),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
                 "weather_forecast.strategies.weather_strategy.map_to_buckets",
@@ -297,8 +318,11 @@ class TestEvaluateMarket:
             ),
         ):
             result = strategy._evaluate_market(
-                mock_market, mock_ensemble, SimpleNamespace(name="London"),
-                "r1", clob,
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
             )
         assert result is False
 
@@ -317,12 +341,18 @@ class TestEvaluateMarket:
         from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
-            mean=21.0, std=0.5, model_count=2, model_names=["ecmwf", "gfs"],
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
             confidence="high",
         )
 
         with (
-            patch("weather_forecast.strategies.weather_strategy.compute_ensemble", return_value=ensemble_result),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
                 "weather_forecast.strategies.weather_strategy.map_to_buckets",
@@ -331,32 +361,50 @@ class TestEvaluateMarket:
             patch("weather_forecast.strategies.weather_strategy.detect_edge", return_value=None),
         ):
             result = strategy._evaluate_market(
-                market, mock_ensemble, SimpleNamespace(name="London"),
-                "r1", clob,
+                market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
             )
         assert result is False
 
     def test_low_confidence_skipped(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace, mock_market: SimpleNamespace
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
     ) -> None:
         clob = MagicMock()
 
         from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
-            mean=21.0, std=3.0, model_count=2, model_names=["ecmwf", "gfs"],
+            mean=21.0,
+            std=3.0,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
             confidence="low",
         )
 
-        with patch("weather_forecast.strategies.weather_strategy.compute_ensemble", return_value=ensemble_result):
+        with patch(
+            "weather_forecast.strategies.weather_strategy.compute_ensemble",
+            return_value=ensemble_result,
+        ):
             result = strategy._evaluate_market(
-                mock_market, mock_ensemble, SimpleNamespace(name="London"),
-                "r1", clob,
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
             )
         assert result is False
 
     def test_emits_signal_with_kelly_fraction(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace, mock_market: SimpleNamespace
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
     ) -> None:
         clob = MagicMock()
         clob.get_midpoint_price.return_value = 0.20
@@ -365,13 +413,19 @@ class TestEvaluateMarket:
         from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
-            mean=21.0, std=0.5, model_count=2, model_names=["ecmwf", "gfs"],
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
             confidence="high",
         )
 
         bus = MagicMock()
         with (
-            patch("weather_forecast.strategies.weather_strategy.compute_ensemble", return_value=ensemble_result),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
                 "weather_forecast.strategies.weather_strategy.map_to_buckets",
@@ -388,8 +442,11 @@ class TestEvaluateMarket:
             patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
         ):
             result = strategy._evaluate_market(
-                mock_market, mock_ensemble, SimpleNamespace(name="London"),
-                "r1", clob,
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
             )
         assert result is True
         bus.emit.assert_called_once()
@@ -403,7 +460,10 @@ class TestEvaluateMarket:
         assert payload["price"] == pytest.approx(0.21)
 
     def test_emits_buy_no_signal(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace, mock_market: SimpleNamespace
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
     ) -> None:
         clob = MagicMock()
         clob.get_midpoint_price.return_value = 0.80
@@ -412,13 +472,19 @@ class TestEvaluateMarket:
         from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
-            mean=21.0, std=0.5, model_count=2, model_names=["ecmwf", "gfs"],
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
             confidence="high",
         )
 
         bus = MagicMock()
         with (
-            patch("weather_forecast.strategies.weather_strategy.compute_ensemble", return_value=ensemble_result),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
                 "weather_forecast.strategies.weather_strategy.map_to_buckets",
@@ -435,8 +501,11 @@ class TestEvaluateMarket:
             patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
         ):
             result = strategy._evaluate_market(
-                mock_market, mock_ensemble, SimpleNamespace(name="London"),
-                "r1", clob,
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
             )
         assert result is True
         payload = bus.emit.call_args[0][1]
@@ -444,7 +513,10 @@ class TestEvaluateMarket:
         assert payload["price"] == pytest.approx(0.79)
 
     def test_zero_kelly_does_not_emit(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace, mock_market: SimpleNamespace
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
     ) -> None:
         clob = MagicMock()
         clob.get_midpoint_price.return_value = 0.50
@@ -453,13 +525,19 @@ class TestEvaluateMarket:
         from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
-            mean=21.0, std=0.5, model_count=2, model_names=["ecmwf", "gfs"],
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
             confidence="high",
         )
 
         bus = MagicMock()
         with (
-            patch("weather_forecast.strategies.weather_strategy.compute_ensemble", return_value=ensemble_result),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
                 "weather_forecast.strategies.weather_strategy.map_to_buckets",
@@ -476,8 +554,11 @@ class TestEvaluateMarket:
             patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
         ):
             result = strategy._evaluate_market(
-                mock_market, mock_ensemble, SimpleNamespace(name="London"),
-                "r1", clob,
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
             )
         assert result is False
         bus.emit.assert_not_called()

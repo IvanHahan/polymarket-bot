@@ -23,12 +23,12 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.config import Settings, get_settings
 from weather_forecast.db import async_connection
 from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
+from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.models.trade import OrderResult
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
-    PositionView,
     StatisticsView,
 )
 
@@ -74,29 +74,28 @@ async def _seed_open_position(
     conn: Any,
     *,
     position_id: int = 1,
-    trade_id: str = "t1",
+    leg_id: int | None = None,
     run_id: str | None = None,
     condition_id: str = "c1",
     token_id: str = "tok1",
-    side: str = "BUY",
+    direction: str = "YES",
     entry_price: float = 0.50,
     current_price: float | None = None,
+    exit_price: float | None = None,
     size: float = 1.0,
     market_question: str | None = None,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
-    """Insert a run + trade + position (and optional market) for testing.
+    if leg_id is None:
+        leg_id = position_id  # default: vary by position to avoid UNIQUE conflicts
+    """Insert a run + position + leg (and optional market) for testing.
 
-    ``run_id`` defaults to ``"r{position_id}"`` so multiple seeds in the
-    same DB don't collide on the runs primary key.
+    T-059: the trade concept is gone; the position row is the
+    aggregate, the leg row is the atomic exposure.
 
-    ``fee_rate`` is persisted on both the trade and position rows when
-    provided (the position denormalizes the trade's rate for the
-    close path). ``fees_paid`` is persisted on the position row when
-    provided (the cumulative fee; for open positions this is just the
-    open-leg fee). ``None`` / ``0.0`` defaults leave the new fee
-    columns NULL / zero (pre-fee-tracking behaviour).
+    ``run_id`` defaults to ``"r{position_id}"`` so multiple seeds in
+    the same DB don't collide on the runs primary key.
     """
     if run_id is None:
         run_id = f"r{position_id}"
@@ -106,37 +105,28 @@ async def _seed_open_position(
     await (
         await conn.execute(
             """
-        INSERT INTO trades
-            (id, run_id, condition_id, token_id, side, price, size, status,
-             fee_rate)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'filled', ?)
-        """,
-            (
-                trade_id,
-                run_id,
-                condition_id,
-                token_id,
-                side,
-                entry_price,
-                size,
-                fee_rate,
-            ),
+            INSERT INTO positions
+                (id, run_id, status, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'open', 0.20, 0.20)
+            """,
+            (position_id, run_id),
         )
     ).close()
     if current_price is None:
         await (
             await conn.execute(
                 """
-            INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price, size, status,
-                 fee_rate, fees_paid)
-            VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, size, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
             """,
                 (
+                    leg_id,
                     position_id,
-                    trade_id,
                     condition_id,
                     token_id,
+                    direction,
                     entry_price,
                     size,
                     fee_rate,
@@ -148,16 +138,17 @@ async def _seed_open_position(
         await (
             await conn.execute(
                 """
-            INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price, current_price, size, status,
-                 fee_rate, fees_paid)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, current_price, size, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
             """,
                 (
+                    leg_id,
                     position_id,
-                    trade_id,
                     condition_id,
                     token_id,
+                    direction,
                     entry_price,
                     current_price,
                     size,
@@ -178,78 +169,139 @@ async def _seed_open_position(
         ).close()
 
 
+async def _seed_closed_position(
+    conn: Any,
+    *,
+    position_id: int = 1,
+    leg_id: int = 1,
+    run_id: str | None = None,
+    condition_id: str = "c1",
+    token_id: str = "tok1",
+    direction: str = "YES",
+    entry_price: float = 0.50,
+    exit_price: float = 0.55,
+    size: float = 1.0,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
+) -> None:
+    """Insert a run + closed position + closed leg (T-059)."""
+    if run_id is None:
+        run_id = f"r{position_id}"
+    await (
+        await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
+    ).close()
+    await (
+        await conn.execute(
+            """
+            INSERT INTO positions
+                (id, run_id, status, opened_at, closed_at, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'closed', '2026-07-03 00:00:00', '2026-07-03 12:00:00', 0.20, 0.20)
+            """,
+            (position_id, run_id),
+        )
+    ).close()
+    await (
+        await conn.execute(
+            """
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, exit_price, size, status, fee_rate, fees_paid,
+                 opened_at, closed_at, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
+                    '2026-07-03 00:00:00', '2026-07-03 12:00:00', 'order-1')
+            """,
+            (
+                leg_id,
+                position_id,
+                condition_id,
+                token_id,
+                direction,
+                entry_price,
+                exit_price,
+                size,
+                fee_rate,
+                fees_paid,
+            ),
+        )
+    ).close()
+
+
 # ---------------------------------------------------------------------------
-# PositionView.is_profitable
+# Position.is_leg_profitable
 # ---------------------------------------------------------------------------
 
 
-class TestIsProfitable:
-    """PositionView.is_profitable is the threshold-driven filter."""
+class TestIsLegProfitable:
+    """Position.is_leg_profitable is the threshold-driven filter (per leg)."""
 
-    def test_buy_profitable_when_current_above_entry_plus_threshold(self) -> None:
-        v = PositionView(
+    def test_yes_leg_profitable_when_current_above_entry_plus_threshold(self) -> None:
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.60,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
         )
-        assert v.is_profitable(0.05) is True
-        assert v.is_profitable(0.10) is True
-        assert v.is_profitable(0.20) is False  # 0.60 < 0.50 + 0.20
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg, 0.05) is True
+        assert p.is_leg_profitable(leg, 0.10) is True
+        assert p.is_leg_profitable(leg, 0.20) is False  # 0.60 < 0.50 + 0.20
 
-    def test_sell_profitable_when_current_below_entry_minus_threshold(self) -> None:
-        v = PositionView(
+    def test_no_leg_profitable_when_current_below_entry_minus_threshold(self) -> None:
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
             current_price=0.40,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
         )
-        assert v.is_profitable(0.05) is True
-        assert v.is_profitable(0.10) is True
-        assert v.is_profitable(0.20) is False  # 0.40 > 0.50 - 0.20
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg, 0.05) is True
+        assert p.is_leg_profitable(leg, 0.10) is True
+        assert p.is_leg_profitable(leg, 0.20) is False  # 0.40 > 0.50 - 0.20
 
     def test_no_current_price_never_profitable(self) -> None:
-        v = PositionView(
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=None,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
         )
-        assert v.is_profitable(0.0) is False
-        assert v.is_profitable(0.50) is False
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg, 0.0) is False
+        assert p.is_leg_profitable(leg, 0.50) is False
 
     def test_exact_threshold_does_count(self) -> None:
         """``>=`` boundary: current == entry + threshold IS profitable."""
-        v = PositionView(
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.55,
             size=1.0,
             opened_at="2026-07-03 12:00:00",
         )
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
         # current 0.55, entry 0.50, threshold 0.05 -> 0.55 >= 0.55 -> True
-        assert v.is_profitable(0.05) is True
+        assert p.is_leg_profitable(leg, 0.05) is True
         # current 0.55, entry 0.50, threshold 0.06 -> 0.55 < 0.56 -> False
-        assert v.is_profitable(0.06) is False
+        assert p.is_leg_profitable(leg, 0.06) is False
 
 
 # ---------------------------------------------------------------------------
@@ -410,11 +462,14 @@ class TestCloseWithSharedDb:
 
         verify = await async_connection.get_async_connection(temp_db)
         try:
-            rows = await (
-                await verify.execute("SELECT status, current_price FROM positions WHERE id = 1")
+            pos_rows = await (
+                await verify.execute("SELECT status FROM positions WHERE id = 1")
             ).fetchall()
-            assert rows[0]["status"] == "closed"
-            assert rows[0]["current_price"] == 0.50
+            assert pos_rows[0]["status"] == "closed"
+            leg_rows = await (
+                await verify.execute("SELECT exit_price FROM position_legs WHERE position_id = 1")
+            ).fetchall()
+            assert leg_rows[0]["exit_price"] == 0.50
         finally:
             await verify.close()
 
@@ -505,16 +560,14 @@ class TestCloseWithSharedDb:
         await _seed_open_position(
             seed,
             position_id=11,
-            trade_id="t11",
             token_id="tok11",
-            current_price=0.50,
+            exit_price=0.50,
         )
         await _seed_open_position(
             seed,
             position_id=12,
-            trade_id="t12",
             token_id="tok12",
-            current_price=0.50,
+            exit_price=0.50,
         )
         await seed.close()
 
@@ -565,26 +618,28 @@ class TestCloseWithSharedDb:
     ) -> None:
         """close_profitable only closes positions meeting the threshold."""
         seed = await async_connection.get_async_connection(temp_db)
+        # position 20: YES, current 0.80 (above threshold +0.20) -> profitable
         await _seed_open_position(
             seed,
             position_id=20,
             current_price=0.80,
             entry_price=0.50,
         )
+        # position 21: YES, current 0.55 (below threshold) -> not profitable
         await _seed_open_position(
             seed,
             position_id=21,
-            trade_id="t21",
             token_id="tok21",
             current_price=0.55,
             entry_price=0.50,
         )
+        # position 22: NO, current 0.29 (below threshold of 0.30) -> profitable
         await _seed_open_position(
             seed,
             position_id=22,
-            trade_id="t22",
             token_id="tok22",
-            current_price=0.71,
+            direction="NO",
+            current_price=0.29,
             entry_price=0.50,
         )
         await seed.close()
@@ -624,24 +679,20 @@ async def _seed_closed_position(
     conn: Any,
     *,
     position_id: int,
-    trade_id: str,
+    leg_id: int | None = None,
     run_id: str | None = None,
     condition_id: str = "c1",
     token_id: str = "tok1",
-    side: str = "BUY",
+    direction: str = "YES",
     entry_price: float,
-    current_price: float | None,
+    exit_price: float,
     size: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
-    """Seed a closed position row (with the exit price stored as current_price).
-
-    ``fee_rate`` is persisted on both the trade and position rows when
-    provided; ``fees_paid`` is the cumulative USDC fees for the
-    position (open leg + close leg). ``None`` / ``0.0`` defaults leave
-    the fee columns NULL / zero.
-    """
+    if leg_id is None:
+        leg_id = position_id
+    """Seed a closed position + closed leg (T-059)."""
     if run_id is None:
         run_id = f"r{position_id}"
     await (
@@ -650,41 +701,33 @@ async def _seed_closed_position(
     await (
         await conn.execute(
             """
-            INSERT INTO trades
-                (id, run_id, condition_id, token_id, side, price, size, status,
-                 fee_rate)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'filled', ?)
+            INSERT INTO positions
+                (id, run_id, status, opened_at, closed_at, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'closed',
+                    '2026-07-01 12:00:00', '2026-07-02 12:00:00',
+                    0.20, 0.20)
             """,
-            (
-                trade_id,
-                run_id,
-                condition_id,
-                token_id,
-                side,
-                entry_price,
-                size,
-                fee_rate,
-            ),
+            (position_id, run_id),
         )
     ).close()
     await (
         await conn.execute(
             """
-            INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price,
-                 current_price, size, status, opened_at, closed_at,
-                 fee_rate, fees_paid)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'closed',
-                    '2026-07-01 12:00:00', '2026-07-02 12:00:00',
-                    ?, ?)
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, exit_price, size, status, fee_rate, fees_paid,
+                 opened_at, closed_at, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
+                    '2026-07-01 12:00:00', '2026-07-02 12:00:00', 'order-1')
             """,
             (
+                leg_id,
                 position_id,
-                trade_id,
                 condition_id,
                 token_id,
+                direction,
                 entry_price,
-                current_price,
+                exit_price,
                 size,
                 fee_rate,
                 fees_paid,
@@ -711,7 +754,7 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # BUY entry 0.50 size 2, current 0.70 -> profit = (0.70-0.50)*2 = 0.40
+        # YES entry 0.50 size 2, current 0.70 -> profit = (0.70-0.50)*2 = 0.40
         await _seed_open_position(
             seed, position_id=1, current_price=0.70, entry_price=0.50, size=2.0
         )
@@ -736,13 +779,12 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # SELL entry 0.50 size 1, current 0.30 -> profit = (0.50-0.30)*1 = 0.20
+        # NO direction: entry 0.50, current 0.30 -> profit = (0.50-0.30)*1 = 0.20
         await _seed_open_position(
             seed,
             position_id=2,
-            trade_id="t2",
             token_id="tok2",
-            side="SELL",
+            direction="NO",
             current_price=0.30,
             entry_price=0.50,
         )
@@ -763,7 +805,7 @@ class TestComputeStatistics:
     async def test_open_position_without_current_price_excluded(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
-        """A position with current_price=NULL doesn't contribute to unrealized P&L."""
+        """A position with exit_price=NULL doesn't contribute to unrealized P&L."""
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
         await _seed_open_position(seed, position_id=3, current_price=None, entry_price=0.50)
@@ -790,11 +832,10 @@ class TestComputeStatistics:
         await _seed_closed_position(
             seed,
             position_id=10,
-            trade_id="t10",
             run_id="r10",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.80,
+            exit_price=0.80,
             size=2.0,
         )
         await seed.close()
@@ -822,11 +863,10 @@ class TestComputeStatistics:
         await _seed_closed_position(
             seed,
             position_id=11,
-            trade_id="t11",
             run_id="r11",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.30,
+            exit_price=0.30,
             size=2.0,
         )
         await seed.close()
@@ -853,11 +893,10 @@ class TestComputeStatistics:
         await _seed_closed_position(
             seed,
             position_id=12,
-            trade_id="t12",
             run_id="r12",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
-            current_price=0.20,
+            exit_price=0.20,
             size=1.0,
         )
         await seed.close()
@@ -885,21 +924,19 @@ class TestComputeStatistics:
         await _seed_closed_position(
             seed,
             position_id=2,
-            trade_id="t2",
             run_id="r2",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.70,
+            exit_price=0.70,
             size=2.0,
         )
         await _seed_closed_position(
             seed,
             position_id=3,
-            trade_id="t3",
             run_id="r3",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.40,
+            exit_price=0.40,
             size=1.0,
         )
         await seed.close()
@@ -932,21 +969,19 @@ class TestComputeStatistics:
         await _seed_closed_position(
             seed,
             position_id=1,
-            trade_id="t1",
             run_id="r1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.70,
+            exit_price=0.70,
             size=1.0,
         )
         await _seed_closed_position(
             seed,
             position_id=2,
-            trade_id="t2",
             run_id="r2",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.30,
+            exit_price=0.30,
             size=1.0,
         )
         await seed.close()
@@ -1020,11 +1055,10 @@ class TestComputeStatisticsFees:
         await _seed_closed_position(
             seed,
             position_id=1,
-            trade_id="t1",
             run_id="r1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.80,
+            exit_price=0.80,
             size=1.0,
             fee_rate=0.05,
             fees_paid=0.0205,
@@ -1053,11 +1087,10 @@ class TestComputeStatisticsFees:
         await _seed_closed_position(
             seed,
             position_id=1,
-            trade_id="t1",
             run_id="r1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.70,
+            exit_price=0.70,
             size=1.0,
             # fee_rate / fees_paid default to None / 0
         )
@@ -1096,11 +1129,10 @@ class TestComputeStatisticsFees:
         await _seed_closed_position(
             seed,
             position_id=2,
-            trade_id="t2",
             run_id="r2",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.70,
+            exit_price=0.70,
             size=2.0,
             fee_rate=0.05,
             fees_paid=0.046,  # 0.025 open + 0.021 close
@@ -1109,11 +1141,10 @@ class TestComputeStatisticsFees:
         await _seed_closed_position(
             seed,
             position_id=3,
-            trade_id="t3",
             run_id="r3",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.30,
+            exit_price=0.30,
             size=1.0,
             fee_rate=0.05,
             fees_paid=0.023,  # 0.0125 open + 0.0105 close

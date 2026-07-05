@@ -109,44 +109,24 @@ def _get_metrics(
         or 0
     )
 
-    # Trades by status
-    trades_placed = (
+    # Legs (T-059): each position_leg was placed as an order that
+    # filled. Failed orders don't persist, so trades_failed is
+    # always 0 (we keep the field for API compatibility but its
+    # meaning has changed; see ADR — to be written).
+    legs_placed = (
         _query_scalar(
             conn,
-            f"""SELECT COUNT(*) FROM trades
-            WHERE run_id IN (
+            f"""SELECT COUNT(*) FROM position_legs l
+            JOIN positions p ON l.position_id = p.id
+            WHERE p.run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
             tuple(params),
         )
         or 0
     )
-
-    trades_filled = (
-        _query_scalar(
-            conn,
-            f"""SELECT COUNT(*) FROM trades
-            WHERE status = 'filled'
-            AND run_id IN (
-                SELECT id FROM runs WHERE 1=1 {date_filter}
-            )""",
-            tuple(params),
-        )
-        or 0
-    )
-
-    trades_failed = (
-        _query_scalar(
-            conn,
-            f"""SELECT COUNT(*) FROM trades
-            WHERE status LIKE 'failed%'
-            AND run_id IN (
-                SELECT id FROM runs WHERE 1=1 {date_filter}
-            )""",
-            tuple(params),
-        )
-        or 0
-    )
+    legs_filled = legs_placed  # every leg was a filled order
+    legs_failed = 0  # failed orders don't create legs
 
     # Positions
     open_positions = (
@@ -157,38 +137,41 @@ def _get_metrics(
         _query_scalar(conn, "SELECT COUNT(*) FROM positions WHERE status = 'closed'") or 0
     )
 
-    # Edge: average price difference between trades and some baseline
-    # (simplified: use trade price as a proxy for "edge captured")
+    # Edge: average entry price across legs as a proxy for "edge captured"
     avg_price = _query_scalar(
         conn,
-        f"""SELECT AVG(price) FROM trades
-            WHERE run_id IN (
+        f"""SELECT AVG(l.entry_price) FROM position_legs l
+            JOIN positions p ON l.position_id = p.id
+            WHERE p.run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
         tuple(params),
     )
     avg_edge = float(avg_price) if avg_price is not None else None
 
-    # Win rate: filled trades where exit price > entry price
+    # Win rate: closed legs where exit price moved in our favour.
+    # ``direction`` (YES/NO) replaces the legacy ``side`` (BUY/SELL).
     win_query = f"""
-        SELECT COUNT(*) FROM positions p
-        JOIN trades t ON p.trade_id = t.id
+        SELECT COUNT(*) FROM position_legs l
+        JOIN positions p ON l.position_id = p.id
         WHERE p.status = 'closed'
+        AND l.status = 'closed'
         AND (
-            (t.side = 'BUY' AND p.current_price > p.entry_price)
-            OR (t.side = 'SELL' AND p.current_price < p.entry_price)
+            (l.direction = 'YES' AND l.exit_price > l.entry_price)
+            OR (l.direction = 'NO' AND l.exit_price < l.entry_price)
         )
-        AND t.run_id IN (SELECT id FROM runs WHERE 1=1 {date_filter})
+        AND p.run_id IN (SELECT id FROM runs WHERE 1=1 {date_filter})
     """
     wins = _query_scalar(conn, win_query, tuple(params)) or 0
 
     total_closed = (
         _query_scalar(
             conn,
-            f"""SELECT COUNT(*) FROM positions p
-            JOIN trades t ON p.trade_id = t.id
+            f"""SELECT COUNT(*) FROM position_legs l
+            JOIN positions p ON l.position_id = p.id
             WHERE p.status = 'closed'
-            AND t.run_id IN (
+            AND l.status = 'closed'
+            AND p.run_id IN (
                 SELECT id FROM runs WHERE 1=1 {date_filter}
             )""",
             tuple(params),
@@ -196,20 +179,20 @@ def _get_metrics(
         or 0
     )
     win_rate = wins / total_closed if total_closed > 0 else None
-
-    # Total PnL (simplified approximation)
+    # Total PnL (simplified approximation; T-059 uses legs)
     pnl_query = f"""
         SELECT COALESCE(SUM(
             CASE
-                WHEN t.side = 'BUY' THEN (p.current_price - p.entry_price) * p.size
-                WHEN t.side = 'SELL' THEN (p.entry_price - p.current_price) * p.size
+                WHEN l.direction = 'YES' THEN (l.exit_price - l.entry_price) * l.size
+                WHEN l.direction = 'NO' THEN (l.entry_price - l.exit_price) * l.size
                 ELSE 0
             END
         ), 0)
-        FROM positions p
-        JOIN trades t ON p.trade_id = t.id
+        FROM position_legs l
+        JOIN positions p ON l.position_id = p.id
         WHERE p.status = 'closed'
-        AND t.run_id IN (SELECT id FROM runs WHERE 1=1 {date_filter})
+        AND l.status = 'closed'
+        AND p.run_id IN (SELECT id FROM runs WHERE 1=1 {date_filter})
     """
     total_pnl = float(_query_scalar(conn, pnl_query, tuple(params)) or 0.0)
 
@@ -225,9 +208,9 @@ def _get_metrics(
         pipeline_runs=pipeline_runs,
         pipeline_runs_per_day=round(pipeline_runs / days, 2),
         forecasts_recorded=forecasts,
-        trades_placed=trades_placed,
-        trades_filled=trades_filled,
-        trades_failed=trades_failed,
+        trades_placed=legs_placed,
+        trades_filled=legs_filled,
+        trades_failed=legs_failed,
         open_positions=open_positions,
         closed_positions=closed_positions,
         avg_edge=avg_edge,

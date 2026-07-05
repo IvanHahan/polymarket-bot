@@ -102,13 +102,12 @@ def positions_keyboard(
     rows: list[list[InlineKeyboardButton]] = []
 
     # Per-position close button. The id is the integer position row id.
+    # T-059: ``market_question`` is no longer on the position (it lived
+    # on the join with ``markets``). We use the first leg's
+    # ``condition_id`` prefix as the label.
     for p in positions:
-        # Shorten the label to keep the button readable.
-        if p.market_question:
-            label = p.market_question.split("?")[0][:24]
-            button_text = f"Close #{p.id} {label}"
-        else:
-            button_text = f"Close #{p.id} {p.condition_id[:8]}"
+        first_leg_cond = p.legs[0].condition_id if p.legs else ""
+        button_text = f"Close #{p.id} {first_leg_cond[:8]}"
         # Telegram caps button text at 64 visible chars; trim if needed.
         if len(button_text) > 64:
             button_text = button_text[:61] + "..."
@@ -139,7 +138,10 @@ def positions_keyboard(
                 callback_data=PositionsCallback(action="close_all").pack(),
             )
         )
-    if any(p.is_profitable(profitable_threshold) for p in positions):
+    if any(
+        any(p.is_leg_profitable(leg, profitable_threshold) for leg in p.open_legs)
+        for p in positions
+    ):
         batch_buttons.append(
             InlineKeyboardButton(
                 text="💰 Close profitable",

@@ -181,13 +181,19 @@ class WeatherStrategy(Strategy):
             for city_key, city_cfg in cities.items():
                 try:
                     result = await self._run_city(
-                        city_key, city_cfg, run_id, http_client,
-                        clob_wrapper, gamma_client,
+                        city_key,
+                        city_cfg,
+                        run_id,
+                        http_client,
+                        clob_wrapper,
+                        gamma_client,
                     )
                     results.append(result)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception(
-                        "[%s] Unhandled error in %s strategy", run_id, city_cfg.name,
+                        "[%s] Unhandled error in %s strategy",
+                        run_id,
+                        city_cfg.name,
                     )
                     results.append(
                         CityResult(
@@ -235,17 +241,21 @@ class WeatherStrategy(Strategy):
         # -- Fetch + bias-correct --
         ensemble = await self._fetch_and_correct(city_key, city_cfg, run_id, http_client)
         if ensemble is None:
-            return CityResult(city=city_cfg.name, run_id=run_id, success=False, error="Forecast fetch failed")
+            return CityResult(
+                city=city_cfg.name, run_id=run_id, success=False, error="Forecast fetch failed"
+            )
 
         for model_name, forecast in ensemble.model_forecasts.items():
             for date, temp in zip(forecast.dates, forecast.temperatures, strict=False):
-                queries.insert_forecast({
-                    "run_id": run_id,
-                    "city": city_cfg.name,
-                    "model": model_name,
-                    "forecast_date": date,
-                    "temperature": temp,
-                })
+                queries.insert_forecast(
+                    {
+                        "run_id": run_id,
+                        "city": city_cfg.name,
+                        "model": model_name,
+                        "forecast_date": date,
+                        "temperature": temp,
+                    }
+                )
 
         # -- Discover markets --
         markets = self._find_markets(city_cfg, run_id, gamma_client, clob_wrapper)
@@ -299,7 +309,10 @@ class WeatherStrategy(Strategy):
                     corrected[model_name] = apply_bias(forecast, factor)
                     logger.debug(
                         "[%s] Applied bias correction for %s/%s: %.3f°C",
-                        run_id, city_cfg.name, model_name, factor.bias,
+                        run_id,
+                        city_cfg.name,
+                        model_name,
+                        factor.bias,
                     )
                 else:
                     corrected[model_name] = forecast
@@ -334,7 +347,9 @@ class WeatherStrategy(Strategy):
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "[%s] Failed to persist market %s: %s",
-                        run_id, market.condition_id[:8], exc,
+                        run_id,
+                        market.condition_id[:8],
+                        exc,
                     )
             filtered = city_markets.filter_by_liquidity(
                 self._resolved_settings.trading.min_liquidity
@@ -343,7 +358,9 @@ class WeatherStrategy(Strategy):
         except Exception as exc:  # noqa: BLE001
             logger.error(
                 "[%s] Market discovery failed for %s: %s",
-                run_id, city_cfg.name, exc,
+                run_id,
+                city_cfg.name,
+                exc,
             )
             return []
 
@@ -364,7 +381,8 @@ class WeatherStrategy(Strategy):
         if market.bucket_temp is None:
             logger.debug(
                 "[%s] Skipping market %s: no bucket temperature",
-                run_id, market.condition_id[:8],
+                run_id,
+                market.condition_id[:8],
             )
             return False
 
@@ -375,14 +393,18 @@ class WeatherStrategy(Strategy):
         except ValueError as exc:
             logger.warning(
                 "[%s] Ensemble computation failed for %s: %s",
-                run_id, city_cfg.name, exc,
+                run_id,
+                city_cfg.name,
+                exc,
             )
             return False
 
         if ensemble_result.confidence == "low":
             logger.info(
                 "[%s] Skipping %s: low confidence (std=%.2f)",
-                run_id, city_cfg.name, ensemble_result.std,
+                run_id,
+                city_cfg.name,
+                ensemble_result.std,
             )
             return False
 
@@ -397,7 +419,9 @@ class WeatherStrategy(Strategy):
         except ValueError as exc:
             logger.warning(
                 "[%s] Bucket mapping failed for %s: %s",
-                run_id, city_cfg.name, exc,
+                run_id,
+                city_cfg.name,
+                exc,
             )
             return False
 
@@ -410,7 +434,8 @@ class WeatherStrategy(Strategy):
         if forecast_prob is None:
             logger.debug(
                 "[%s] No matching bucket for market temp %.1f",
-                run_id, market.bucket_temp,
+                run_id,
+                market.bucket_temp,
             )
             return False
 
@@ -424,7 +449,9 @@ class WeatherStrategy(Strategy):
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[%s] Failed to get market price for %s: %s",
-                run_id, market.condition_id[:8], exc,
+                run_id,
+                market.condition_id[:8],
+                exc,
             )
             return False
 
@@ -433,7 +460,10 @@ class WeatherStrategy(Strategy):
         if signal is None:
             logger.debug(
                 "[%s] No edge for %s: forecast=%.4f market=%.4f",
-                run_id, market.condition_id[:8], forecast_prob, market_price,
+                run_id,
+                market.condition_id[:8],
+                forecast_prob,
+                market_price,
             )
             return False
 
@@ -446,7 +476,10 @@ class WeatherStrategy(Strategy):
         if f_kelly <= 0:
             logger.debug(
                 "[%s] Kelly <= 0 for %s: forecast=%.4f market=%.4f",
-                run_id, market.condition_id[:8], forecast_prob, market_price,
+                run_id,
+                market.condition_id[:8],
+                forecast_prob,
+                market_price,
             )
             return False
 

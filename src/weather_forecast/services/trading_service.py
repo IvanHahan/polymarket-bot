@@ -1,7 +1,7 @@
-"""Trading service — event-driven order executor.
+"""Trading service — event-driven order executor (T-059 multi-leg).
 
 Listens to three event types on the :class:`EventBus` and executes
-the corresponding trade operations:
+the corresponding position operations:
 
 - ``position_open_request`` — open a new position (pipeline signal).
 - ``position_exit`` — close a position that hit a price target (price
@@ -13,6 +13,15 @@ persistence goes through the async ``queries`` module.  The service is
 the **single process-level owner** of CLOB write operations — no other
 module calls ``place_limit_order``.
 
+Multi-leg (T-059)
+-----------------
+A position contains one or more :class:`PositionLeg` rows. The
+trading service opens a position with one leg per ``OpenRequest`` —
+today every signal from the strategy is a single-leg position, but
+the data model supports N-leg positions without a code change. The
+service also closes individual legs (on a price-target exit the leg
+whose tick triggered the exit is closed, not the whole position).
+
 Lifecycle
 ---------
 The service subclasses :class:`Service` (the process-level async
@@ -20,11 +29,6 @@ abstraction) and overrides :meth:`start` / :meth:`stop` directly: it is
 a pure event subscriber, so ``start`` subscribes to the bus and marks
 ``RUNNING``, and ``stop`` unsubscribes and cancels in-flight handler
 tasks — there is no long-running ``_run`` task blocking on a gate.
-
-Each bus handler is an async function registered directly with the
-:class:`EventBus`. The bus schedules the handler as a task on the
-main event loop; the handler tracks itself in ``_pending_tasks`` for
-graceful shutdown.
 """
 
 from __future__ import annotations
@@ -40,7 +44,7 @@ from weather_forecast.db import queries_async
 from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.engine.fees import compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import get_bus
-from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
+from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
@@ -57,7 +61,14 @@ logger = logging.getLogger(__name__)
 
 
 class OpenRequest(BaseModel):
-    """Payload for ``position_open_request`` events."""
+    """Payload for ``position_open_request`` events.
+
+    A position is opened with one leg per request. For multi-leg
+    positions, the strategy would emit one OpenRequest per leg (each
+    with the same ``run_id``) and the service would group them under
+    a single position via the run correlation. Today every signal is
+    a single-leg position; the API permits more.
+    """
 
     run_id: str = Field(min_length=1)
     condition_id: str = Field(min_length=1)
@@ -68,13 +79,19 @@ class OpenRequest(BaseModel):
     market_price: float = Field(ge=0.01, le=0.99)
     kelly_fraction: float = Field(ge=0.0)
     market_question: str | None = None
-    category: str | None = None  # Polymarket category for fee lookup
+    category: str | None = None
 
 
 class ExitRequest(BaseModel):
-    """Payload for ``position_exit`` events."""
+    """Payload for ``position_exit`` events.
+
+    The ``position_id`` is the aggregate position; ``leg_id`` is the
+    specific leg whose tick triggered the exit. Closing one leg
+    decrements the position's open-leg count.
+    """
 
     position_id: int = Field(gt=0)
+    leg_id: int = Field(gt=0)
     token_id: str = Field(min_length=1)
     exit_price: float = Field(ge=0.01, le=0.99)
 
@@ -97,7 +114,7 @@ _EVENT_CLOSED = "position_closed"
 
 
 # ---------------------------------------------------------------------------
-# Config
+# Outbound event payloads
 # ---------------------------------------------------------------------------
 
 
@@ -105,6 +122,7 @@ class PositionOpenedEvent(BaseModel):
     """Payload for ``position_opened`` events."""
 
     position_id: int = Field(gt=0)
+    leg_id: int = Field(gt=0)
     token_id: str = Field(min_length=1)
     condition_id: str = Field(min_length=1)
     entry_price: float = Field(ge=0.01, le=0.99)
@@ -115,19 +133,29 @@ class PositionOpenedEvent(BaseModel):
 
 
 class PositionClosedEvent(BaseModel):
-    """Payload for ``position_closed`` events."""
+    """Payload for ``position_closed`` events.
+
+    Emitted when a position is fully closed (all legs closed) or when
+    the operator manually closes a position. The bus consumer (the
+    position watcher) uses this to refresh its watch list.
+    """
 
     position_id: int = Field(gt=0)
     token_id: str = Field(min_length=1)
     condition_id: str = Field(min_length=1)
 
 
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
 class TradingServiceConfig(BaseSettings):
     """Configuration for the trading service.
 
     Attributes:
-        target_delta: Default target delta for positions opened by
-            this service (passed to market as the exit condition).
+        target_delta: Default take-profit delta for positions opened
+            by this service.
         stop_loss_delta: Default stop-loss delta for positions opened
             by this service.
         position_budget: Bankroll used to size each position (USD).
@@ -148,7 +176,7 @@ class TradingServiceConfig(BaseSettings):
 
 
 class TradingService(Service):
-    """Event-driven trade executor.
+    """Event-driven position executor.
 
     Subscribes to three bus event types in :meth:`start` via the
     global :class:`EventBus` singleton (:func:`get_bus`), spawns
@@ -172,24 +200,18 @@ class TradingService(Service):
         self._clob = clob
         # When fees is ``None`` (the default for tests that do not
         # care about fee accounting) every order is placed without a
-        # fee rate and the trade rows will have NULL fee columns. The
+        # fee rate and the leg rows will have NULL fee columns. The
         # real wiring in :mod:`weather_forecast.main` always passes
         # ``settings.fees``.
         self._fees = fees
         self._pending_tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
-    # Lifecycle (overrides the base class — see ADR-008)
+    # Lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Subscribe to bus events and mark running.
-
-        Overrides the base class: the trading service is a pure event
-        subscriber — handlers fire as tasks when events arrive, so it
-        manages its subscription state directly rather than blocking
-        a ``_run`` task on a gate.
-        """
+        """Subscribe to bus events and mark running."""
         if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
             return
         self._mark_starting()
@@ -254,11 +276,11 @@ class TradingService(Service):
             task.add_done_callback(self._pending_tasks.discard)
 
     # ------------------------------------------------------------------
-    # Async handlers (the actual business logic)
+    # Open path
     # ------------------------------------------------------------------
 
     async def _handle_open(self, req: OpenRequest) -> None:
-        """Open a new position: sizing -> max-open check -> place order -> DB insert."""
+        """Open a new position (single leg per request)."""
         # ---- Position sizing ----
         if req.kelly_fraction <= 0:
             logger.info(
@@ -290,7 +312,7 @@ class TradingService(Service):
                 )
                 return
 
-            # ---- Idempotency check ----
+            # ---- Idempotency check (same token already has an open leg?) ----
             existing = await queries_async.get_open_position_for_market_async(
                 conn,
                 req.condition_id,
@@ -298,14 +320,14 @@ class TradingService(Service):
             )
             if existing:
                 logger.info(
-                    "TradingService: skip open for condition=%s token=%s (position %d already open)",
+                    "TradingService: skip open for condition=%s token=%s (leg %d already open)",
                     req.condition_id[:8],
                     req.token_id[:8],
                     existing["id"],
                 )
                 return
 
-            # ---- Place order ----
+            # ---- Place the order ----
             fee_rate = (
                 resolve_fee_rate(req.category, self._fees) if self._fees is not None else None
             )
@@ -315,62 +337,35 @@ class TradingService(Service):
             if result is None:
                 return
 
-            trade_id = f"{req.run_id}:{req.condition_id}:{req.token_id}:{req.side}"
-            trade_side = "BUY" if req.side == "BUY_YES" else "SELL"
-
-            # The open-leg fee goes onto the position row as the
-            # initial ``fees_paid`` (close-leg fee is added at close
-            # time by :meth:`_record_close`).
-            open_fee = result.fee_amount
-
+            # ---- Insert position aggregate + leg row ----
+            # The open-leg fee goes onto the leg row as the initial
+            # ``fees_paid`` (close-leg fee is added at close time by
+            # :meth:`_record_close_leg`).
+            direction: Literal["YES", "NO"] = "YES" if req.side == "BUY_YES" else "NO"
             try:
-                await queries_async.insert_trade_async(
-                    conn,
-                    {
-                        "id": trade_id,
-                        "run_id": req.run_id,
-                        "condition_id": req.condition_id,
-                        "token_id": req.token_id,
-                        "side": trade_side,
-                        "price": req.price,
-                        "size": size,
-                        "status": result.status,
-                        "order_id": result.order_id,
-                        "fee_rate": result.fee_rate,
-                    },
-                )
                 position_id = await queries_async.insert_position_async(
                     conn,
                     {
-                        "trade_id": trade_id,
+                        "run_id": req.run_id,
+                        "status": "open",
+                        "target_delta": self._config.target_delta,
+                        "stop_loss_delta": self._config.stop_loss_delta,
+                    },
+                )
+                leg_id = await queries_async.insert_position_leg_async(
+                    conn,
+                    {
+                        "position_id": position_id,
                         "condition_id": req.condition_id,
                         "token_id": req.token_id,
+                        "direction": direction,
                         "entry_price": req.price,
                         "current_price": req.price,
                         "size": size,
                         "status": "open",
                         "fee_rate": result.fee_rate,
-                        "fees_paid": open_fee,
-                    },
-                )
-                logger.info(
-                    "TradingService: opened position id=%d token=%s price=%.2f size=%.2f",
-                    position_id,
-                    req.token_id[:8],
-                    req.price,
-                    size,
-                )
-                self._bus.emit(
-                    _EVENT_OPENED,
-                    {
-                        "position_id": position_id,
-                        "token_id": req.token_id,
-                        "condition_id": req.condition_id,
-                        "entry_price": req.price,
-                        "size": size,
-                        "direction": req.side,
-                        "target_delta": self._config.target_delta,
-                        "stop_loss_delta": self._config.stop_loss_delta,
+                        "fees_paid": result.fee_amount,
+                        "order_id": result.order_id,
                     },
                 )
             except Exception as exc:
@@ -379,30 +374,73 @@ class TradingService(Service):
                     req.token_id[:8],
                     exc,
                 )
+                return
+
+            logger.info(
+                "TradingService: opened position id=%d leg=%d token=%s price=%.2f size=%.2f",
+                position_id,
+                leg_id,
+                req.token_id[:8],
+                req.price,
+                size,
+            )
+            self._bus.emit(
+                _EVENT_OPENED,
+                {
+                    "position_id": position_id,
+                    "leg_id": leg_id,
+                    "token_id": req.token_id,
+                    "condition_id": req.condition_id,
+                    "entry_price": req.price,
+                    "size": size,
+                    "direction": direction,
+                    "target_delta": self._config.target_delta,
+                    "stop_loss_delta": self._config.stop_loss_delta,
+                },
+            )
         finally:
             await conn.close()
 
+    # ------------------------------------------------------------------
+    # Exit and close paths
+    # ------------------------------------------------------------------
+
     async def _handle_exit(self, req: ExitRequest) -> None:
-        """Close a position that hit a price target (auto-exit)."""
+        """Close the leg whose tick tripped the auto-exit (T-059)."""
         conn = await get_async_connection()
         try:
-            row = await self._load_position(conn, req.position_id)
+            row = await self._load_leg(conn, req.leg_id)
             if row is None:
                 return
+            if row["position_id"] != req.position_id:
+                logger.warning(
+                    "TradingService: leg %d does not belong to position %d",
+                    req.leg_id,
+                    req.position_id,
+                )
+                return
+            if row["status"] != "open":
+                logger.warning(
+                    "TradingService: leg %d is not open (status=%s)",
+                    req.leg_id,
+                    row["status"],
+                )
+                return
 
-            close_side = CLOSE_SIDE_MAP[row["trade_side"]]
-            result = await self._place_order(req.token_id, req.exit_price, row["size"], close_side)
+            # Auto-exit sells the leg (we always BUY to open).
+            result = await self._place_order(
+                req.token_id, req.exit_price, row["size"], "SELL", fee_rate=row.get("fee_rate")
+            )
             if result is None:
                 return
 
-            close_fee = self._close_fee(row, req.exit_price)
-            await self._record_close(
+            close_fee = self._close_fee_for_leg(row, req.exit_price)
+            await self._record_close_leg(
                 conn,
                 req.position_id,
-                row["trade_id"],
+                req.leg_id,
                 req.exit_price,
-                result.order_id,
-                row["token_id"],
+                req.token_id,
                 row["condition_id"],
                 close_fee,
             )
@@ -410,33 +448,45 @@ class TradingService(Service):
             await conn.close()
 
     async def _handle_close(self, req: CloseRequest) -> None:
-        """Close a position manually (operator bot request)."""
+        """Close every open leg of a position manually.
+
+        For a single-leg position this closes the one leg. For a
+        multi-leg position all open legs are closed at their own
+        current midpoints. Failures on individual legs are reported
+        via the log but do not abort the others.
+        """
         conn = await get_async_connection()
         try:
-            row = await self._load_position(conn, req.position_id)
-            if row is None:
+            rows = await self._load_open_legs(conn, req.position_id)
+            if not rows:
+                logger.warning(
+                    "TradingService: position %d has no open legs (or does not exist)",
+                    req.position_id,
+                )
                 return
 
-            exit_price = await self._resolve_exit_price(row)
-            if exit_price is None:
-                return
-
-            close_side = CLOSE_SIDE_MAP[row["trade_side"]]
-            result = await self._place_order(row["token_id"], exit_price, row["size"], close_side)
-            if result is None:
-                return
-
-            close_fee = self._close_fee(row, exit_price)
-            await self._record_close(
-                conn,
-                req.position_id,
-                row["trade_id"],
-                exit_price,
-                result.order_id,
-                row["token_id"],
-                row["condition_id"],
-                close_fee,
-            )
+            any_success = False
+            for row in rows:
+                exit_price = await self._resolve_exit_price(row)
+                if exit_price is None:
+                    continue
+                result = await self._place_order(
+                    row["token_id"], exit_price, row["size"], "SELL", fee_rate=row.get("fee_rate")
+                )
+                if result is None:
+                    continue
+                close_fee = self._close_fee_for_leg(row, exit_price)
+                await self._record_close_leg(
+                    conn,
+                    req.position_id,
+                    row["id"],
+                    exit_price,
+                    row["token_id"],
+                    row["condition_id"],
+                    close_fee,
+                )
+                any_success = True
+            del any_success  # success tracked via the DB; the bus emit is below
         finally:
             await conn.close()
 
@@ -458,7 +508,7 @@ class TradingService(Service):
         Returns the :class:`OrderResult` on success, or ``None`` if
         the order failed / was rejected. ``fee_rate`` is forwarded to
         the CLOB wrapper so the result carries the taker-fee estimate
-        that downstream code persists on the trade row.
+        that downstream code persists on the leg row.
         """
         from weather_forecast.models.trade import OrderResult
 
@@ -489,31 +539,45 @@ class TradingService(Service):
 
         return result
 
-    async def _load_position(
+    async def _load_leg(
+        self,
+        conn: AsyncConnection,
+        leg_id: int,
+    ) -> dict[str, Any] | None:
+        """Load a single leg row by id."""
+        cursor = await conn.execute(
+            "SELECT * FROM position_legs WHERE id = ?",
+            (leg_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        if isinstance(row, dict):
+            return row
+        return dict(row)
+
+    async def _load_open_legs(
         self,
         conn: AsyncConnection,
         position_id: int,
-    ) -> dict[str, Any] | None:
-        """Load a position with trade side from the DB.
-
-        Args:
-            conn: Open async database connection.
-            position_id: The position row id.
-
-        Returns the row dict, or ``None`` if not found / not open.
-        """
-        row = await queries_async.get_position_with_trade_async(conn, position_id)
-        if row is None:
-            logger.warning("TradingService: position %d not found", position_id)
-            return None
-        if row["status"] != "open":
-            logger.warning(
-                "TradingService: position %d is not open (status=%s)",
-                position_id,
-                row["status"],
-            )
-            return None
-        return row
+    ) -> list[dict[str, Any]]:
+        """Load all open legs for a position, ordered by leg id."""
+        cursor = await conn.execute(
+            """
+            SELECT * FROM position_legs
+            WHERE position_id = ? AND status = 'open'
+            ORDER BY id ASC
+            """,
+            (position_id,),
+        )
+        rows = await cursor.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                out.append(row)
+            else:
+                out.append(dict(row))
+        return out
 
     async def _resolve_exit_price(self, row: dict[str, Any]) -> float | None:
         """Fetch the current midpoint; fall back to the cached price.
@@ -527,41 +591,52 @@ class TradingService(Service):
 
         if mid is not None and 0.01 <= mid <= 0.99:
             return mid
-        if row.get("current_price") is not None:
-            return row["current_price"]  # type: ignore[no-any-return]
+        cached = row.get("current_price")
+        if cached is not None:
+            return float(cached)
         return None
 
-    async def _record_close(
+    async def _record_close_leg(
         self,
         conn: AsyncConnection,
         position_id: int,
-        trade_id: str,
+        leg_id: int,
         exit_price: float,
-        order_id: str,
         token_id: str,
         condition_id: str,
         close_fee: float = 0.0,
     ) -> None:
-        """Update DB: mark position closed and trade status. Emit ``position_closed``.
+        """Mark a leg closed; if all legs closed, close the position aggregate.
 
-        The ``close_fee`` is added to ``positions.fees_paid`` atomically
-        with the close (open-leg fee was already persisted when the
-        position was opened).
+        The ``close_fee`` is added to ``position_legs.fees_paid``
+        atomically with the close (open-leg fee was already persisted
+        when the leg was opened). After closing, we ask
+        ``maybe_close_position_async`` to mark the aggregate closed
+        iff every leg is closed.
         """
         try:
-            await queries_async.close_position_async(
-                conn, position_id, exit_price, additional_fees=close_fee
-            )
+            await queries_async.close_leg_async(conn, leg_id, exit_price, additional_fees=close_fee)
         except Exception as exc:
             logger.exception(
-                "TradingService: failed to close position %d: %s",
+                "TradingService: failed to close leg %d (position %d): %s",
+                leg_id,
                 position_id,
                 exc,
             )
             return
 
+        try:
+            await queries_async.maybe_close_position_async(conn, position_id)
+        except Exception as exc:
+            logger.exception(
+                "TradingService: maybe_close_position failed for %d: %s",
+                position_id,
+                exc,
+            )
+
         logger.info(
-            "TradingService: closed position %d at %.4f (close_fee=%.4f)",
+            "TradingService: closed leg %d (position %d) at %.4f (close_fee=%.4f)",
+            leg_id,
             position_id,
             exit_price,
             close_fee,
@@ -575,22 +650,9 @@ class TradingService(Service):
             },
         )
 
-        try:
-            await queries_async.update_trade_status_async(conn, trade_id, "closed", order_id)
-        except Exception as exc:
-            logger.exception(
-                "TradingService: failed to update trade status for %s: %s",
-                trade_id,
-                exc,
-            )
-
     @staticmethod
-    def _close_fee(row: dict[str, Any], exit_price: float) -> float:
-        """Compute the close-leg fee (USDC) for a position close.
-
-        Returns 0.0 for pre-fee-tracking positions (``row["fee_rate"]``
-        is ``None``) and 0.0 for zero-rate categories (e.g. geopolitics).
-        """
+    def _close_fee_for_leg(row: dict[str, Any], exit_price: float) -> float:
+        """Compute the close-leg fee (USDC) for a leg close."""
         fee_rate = row.get("fee_rate")
         size = row.get("size")
         if fee_rate is None or size is None:

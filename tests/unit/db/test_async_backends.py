@@ -6,7 +6,7 @@ the T-029 cross-driver decision that the unit suite exercises the
 sqlite path only). Mocks here are sufficient to pin the contract:
 
   - the facade dispatches by URL scheme
-  - the postgres backend reads the right migration file
+  - the postgres backend loads the schema via the translated SQL
   - the postgres backend uses ``row_factory=dict_row``
   - the postgres backend closes the bootstrap connection and returns
     a fresh one for the caller
@@ -23,7 +23,7 @@ import pytest
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.db import async_connection
-from weather_forecast.db.postgres_async_backend import _MIGRATION_PATHS, connect
+from weather_forecast.db.postgres_async_backend import connect
 
 
 class TestAsyncConnectionFacade:
@@ -89,22 +89,26 @@ class TestPostgresAsyncBackend:
 
     The real ``psycopg.AsyncConnection.connect`` is mocked; the test
     pins the contract (url is passed through, row_factory is dict_row,
-    migration is read and executed, bootstrap is closed).
+    the translated schema is executed, bootstrap is closed).
     """
 
-    async def test_migration_path_exists_and_is_postgres_specific(self) -> None:
-        """The bootstrap migration list starts with the postgres-flavored file."""
-        assert _MIGRATION_PATHS[0].name == "001_initial.postgres.sql"
-        assert _MIGRATION_PATHS[0].exists()
-        # The 002 fee-tracking migration is also present in the list
-        # (added in the same commit as the schema change — see
-        # migrations/README.md rule 2).
-        assert any(p.name == "002_trade_fees.postgres.sql" for p in _MIGRATION_PATHS)
+    async def test_schema_translation_uses_postgres_dialect(self) -> None:
+        """The bootstrap SQL uses postgres-dialect types (TIMESTAMPTZ, SERIAL)."""
+        from weather_forecast.db.postgres_backend import ensure_schema_sql
+
+        sql = ensure_schema_sql()
+        assert "TIMESTAMPTZ" in sql, "postgres schema should use TIMESTAMPTZ"
+        assert "SERIAL" in sql, "postgres schema should use SERIAL for AUTOINCREMENT translation"
+        assert "NOW()" in sql, "postgres schema should use NOW() instead of CURRENT_TIMESTAMP"
+        assert "DOUBLE PRECISION" in sql, (
+            "postgres schema should use DOUBLE PRECISION instead of REAL"
+        )
+        # The sqlite-only keywords must be gone
+        assert "AUTOINCREMENT" not in sql
+        assert "REAL " not in sql  # bare REAL; DOUBLE PRECISION is fine
 
     async def test_connect_uses_dict_row_factory(self) -> None:
         """Both the bootstrap and the returned connection use dict_row."""
-        # Build a fake async context manager that records its constructor
-        # arguments and yields a no-op execute target.
         captured: list[dict[str, Any]] = []
 
         class _FakeConn:
@@ -139,8 +143,8 @@ class TestPostgresAsyncBackend:
         assert captured[0]["autocommit"] is False
         assert result is not None
 
-    async def test_connect_reads_postgres_migration(self) -> None:
-        """The SQL passed to bootstrap.execute() covers every postgres migration."""
+    async def test_connect_executes_translated_schema(self) -> None:
+        """The bootstrap executes the translated schema (not the raw sqlite one)."""
         captured_sql: list[str] = []
 
         class _FakeConn:
@@ -156,34 +160,22 @@ class TestPostgresAsyncBackend:
             async def close(self) -> None:
                 return None
 
-        # Connect returns the bootstrap conn first, then a "fresh" one.
         with patch(
             "weather_forecast.db.postgres_async_backend.psycopg.AsyncConnection.connect",
             new=AsyncMock(side_effect=lambda *args, **kwargs: _FakeConn()),
         ):
             await connect("postgresql://u:p@host:5432/db")
 
-        # Every migration file in the package is executed in order.
-        # The 001 file alone carries the dialect markers (BIGSERIAL /
-        # TIMESTAMPTZ) that distinguish postgres from sqlite — the
-        # subsequent migrations reuse the same dialect.
-        assert len(captured_sql) == len(_MIGRATION_PATHS)
-        first_sql = captured_sql[0]
-        assert "BIGSERIAL" in first_sql, "postgres migration should use BIGSERIAL"
-        assert "TIMESTAMPTZ" in first_sql, "postgres migration should use TIMESTAMPTZ"
-        # No CREATE TABLE statement in any of the postgres migrations
-        # should use the sqlite-only ``AUTOINCREMENT`` keyword. We strip
-        # the header comment lines (starting with ``--``) before checking.
-        for sql in captured_sql:
-            non_comment_lines = "\n".join(
-                line for line in sql.splitlines() if not line.strip().startswith("--")
-            )
-            assert "AUTOINCREMENT" not in non_comment_lines, (
-                "CREATE TABLE bodies must not use sqlite-only AUTOINCREMENT"
-            )
+        # Exactly one schema execution (the translated single-file schema).
+        assert len(captured_sql) == 1
+        sql = captured_sql[0]
+        assert "TIMESTAMPTZ" in sql
+        assert "SERIAL" in sql
+        # No sqlite-only keywords
+        assert "AUTOINCREMENT" not in sql
 
     async def test_connect_closes_bootstrap_on_success(self) -> None:
-        """The bootstrap connection is closed after the migration runs."""
+        """The bootstrap connection is closed after the schema runs."""
         close_calls: list[None] = []
 
         class _FakeConn:
@@ -207,12 +199,10 @@ class TestPostgresAsyncBackend:
 
         # The bootstrap is closed; the second "fresh" one is returned
         # to the caller and is the caller's responsibility to close.
-        # We verify that the bootstrap's close() ran inside the
-        # ``finally`` block, so close_calls has exactly 1 entry.
         assert len(close_calls) == 1
 
     async def test_connect_closes_bootstrap_on_failure(self) -> None:
-        """The bootstrap is closed even if the migration execute() raises."""
+        """The bootstrap is closed even if the schema execute() raises."""
         close_calls: list[None] = []
 
         class _FakeConn:
@@ -223,7 +213,7 @@ class TestPostgresAsyncBackend:
                 return None
 
             async def execute(self, sql: str) -> None:
-                raise RuntimeError("migration failed")
+                raise RuntimeError("schema failed")
 
             async def close(self) -> None:
                 close_calls.append(None)
@@ -233,7 +223,7 @@ class TestPostgresAsyncBackend:
                 "weather_forecast.db.postgres_async_backend.psycopg.AsyncConnection.connect",
                 new=AsyncMock(side_effect=lambda *args, **kwargs: _FakeConn()),
             ),
-            pytest.raises(RuntimeError, match="migration failed"),
+            pytest.raises(RuntimeError, match="schema failed"),
         ):
             await connect("postgresql://u:p@host:5432/db")
 

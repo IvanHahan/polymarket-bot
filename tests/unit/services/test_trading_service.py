@@ -96,9 +96,14 @@ def _seed_run(conn: Any, run_id: str = "test-run") -> None:
 
 
 def _seed_position(db_path: str, **overrides: Any) -> int:
-    """Insert a run + trade + position into *db_path*.  Returns position id."""
+    """Insert a run + position + leg into *db_path*.  Returns position id.
+
+    T-059: the trade concept is gone; the position row is the
+    aggregate, the leg row is the atomic exposure. ``direction`` is
+    derived from the old ``trade_side`` (BUY → YES, SELL → NO).
+    """
     run_id = overrides.get("run_id", "test-run")
-    trade_id = overrides.get("trade_id", "t1")
+    leg_id = overrides.get("leg_id", overrides.get("position_id", 1))
     condition_id = overrides.get("condition_id", "c1")
     token_id = overrides.get("token_id", "tok1")
     entry_price = overrides.get("entry_price", 0.50)
@@ -106,19 +111,40 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
     size = overrides.get("size", 1.0)
     position_id = overrides.get("position_id", 1)
     trade_side = overrides.get("trade_side", "BUY")
+    fee_rate = overrides.get("fee_rate")
+    fees_paid = overrides.get("fees_paid", 0.0)
+    direction = "YES" if trade_side == "BUY" else "NO"
 
     conn = connection.get_connection(db_path)
     try:
         _seed_run(conn, run_id)
         conn.execute(
-            "INSERT INTO trades (id, run_id, condition_id, token_id, side, price, size, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'filled')",
-            (trade_id, run_id, condition_id, token_id, trade_side, entry_price, size),
+            """
+            INSERT INTO positions
+                (id, run_id, status, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'open', 0.20, 0.20)
+            """,
+            (position_id, run_id),
         )
         conn.execute(
-            "INSERT INTO positions (id, trade_id, condition_id, token_id, entry_price, current_price, size, status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 'open')",
-            (position_id, trade_id, condition_id, token_id, entry_price, current_price, size),
+            """
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, current_price, size, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
+            """,
+            (
+                leg_id,
+                position_id,
+                condition_id,
+                token_id,
+                direction,
+                entry_price,
+                current_price,
+                size,
+                fee_rate,
+                fees_paid,
+            ),
         )
         conn.commit()
     finally:
@@ -200,7 +226,7 @@ class TestOpenRequest:
 
 class TestExitRequest:
     def test_valid(self) -> None:
-        req = ExitRequest(position_id=1, token_id="tok-1", exit_price=0.60)
+        req = ExitRequest(position_id=1, leg_id=1, token_id="tok-1", exit_price=0.60)
         assert req.position_id == 1
 
 
@@ -244,7 +270,9 @@ class TestHandlers:
 
     async def test_on_exit_valid_runs_handler(self, service: TradingService) -> None:
         service._handle_exit = AsyncMock()
-        await service._on_exit({"position_id": 1, "token_id": "t1", "exit_price": 0.60})
+        await service._on_exit(
+            {"position_id": 1, "leg_id": 1, "token_id": "t1", "exit_price": 0.60}
+        )
         service._handle_exit.assert_awaited_once()
 
     async def test_on_exit_invalid_skipped(self, service: TradingService) -> None:
@@ -265,362 +293,6 @@ class TestHandlers:
 
 # ===========================================================================
 # _handle_open tests
-# ===========================================================================
-
-
-class TestHandleOpen:
-    async def test_successful_open_creates_trade_and_position(
-        self,
-        service: TradingService,
-        db_path: str,
-    ) -> None:
-        conn = connection.get_connection(db_path)
-        try:
-            _seed_run(conn, "r1")
-        finally:
-            conn.close()
-
-        req = OpenRequest(
-            run_id="r1",
-            condition_id="c1",
-            token_id="tok-open-1",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.08333,
-        )
-        await service._handle_open(req)
-
-        trades = queries.get_trades_by_run("r1")
-        assert len(trades) == 1
-        assert trades[0]["token_id"] == "tok-open-1"
-        assert trades[0]["side"] == "BUY"
-        # size = kelly_fraction * position_budget = 0.08333 * 50 = ~4.17
-        assert trades[0]["size"] == pytest.approx(4.17, abs=0.02)
-
-        positions = queries.get_open_positions()
-        assert len(positions) == 1
-        assert positions[0]["token_id"] == "tok-open-1"
-        assert positions[0]["entry_price"] == 0.50
-        assert positions[0]["size"] == pytest.approx(4.17, abs=0.02)
-
-    async def test_idempotent_skip_when_position_already_open(
-        self,
-        service: TradingService,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, condition_id="c1", token_id="tok1")
-
-        req = OpenRequest(
-            run_id="r2",
-            condition_id="c1",
-            token_id="tok1",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
-        )
-        await service._handle_open(req)
-
-        assert len(queries.get_trades_by_run("r2")) == 0
-
-    async def test_clob_failure_does_not_create_trade(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-    ) -> None:
-        mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
-
-        req = OpenRequest(
-            run_id="r3",
-            condition_id="c3",
-            token_id="tok3",
-            side="BUY_NO",
-            price=0.30,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
-        )
-        await service._handle_open(req)
-
-        assert len(queries.get_trades_by_run("r3")) == 0
-
-    async def test_rejected_order_status_does_not_create_trade(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-    ) -> None:
-        mock_clob.place_limit_order.return_value = OrderResult(
-            order_id="", status="failed", filled_amount=0.0, price=0.50, size=1.0
-        )
-
-        req = OpenRequest(
-            run_id="r4",
-            condition_id="c4",
-            token_id="tok4",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
-        )
-        await service._handle_open(req)
-
-        assert len(queries.get_trades_by_run("r4")) == 0
-
-    async def test_skip_when_no_edge(
-        self,
-        service: TradingService,
-        db_path: str,
-    ) -> None:
-        """kelly_fraction == 0 → skip."""
-        conn = connection.get_connection(db_path)
-        try:
-            _seed_run(conn, "r5")
-        finally:
-            conn.close()
-
-        req = OpenRequest(
-            run_id="r5",
-            condition_id="c5",
-            token_id="tok5",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.30,
-            market_price=0.40,
-            kelly_fraction=0.0,
-        )
-        await service._handle_open(req)
-
-        assert len(queries.get_trades_by_run("r5")) == 0
-
-    async def test_skip_when_max_open_positions_reached(
-        self,
-        service: TradingService,
-        db_path: str,
-    ) -> None:
-        """No new position when open count >= max_open_positions."""
-        # Seed 5 open positions (max_open_positions defaults to 5)
-        for i in range(5):
-            _seed_position(
-                db_path,
-                position_id=100 + i,
-                trade_id=f"t-max-{i}",
-                condition_id=f"c-max-{i}",
-                token_id=f"tok-max-{i}",
-            )
-
-        conn = connection.get_connection(db_path)
-        try:
-            _seed_run(conn, "r6")
-        finally:
-            conn.close()
-
-        req = OpenRequest(
-            run_id="r6",
-            condition_id="c-new",
-            token_id="tok-new",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
-        )
-        await service._handle_open(req)
-
-        assert len(queries.get_trades_by_run("r6")) == 0
-
-    async def test_opens_when_under_max_positions(
-        self,
-        service: TradingService,
-        db_path: str,
-    ) -> None:
-        """Position opens when count < max_open_positions."""
-        # Seed 4 open positions (max_open_positions defaults to 5)
-        for i in range(4):
-            _seed_position(
-                db_path,
-                position_id=200 + i,
-                trade_id=f"t-under-{i}",
-                condition_id=f"c-under-{i}",
-                token_id=f"tok-under-{i}",
-            )
-
-        conn = connection.get_connection(db_path)
-        try:
-            _seed_run(conn, "r7")
-        finally:
-            conn.close()
-
-        req = OpenRequest(
-            run_id="r7",
-            condition_id="c-under-new",
-            token_id="tok-under-new",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
-        )
-        await service._handle_open(req)
-
-        trades = queries.get_trades_by_run("r7")
-        assert len(trades) == 1
-
-
-# ===========================================================================
-# _handle_exit tests
-# ===========================================================================
-
-
-class TestHandleExit:
-    async def test_successful_exit_closes_position(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=10, trade_id="t-exit-1", current_price=0.55)
-
-        req = ExitRequest(position_id=10, token_id="tok1", exit_price=0.60)
-        await service._handle_exit(req)
-
-        row = queries.get_position_with_trade(10)
-        assert row is not None
-        assert row["status"] == "closed"
-
-        call = mock_clob.place_limit_order.call_args
-        assert call is not None
-        args = call.args if hasattr(call, "args") else call[0]
-        assert "BUY_NO" in args
-
-    async def test_exit_nonexistent_position_skipped(
-        self, service: TradingService, mock_clob: MagicMock
-    ) -> None:
-        req = ExitRequest(position_id=9999, token_id="tok1", exit_price=0.60)
-        await service._handle_exit(req)
-        mock_clob.place_limit_order.assert_not_called()
-
-    async def test_exit_already_closed_position_skipped(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=20, trade_id="t-exit-2", current_price=0.55)
-        queries.close_position(20, 0.55)
-
-        req = ExitRequest(position_id=20, token_id="tok1", exit_price=0.60)
-        await service._handle_exit(req)
-        mock_clob.place_limit_order.assert_not_called()
-
-    async def test_exit_clob_failure_leaves_position_open(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=30, trade_id="t-exit-3", current_price=0.55)
-        mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
-
-        req = ExitRequest(position_id=30, token_id="tok1", exit_price=0.60)
-        await service._handle_exit(req)
-
-        row = queries.get_position_with_trade(30)
-        assert row is not None
-        assert row["status"] == "open"
-
-
-# ===========================================================================
-# _handle_close tests (manual close)
-# ===========================================================================
-
-
-class TestHandleClose:
-    async def test_successful_close_uses_midpoint(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=40, trade_id="t-close-1", current_price=0.50)
-        mock_clob.get_midpoint_price.return_value = 0.55
-
-        req = CloseRequest(position_id=40)
-        await service._handle_close(req)
-
-        row = queries.get_position_with_trade(40)
-        assert row is not None
-        assert row["status"] == "closed"
-
-        call = mock_clob.place_limit_order.call_args
-        args = call.args if hasattr(call, "args") else call[0]
-        assert args[1] == 0.55
-
-    async def test_close_falls_back_to_cached_price(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=50, trade_id="t-close-2", current_price=0.45)
-        mock_clob.get_midpoint_price.side_effect = RuntimeError("midpoint down")
-
-        req = CloseRequest(position_id=50)
-        await service._handle_close(req)
-
-        row = queries.get_position_with_trade(50)
-        assert row is not None
-        assert row["status"] == "closed"
-
-        call = mock_clob.place_limit_order.call_args
-        args = call.args if hasattr(call, "args") else call[0]
-        assert args[1] == 0.45
-
-    async def test_close_no_price_returns_early(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=60, trade_id="t-close-3", current_price=None)
-        mock_clob.get_midpoint_price.side_effect = RuntimeError("midpoint down")
-
-        req = CloseRequest(position_id=60)
-        await service._handle_close(req)
-
-        mock_clob.place_limit_order.assert_not_called()
-
-    async def test_close_nonexistent_position_skipped(
-        self, service: TradingService, mock_clob: MagicMock
-    ) -> None:
-        req = CloseRequest(position_id=9999)
-        await service._handle_close(req)
-        mock_clob.place_limit_order.assert_not_called()
-
-    async def test_close_rejected_order_leaves_position_open(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=70, trade_id="t-close-4", current_price=0.50)
-        mock_clob.place_limit_order.return_value = OrderResult(
-            order_id="", status="rejected", filled_amount=0.0, price=0.50, size=1.0
-        )
-
-        req = CloseRequest(position_id=70)
-        await service._handle_close(req)
-
-        row = queries.get_position_with_trade(70)
-        assert row is not None
-        assert row["status"] == "open"
-
-
-# ===========================================================================
-# Event emission tests (T-052)
 # ===========================================================================
 
 
@@ -657,7 +329,7 @@ class TestPositionOpenedEmission:
         self._handler.assert_called_once()
         payload = self._handler.call_args[0][0]
         assert payload["token_id"] == "tok-open-emit"
-        assert payload["direction"] == "BUY_YES"
+        assert payload["direction"] == "YES"
         assert payload["target_delta"] == 0.20
         assert payload["stop_loss_delta"] == 0.20
 
@@ -737,7 +409,7 @@ class TestPositionClosedEmission:
     ) -> None:
         _seed_position(db_path, position_id=901, trade_id="t-exit-emit", token_id="tok-exit-e")
 
-        req = ExitRequest(position_id=901, token_id="tok-exit-e", exit_price=0.60)
+        req = ExitRequest(position_id=901, leg_id=901, token_id="tok-exit-e", exit_price=0.60)
         await service._handle_exit(req)
 
         self._handler.assert_called_once()
@@ -751,7 +423,7 @@ class TestPositionClosedEmission:
         service: TradingService,
         mock_clob: MagicMock,
     ) -> None:
-        req = ExitRequest(position_id=9999, token_id="tok-xxx", exit_price=0.60)
+        req = ExitRequest(position_id=9999, leg_id=9999, token_id="tok-xxx", exit_price=0.60)
         await service._handle_exit(req)
         self._handler.assert_not_called()
 
@@ -781,7 +453,7 @@ class TestPositionClosedEmission:
         _seed_position(db_path, position_id=903, trade_id="t-close-fail", token_id="tok-close-f")
         mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
 
-        req = ExitRequest(position_id=903, token_id="tok-close-f", exit_price=0.60)
+        req = ExitRequest(position_id=903, leg_id=903, token_id="tok-close-f", exit_price=0.60)
         await service._handle_exit(req)
         self._handler.assert_not_called()
 

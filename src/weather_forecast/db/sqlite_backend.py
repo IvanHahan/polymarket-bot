@@ -6,7 +6,7 @@ the pre-T-028 in-line implementation:
 - ``row_factory`` set to ``sqlite3.Row`` for dict-like column access
 - ``timeout`` set to 30 seconds
 - ``PRAGMA foreign_keys = ON`` enforced
-- Schema applied from ``migrations/001_initial.sql`` on first connection
+- Schema applied from ``db/schema.sql`` on first connection
 - File permissions set to ``0o600`` on first creation of an on-disk DB
 
 Loaded by ``db/connection.py::get_connection`` when the URL scheme is
@@ -21,62 +21,27 @@ import os
 import sqlite3
 from pathlib import Path
 
-# Path to the schema migrations relative to this file, applied in order
-# on first connect. New migrations append to this tuple in lockstep
-# with their postgres-side siblings — see ``migrations/README.md`` rule 2.
-_MIGRATION_PATHS: tuple[Path, ...] = (
-    Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.sql",
-    Path(__file__).parent.parent.parent.parent / "migrations" / "002_trade_fees.sql",
-)
+# Path to the project's single schema file (T-059). Replaces the
+# migrations/ directory and tuple-of-paths loader that the project
+# used pre-T-059. The schema uses ``CREATE TABLE IF NOT EXISTS`` and
+# ``CREATE INDEX IF NOT EXISTS`` so re-running on an already-bootstrapped
+# database is a no-op.
+_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Execute the SQLite migrations against *conn* in order.
+    """Execute the project schema against *conn*.
 
-    Idempotent across re-runs: every ``CREATE`` statement uses
-    ``IF NOT EXISTS`` (in 001) and the ``ALTER TABLE`` statements in
-    002 are tolerated on re-run via a "duplicate column" check
-    (SQLite's ``ADD COLUMN`` does not support ``IF NOT EXISTS`` — the
-    postgres dialect does, see ``postgres_backend``). The trade-off is
-    that any other OperationalError in the migration still propagates
-    and aborts the bootstrap, which is the desired behaviour.
-
-    Statements are executed one at a time (not via ``executescript``)
-    so that a "duplicate column" error on one statement does not
-    abort the rest of the migration — every ``ALTER TABLE`` is
-    independent and its own failure must be inspected in isolation.
-    Line comments (``--``) are stripped before splitting on ``;`` so
-    semicolons inside a comment cannot split a statement.
+    Idempotent across re-runs: every ``CREATE`` uses ``IF NOT EXISTS``.
+    Uses :meth:`sqlite3.Connection.executescript` which runs the SQL
+    in a single transaction and is fine for a one-shot schema (no
+    per-statement error handling needed because the schema has no
+    ``ALTER TABLE`` statements that could fail on a re-run).
     """
-    for path in _MIGRATION_PATHS:
-        if not path.exists():
-            raise FileNotFoundError(f"Migration file not found: {path}")
-        sql = _strip_line_comments(path.read_text(encoding="utf-8"))
-        for raw in sql.split(";"):
-            stmt = raw.strip()
-            if not stmt:
-                continue
-            try:
-                conn.execute(stmt)
-            except sqlite3.OperationalError as exc:
-                # Re-raise unless the only failure is a column we
-                # already added on a previous bootstrap. This is a
-                # SQLite quirk, not a migration bug — the schema is
-                # already what we want.
-                if "duplicate column" not in str(exc):
-                    raise
-
-
-def _strip_line_comments(sql: str) -> str:
-    """Strip ``-- …\\n`` line comments from a SQL script.
-
-    SQLite does not support semicolons inside ``--`` comments, so a
-    naive ``split(";")`` would split a comment into a separate
-    (empty) statement. The migration scripts are simple (no block
-    comments, no string literals containing ``--``) so stripping
-    whole lines is sufficient.
-    """
-    return "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
+    if not _SCHEMA_PATH.exists():
+        raise FileNotFoundError(f"Schema file not found: {_SCHEMA_PATH}")
+    sql = _SCHEMA_PATH.read_text(encoding="utf-8")
+    conn.executescript(sql)
 
 
 def _set_permissions(db_path: str) -> None:
@@ -95,7 +60,7 @@ def _set_permissions(db_path: str) -> None:
 
 
 def connect(database: str) -> sqlite3.Connection:
-    """Return a configured SQLite connection with the initial schema applied.
+    """Return a configured SQLite connection with the schema applied.
 
     Args:
         database: SQLite database identifier.  Use ``":memory:"`` for tests,

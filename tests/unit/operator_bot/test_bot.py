@@ -70,29 +70,44 @@ def mock_service() -> MagicMock:
     service = MagicMock(spec=OperatorService)
 
     async def _list_open_positions() -> list[PositionView]:
+        from weather_forecast.models.position import PositionLeg
+
+        leg1 = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c1",
+            token_id="tok1",
+            direction="YES",
+            entry_price=0.50,
+            current_price=0.55,
+            size=1.0,
+            opened_at="2026-07-03 12:00:00",
+            order_id="order-1",
+        )
+        leg2 = PositionLeg(
+            id=2,
+            position_id=2,
+            condition_id="c2",
+            token_id="tok2",
+            direction="NO",
+            entry_price=0.40,
+            current_price=0.45,
+            size=2.0,
+            opened_at="2026-07-03 11:00:00",
+            order_id="order-1",
+        )
         return [
             PositionView(
                 id=1,
-                trade_id="t1",
-                condition_id="c1",
-                token_id="tok1",
-                side="BUY",
-                entry_price=0.50,
-                current_price=0.55,
-                size=1.0,
+                run_id="r1",
                 opened_at="2026-07-03 12:00:00",
-                market_question="Will it rain tomorrow?",
+                legs=[leg1],
             ),
             PositionView(
                 id=2,
-                trade_id="t2",
-                condition_id="c2",
-                token_id="tok2",
-                side="SELL",
-                entry_price=0.40,
-                current_price=0.45,
-                size=2.0,
+                run_id="r2",
                 opened_at="2026-07-03 11:00:00",
+                legs=[leg2],
             ),
         ]
 
