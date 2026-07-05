@@ -171,8 +171,6 @@ class WeatherStrategy(Strategy):
         run_id = str(uuid.uuid4())
         logger.info("[%s] Starting strategy run for %d city(s)", run_id, len(cities))
 
-        queries.insert_run({"id": run_id, "status": "running"})
-
         clob_wrapper = ClobClientWrapper(settings)
         gamma_client = GammaClient(min_liquidity=settings.trading.min_liquidity)
 
@@ -203,15 +201,6 @@ class WeatherStrategy(Strategy):
                             error=str(exc),
                         )
                     )
-
-        all_success = all(r.success for r in results)
-        queries.update_run_status(
-            run_id,
-            "completed" if all_success else "failed",
-            error=None
-            if all_success
-            else "; ".join(f"{r.city}: {r.error}" for r in results if not r.success),
-        )
 
         total_signals = sum(r.signals_found for r in results)
         logger.info(
@@ -245,20 +234,8 @@ class WeatherStrategy(Strategy):
                 city=city_cfg.name, run_id=run_id, success=False, error="Forecast fetch failed"
             )
 
-        for model_name, forecast in ensemble.model_forecasts.items():
-            for date, temp in zip(forecast.dates, forecast.temperatures, strict=False):
-                queries.insert_forecast(
-                    {
-                        "run_id": run_id,
-                        "city": city_cfg.name,
-                        "model": model_name,
-                        "forecast_date": date,
-                        "temperature": temp,
-                    }
-                )
-
         # -- Discover markets --
-        markets = self._find_markets(city_cfg, run_id, gamma_client, clob_wrapper)
+        markets = self._find_markets(city_cfg, run_id, gamma_client)
         if not markets:
             logger.info("[%s] No markets found for %s", run_id, city_cfg.name)
             return CityResult(city=city_cfg.name, run_id=run_id)
@@ -334,23 +311,10 @@ class WeatherStrategy(Strategy):
         city_cfg: CityConfig,
         run_id: str,
         gamma_client: GammaClient,
-        clob_wrapper: ClobClientWrapper,
     ) -> list:
         try:
             markets = gamma_client.fetch_weather_markets()
             city_markets = markets.filter_by_city(city_cfg.name)
-            for market in city_markets:
-                if market.bucket_temp is None:
-                    continue
-                try:
-                    queries.insert_market(market)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "[%s] Failed to persist market %s: %s",
-                        run_id,
-                        market.condition_id[:8],
-                        exc,
-                    )
             filtered = city_markets.filter_by_liquidity(
                 self._resolved_settings.trading.min_liquidity
             )
@@ -501,7 +465,6 @@ class WeatherStrategy(Strategy):
                 "forecast_prob": forecast_prob,
                 "market_price": market_price,
                 "kelly_fraction": f_kelly,
-                "market_question": market.question,
             },
         )
         logger.info(

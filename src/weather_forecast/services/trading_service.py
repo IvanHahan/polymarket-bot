@@ -78,7 +78,6 @@ class OpenRequest(BaseModel):
     forecast_prob: float = Field(ge=0.0, le=1.0)
     market_price: float = Field(ge=0.01, le=0.99)
     kelly_fraction: float = Field(ge=0.0)
-    market_question: str | None = None
     category: str | None = None
 
 

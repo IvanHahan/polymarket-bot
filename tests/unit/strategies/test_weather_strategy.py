@@ -172,14 +172,6 @@ class TestExecute:
             "weather_forecast.strategies.weather_strategy.get_cities",
             lambda: {"london": SimpleNamespace(name="London", active=True)},
         )
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.queries.insert_run",
-            lambda r: None,
-        )
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.queries.update_run_status",
-            lambda *a, **kw: None,
-        )
 
         result = await strategy.execute(JobContext())
         assert result.success is True
@@ -229,14 +221,6 @@ class TestRunCities:
                 "london": SimpleNamespace(name="London", active=True),
                 "paris": SimpleNamespace(name="Paris", active=True),
             },
-        )
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.queries.insert_run",
-            lambda r: None,
-        )
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.queries.update_run_status",
-            lambda *a, **kw: None,
         )
 
         results = await strategy.run_cities()

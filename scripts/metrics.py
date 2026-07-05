@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Metrics and reporting script for the Weather Forecast Trading Bot.
 
-Queries the SQLite database and outputs summary tables showing pipeline
-activity, forecast accuracy, trading performance, and PnL.
+Queries the database and outputs summary tables showing position /
+P&L activity.
+
+T-060a: the ``runs`` / ``forecasts`` / ``markets`` tables are gone.
+The date filter now uses ``positions.opened_at`` directly, and the
+``forecasts_recorded`` field is removed (forecasts are no longer
+persisted — they live in memory during a strategy run).
 
 Supports date range filtering and CSV/JSON export.
 
@@ -33,15 +38,15 @@ class MetricsSummary:
 
     period_start: str
     period_end: str
-    pipeline_runs: int
-    pipeline_runs_per_day: float
-    forecasts_recorded: int
-    trades_placed: int
-    trades_filled: int
-    trades_failed: int
-    open_positions: int
-    closed_positions: int
-    avg_edge: float | None
+    strategy_runs: int
+    strategy_runs_per_day: float
+    positions_opened: int
+    positions_closed: int
+    positions_open: int
+    legs_placed: int
+    legs_filled: int
+    legs_failed: int
+    avg_entry_price: float | None
     win_rate: float | None
     total_pnl: float
     max_drawdown: float
@@ -80,77 +85,77 @@ def _get_metrics(
     date_filter = ""
     params: list[Any] = []
     if start_date is not None:
-        date_filter += " AND date(started_at) >= ?"
+        date_filter += " AND date(p.opened_at) >= ?"
         params.append(start_date.isoformat())
     if end_date is not None:
-        date_filter += " AND date(started_at) <= ?"
+        date_filter += " AND date(p.opened_at) <= ?"
         params.append(end_date.isoformat())
 
-    # Pipeline runs
-    pipeline_runs = (
+    # Strategy runs: distinct run_ids on positions opened in the period.
+    # (T-060a: there's no runs table; run_id is a free-form correlation
+    # string on the position row.)
+    strategy_runs = (
         _query_scalar(
             conn,
-            f"SELECT COUNT(*) FROM runs WHERE 1=1 {date_filter}",
+            f"""SELECT COUNT(DISTINCT p.run_id) FROM positions p
+                WHERE 1=1 {date_filter}""",
             tuple(params),
         )
         or 0
     )
 
-    # Forecasts
-    forecasts = (
+    # Positions opened in the period.
+    positions_opened = (
         _query_scalar(
             conn,
-            f"""SELECT COUNT(*) FROM forecasts
-            WHERE run_id IN (
-                SELECT id FROM runs WHERE 1=1 {date_filter}
-            )""",
+            f"SELECT COUNT(*) FROM positions p WHERE 1=1 {date_filter}",
             tuple(params),
         )
         or 0
     )
 
-    # Legs (T-059): each position_leg was placed as an order that
-    # filled. Failed orders don't persist, so trades_failed is
-    # always 0 (we keep the field for API compatibility but its
-    # meaning has changed; see ADR — to be written).
+    # Positions closed in the period (closed_at within the window).
+    closed_filter = date_filter.replace("opened_at", "closed_at")
+    positions_closed = (
+        _query_scalar(
+            conn,
+            f"SELECT COUNT(*) FROM positions p WHERE p.status = 'closed' {closed_filter}",
+            tuple(params),
+        )
+        or 0
+    )
+
+    # Currently open positions (no date filter — snapshot).
+    positions_open = (
+        _query_scalar(conn, "SELECT COUNT(*) FROM positions WHERE status = 'open'") or 0
+    )
+
+    # Legs: every position_leg was placed as an order that filled.
+    # Failed orders don't persist (T-059), so legs_failed is always 0.
     legs_placed = (
         _query_scalar(
             conn,
             f"""SELECT COUNT(*) FROM position_legs l
-            JOIN positions p ON l.position_id = p.id
-            WHERE p.run_id IN (
-                SELECT id FROM runs WHERE 1=1 {date_filter}
-            )""",
+                JOIN positions p ON l.position_id = p.id
+                WHERE 1=1 {date_filter}""",
             tuple(params),
         )
         or 0
     )
-    legs_filled = legs_placed  # every leg was a filled order
-    legs_failed = 0  # failed orders don't create legs
+    legs_filled = legs_placed
+    legs_failed = 0
 
-    # Positions
-    open_positions = (
-        _query_scalar(conn, "SELECT COUNT(*) FROM positions WHERE status = 'open'") or 0
-    )
-
-    closed_positions = (
-        _query_scalar(conn, "SELECT COUNT(*) FROM positions WHERE status = 'closed'") or 0
-    )
-
-    # Edge: average entry price across legs as a proxy for "edge captured"
+    # Average entry price across legs as a proxy for "edge captured"
     avg_price = _query_scalar(
         conn,
         f"""SELECT AVG(l.entry_price) FROM position_legs l
             JOIN positions p ON l.position_id = p.id
-            WHERE p.run_id IN (
-                SELECT id FROM runs WHERE 1=1 {date_filter}
-            )""",
+            WHERE 1=1 {date_filter}""",
         tuple(params),
     )
-    avg_edge = float(avg_price) if avg_price is not None else None
+    avg_entry_price = float(avg_price) if avg_price is not None else None
 
     # Win rate: closed legs where exit price moved in our favour.
-    # ``direction`` (YES/NO) replaces the legacy ``side`` (BUY/SELL).
     win_query = f"""
         SELECT COUNT(*) FROM position_legs l
         JOIN positions p ON l.position_id = p.id
@@ -160,7 +165,7 @@ def _get_metrics(
             (l.direction = 'YES' AND l.exit_price > l.entry_price)
             OR (l.direction = 'NO' AND l.exit_price < l.entry_price)
         )
-        AND p.run_id IN (SELECT id FROM runs WHERE 1=1 {date_filter})
+        {date_filter}
     """
     wins = _query_scalar(conn, win_query, tuple(params)) or 0
 
@@ -168,18 +173,17 @@ def _get_metrics(
         _query_scalar(
             conn,
             f"""SELECT COUNT(*) FROM position_legs l
-            JOIN positions p ON l.position_id = p.id
-            WHERE p.status = 'closed'
-            AND l.status = 'closed'
-            AND p.run_id IN (
-                SELECT id FROM runs WHERE 1=1 {date_filter}
-            )""",
+                JOIN positions p ON l.position_id = p.id
+                WHERE p.status = 'closed'
+                AND l.status = 'closed'
+                {date_filter}""",
             tuple(params),
         )
         or 0
     )
     win_rate = wins / total_closed if total_closed > 0 else None
-    # Total PnL (simplified approximation; T-059 uses legs)
+
+    # Total PnL (gross; fees are not subtracted at the metrics layer).
     pnl_query = f"""
         SELECT COALESCE(SUM(
             CASE
@@ -192,7 +196,7 @@ def _get_metrics(
         JOIN positions p ON l.position_id = p.id
         WHERE p.status = 'closed'
         AND l.status = 'closed'
-        AND p.run_id IN (SELECT id FROM runs WHERE 1=1 {date_filter})
+        {date_filter}
     """
     total_pnl = float(_query_scalar(conn, pnl_query, tuple(params)) or 0.0)
 
@@ -200,20 +204,20 @@ def _get_metrics(
     if start_date and end_date:
         days = max(1, (end_date - start_date).days + 1)
     else:
-        days = max(1, pipeline_runs)  # fallback
+        days = max(1, strategy_runs)  # fallback
 
     return MetricsSummary(
         period_start=start_date.isoformat() if start_date else "all",
         period_end=end_date.isoformat() if end_date else "all",
-        pipeline_runs=pipeline_runs,
-        pipeline_runs_per_day=round(pipeline_runs / days, 2),
-        forecasts_recorded=forecasts,
-        trades_placed=legs_placed,
-        trades_filled=legs_filled,
-        trades_failed=legs_failed,
-        open_positions=open_positions,
-        closed_positions=closed_positions,
-        avg_edge=avg_edge,
+        strategy_runs=strategy_runs,
+        strategy_runs_per_day=round(strategy_runs / days, 2),
+        positions_opened=positions_opened,
+        positions_closed=positions_closed,
+        positions_open=positions_open,
+        legs_placed=legs_placed,
+        legs_filled=legs_filled,
+        legs_failed=legs_failed,
+        avg_entry_price=avg_entry_price,
         win_rate=win_rate,
         total_pnl=total_pnl,
         max_drawdown=0.0,  # Would need time-series calculation
@@ -227,18 +231,18 @@ def _print_table(summary: MetricsSummary) -> None:
     print(f"{'=' * 55}")
     print(f"Period:        {summary.period_start} to {summary.period_end}")
     print(f"{'-' * 55}")
-    print(f"Pipeline runs:         {summary.pipeline_runs} ({summary.pipeline_runs_per_day}/day)")
-    print(f"Forecasts recorded:    {summary.forecasts_recorded}")
-    print(f"Trades placed:         {summary.trades_placed}")
-    print(f"  Filled:              {summary.trades_filled}")
-    print(f"  Failed:              {summary.trades_failed}")
-    print(f"Open positions:        {summary.open_positions}")
-    print(f"Closed positions:      {summary.closed_positions}")
-    if summary.avg_edge is not None:
-        print(f"Avg trade price:       {summary.avg_edge:.4f}")
+    print(f"Strategy runs:         {summary.strategy_runs} ({summary.strategy_runs_per_day}/day)")
+    print(f"Positions opened:      {summary.positions_opened}")
+    print(f"Positions closed:      {summary.positions_closed}")
+    print(f"Positions open (now):  {summary.positions_open}")
+    print(f"Legs placed:           {summary.legs_placed}")
+    print(f"  Filled:              {summary.legs_filled}")
+    print(f"  Failed:              {summary.legs_failed}")
+    if summary.avg_entry_price is not None:
+        print(f"Avg entry price:       {summary.avg_entry_price:.4f}")
     if summary.win_rate is not None:
         print(f"Win rate:              {summary.win_rate * 100:.1f}%")
-    print(f"Total PnL (approx):    {summary.total_pnl:.2f}")
+    print(f"Total PnL (gross):     {summary.total_pnl:.2f}")
     print(f"{'=' * 55}\n")
 
 

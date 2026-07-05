@@ -5,21 +5,23 @@ prevent injection. Connections are obtained via
 :func:`weather_forecast.db.connection.get_connection` and should be
 managed by the caller with a context manager.
 
-Schema (T-059)
-==============
+Schema (T-059 / T-060a)
+=======================
 The persisted state consists of:
 
-- ``runs`` — one row per pipeline execution
-- ``forecasts`` — raw and ensemble forecasts fetched per run
-- ``markets`` — Polymarket weather markets discovered via Gamma
 - ``bias_factors`` — per-city, per-model calibration offsets
+  (populated by ``BiasRecalculationJob``)
 - ``positions`` — the risk-management unit (one or more legs)
 - ``position_legs`` — per-token atomic exposure
 
-There is no ``trades`` table — orders are transient events handled
-in memory by the trading service. The order result feeds a single
-insert into ``positions`` + ``position_legs`` (one leg today, N legs
-for future multi-leg strategies).
+There is no ``runs`` / ``forecasts`` / ``markets`` / ``trades`` table.
+Pipeline execution is a transient event in memory; the per-run
+``run_id`` is a free-form correlation string written to
+``positions.run_id`` (no FK). Markets are read live from Gamma on
+every strategy run. Orders are transient events handled in memory by
+the trading service — the order result feeds a single insert into
+``positions`` + ``position_legs`` (one leg today, N legs for future
+multi-leg strategies).
 
 Cross-driver portability (T-029 audit)
 ======================================
@@ -41,12 +43,8 @@ SQLite (test path) and PostgreSQL (production path). Specifically:
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from weather_forecast.models.market import Market
 
 from weather_forecast.db._sql_translation import translate_sql
 from weather_forecast.db.connection import get_connection
@@ -75,181 +73,6 @@ def _execute(
     if params is None:
         return conn.execute(pg_sql)
     return conn.execute(pg_sql, params)
-
-
-# ---------------------------------------------------------------------------
-# Runs
-# ---------------------------------------------------------------------------
-
-
-def insert_run(run: dict[str, Any]) -> str:
-    """Insert a new pipeline run and return its *run_id*.
-
-    Args:
-        run: Dictionary with at minimum an ``"id"`` key (UUID string).
-            Optional keys: ``"started_at"``, ``"status"``,
-            ``"error_message"``.
-
-    Returns:
-        The run ID (taken from ``run["id"]``).
-    """
-    run_id: str = run["id"]
-    started_at = run.get("started_at")
-    status = run.get("status", "running")
-    error_message = run.get("error_message")
-
-    with get_connection() as conn:
-        if started_at is not None:
-            _execute(
-                conn,
-                """
-                INSERT INTO runs (id, started_at, status, error_message)
-                VALUES (?, ?, ?, ?)
-                """,
-                (run_id, started_at, status, error_message),
-            )
-        else:
-            _execute(
-                conn,
-                """
-                INSERT INTO runs (id, status, error_message)
-                VALUES (?, ?, ?)
-                """,
-                (run_id, status, error_message),
-            )
-
-    return run_id
-
-
-def update_run_status(
-    run_id: str,
-    status: str,
-    error: str | None = None,
-) -> None:
-    """Update the status of a pipeline run.
-
-    When *status* is ``"completed"`` or ``"failed"`` the
-    ``completed_at`` column is set to the current timestamp.
-    """
-    set_completed = status in ("completed", "failed")
-
-    with get_connection() as conn:
-        if set_completed:
-            _execute(
-                conn,
-                """
-                UPDATE runs
-                SET status = ?, error_message = ?, completed_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (status, error, run_id),
-            )
-        else:
-            _execute(
-                conn,
-                """
-                UPDATE runs
-                SET status = ?, error_message = ?
-                WHERE id = ?
-                """,
-                (status, error, run_id),
-            )
-
-
-# ---------------------------------------------------------------------------
-# Forecasts
-# ---------------------------------------------------------------------------
-
-
-def insert_forecast(forecast: dict[str, Any]) -> None:
-    """Insert a single forecast record.
-
-    Args:
-        forecast: Dictionary with keys:
-            ``"run_id"``, ``"city"``, ``"model"``, ``"forecast_date"``,
-            ``"temperature"``.  Optional: ``"created_at"``.
-    """
-    created_at = forecast.get("created_at")
-    with get_connection() as conn:
-        if created_at is not None:
-            _execute(
-                conn,
-                """
-                INSERT INTO forecasts (run_id, city, model, forecast_date, temperature, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    forecast["run_id"],
-                    forecast["city"],
-                    forecast["model"],
-                    forecast["forecast_date"],
-                    forecast["temperature"],
-                    created_at,
-                ),
-            )
-        else:
-            _execute(
-                conn,
-                """
-                INSERT INTO forecasts (run_id, city, model, forecast_date, temperature)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    forecast["run_id"],
-                    forecast["city"],
-                    forecast["model"],
-                    forecast["forecast_date"],
-                    forecast["temperature"],
-                ),
-            )
-
-
-def get_recent_forecasts(city: str, limit: int = 10) -> list[dict[str, Any]]:
-    """Return the most recent forecasts for a city."""
-    with get_connection() as conn:
-        cursor = _execute(
-            conn,
-            """
-            SELECT * FROM forecasts
-            WHERE city = ?
-            ORDER BY created_at DESC, id DESC
-            LIMIT ?
-            """,
-            (city, limit),
-        )
-        return [dict(row) for row in cursor.fetchall()]
-
-
-# ---------------------------------------------------------------------------
-# Markets
-# ---------------------------------------------------------------------------
-
-
-def insert_market(market: Market) -> None:
-    """Insert a discovered Polymarket market into the ``markets`` table."""
-    from weather_forecast.models.market import Market as MarketModel
-
-    if not isinstance(market, MarketModel):
-        msg = f"insert_market expected Market, got {type(market).__name__}"
-        raise TypeError(msg)
-
-    token_ids_json = json.dumps(market.token_ids, sort_keys=True)
-
-    with get_connection() as conn:
-        _execute(
-            conn,
-            """
-            INSERT INTO markets (condition_id, question, city, bucket_temp, token_ids_json)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                market.condition_id,
-                market.question,
-                market.city or "",
-                market.bucket_temp,
-                token_ids_json,
-            ),
-        )
 
 
 # ---------------------------------------------------------------------------

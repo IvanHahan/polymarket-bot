@@ -87,14 +87,6 @@ def db_path(tmp_path: Any) -> str:
     return str(tmp_path / "trading_test.db")
 
 
-def _seed_run(conn: Any, run_id: str = "test-run") -> None:
-    conn.execute(
-        "INSERT OR IGNORE INTO runs (id, status) VALUES (?, 'completed')",
-        (run_id,),
-    )
-    conn.commit()
-
-
 def _seed_position(db_path: str, **overrides: Any) -> int:
     """Insert a run + position + leg into *db_path*.  Returns position id.
 
@@ -117,7 +109,6 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
 
     conn = connection.get_connection(db_path)
     try:
-        _seed_run(conn, run_id)
         conn.execute(
             """
             INSERT INTO positions
@@ -309,12 +300,6 @@ class TestPositionOpenedEmission:
         service: TradingService,
         db_path: str,
     ) -> None:
-        conn = connection.get_connection(db_path)
-        try:
-            _seed_run(conn, "r-open-emit")
-        finally:
-            conn.close()
-
         req = OpenRequest(
             run_id="r-open-emit",
             condition_id="c-open-emit",

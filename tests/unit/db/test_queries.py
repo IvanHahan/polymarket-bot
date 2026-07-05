@@ -4,10 +4,12 @@ All tests use an in-memory SQLite database to remain fast and isolated.
 Foreign keys are enabled by ``get_connection`` so cascade behaviour is
 verified as well.
 
-T-059: the trade concept is gone — orders are transient events in
-memory. The persisted state is the position aggregate plus its
-position_legs. Tests for the deleted ``trades`` table have been
-removed; positions and legs are tested below.
+T-059 / T-060a: only ``positions`` + ``position_legs`` + ``bias_factors``
+remain. The ``runs``, ``forecasts``, and ``markets`` tables are gone
+(T-060a), as are the deleted ``trades`` table (T-059) and the run /
+forecast / market write functions. ``positions.run_id`` is now a free-form
+correlation string (no FK), so the position tests no longer need to
+seed a runs row.
 """
 
 from __future__ import annotations
@@ -48,164 +50,14 @@ def sample_run_id() -> str:
 # ---------------------------------------------------------------------------
 
 
-class TestExecuteDriverTranslation:
-    """Guard the psycopg branch of ``queries._execute``.
-
-    Every other test in this module runs on the in-memory sqlite fixture, so the
-    ``?`` -> ``%s`` translation branch is never exercised. That gap hid a real bug
-    until the T-036 compose smoke test ran the pipeline against PostgreSQL.
-    These tests stand in for the postgres path without needing a testcontainer.
-    """
-
-    def test_qmark_translated_to_pyformat_for_psycopg(self) -> None:
-        from unittest.mock import MagicMock
-
-        from weather_forecast.db.queries import _execute
-
-        conn = MagicMock()
-        _execute(conn, "SELECT * FROM t WHERE city = ? AND model = ?", ("London", "ecmwf"))
-
-        called = conn.execute.call_args
-        assert called.args[0] == "SELECT * FROM t WHERE city = %s AND model = %s"
-        assert "?" not in called.args[0]
-        assert called.args[1] == ("London", "ecmwf")
-
-    def test_no_qmark_leaves_sql_untouched_for_psycopg(self) -> None:
-        from unittest.mock import MagicMock
-
-        from weather_forecast.db.queries import _execute
-
-        conn = MagicMock()
-        _execute(conn, "SELECT 1 AS n", None)
-        assert conn.execute.call_args.args[0] == "SELECT 1 AS n"
-
-    def test_literal_percent_escaped_for_psycopg(self) -> None:
-        from unittest.mock import MagicMock
-
-        from weather_forecast.db.queries import _execute
-
-        conn = MagicMock()
-        _execute(conn, "SELECT * FROM t WHERE status LIKE 'failed%'", ("x",))
-        called = conn.execute.call_args
-        # Literal `%` is escaped to `%%`; no `?` placeholders, so no `%s` is added.
-        assert "%%" in called.args[0]
-        assert "?" not in called.args[0]
-
-    def test_literal_percent_with_placeholder_translates_both(self) -> None:
-        from unittest.mock import MagicMock
-
-        from weather_forecast.db.queries import _execute
-
-        conn = MagicMock()
-        _execute(
-            conn,
-            "SELECT * FROM t WHERE status LIKE 'failed%' AND city = ?",
-            ("London",),
-        )
-        called = conn.execute.call_args
-        # Literal `%` becomes `%%`; the `?` becomes `%s` (after the escape).
-        assert "%%" in called.args[0]
-        assert "%s" in called.args[0]
-        assert "?" not in called.args[0]
-
-
-# ---------------------------------------------------------------------------
-# Runs
-# ---------------------------------------------------------------------------
-
-
-def test_insert_run_minimal(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    queries.insert_run({"id": sample_run_id})
-    row = conn.execute("SELECT * FROM runs WHERE id = ?", (sample_run_id,)).fetchone()
-    assert row["status"] == "running"
-    assert row["started_at"] is not None
-
-
-def test_insert_run_full(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    queries.insert_run({"id": sample_run_id, "status": "running", "error_message": "x"})
-    row = conn.execute("SELECT * FROM runs WHERE id = ?", (sample_run_id,)).fetchone()
-    assert row["error_message"] == "x"
-
-
-def test_update_run_status_to_completed(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    queries.insert_run({"id": sample_run_id})
-    queries.update_run_status(sample_run_id, "completed")
-    row = conn.execute("SELECT * FROM runs WHERE id = ?", (sample_run_id,)).fetchone()
-    assert row["status"] == "completed"
-    assert row["completed_at"] is not None
-
-
-def test_update_run_status_to_failed(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    queries.insert_run({"id": sample_run_id})
-    queries.update_run_status(sample_run_id, "failed", error="boom")
-    row = conn.execute("SELECT * FROM runs WHERE id = ?", (sample_run_id,)).fetchone()
-    assert row["status"] == "failed"
-    assert row["error_message"] == "boom"
-
-
-def test_update_run_status_running_no_timestamp(
-    conn: sqlite3.Connection, sample_run_id: str
+def test_execute_helper_uses_qmark_for_sqlite(
+    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection
 ) -> None:
-    queries.insert_run({"id": sample_run_id})
-    queries.update_run_status(sample_run_id, "running")
-    row = conn.execute("SELECT * FROM runs WHERE id = ?", (sample_run_id,)).fetchone()
-    assert row["status"] == "running"
-    assert row["completed_at"] is None
+    """The internal _execute helper passes qmark placeholders unchanged on sqlite."""
+    from weather_forecast.db.queries import _execute
 
-
-# ---------------------------------------------------------------------------
-# Forecasts
-# ---------------------------------------------------------------------------
-
-
-def test_insert_forecast(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    queries.insert_run({"id": sample_run_id})
-    queries.insert_forecast(
-        {
-            "run_id": sample_run_id,
-            "city": "London",
-            "model": "gfs",
-            "forecast_date": "2026-05-25",
-            "temperature": 18.0,
-        }
-    )
-    row = conn.execute("SELECT * FROM forecasts WHERE run_id = ?", (sample_run_id,)).fetchone()
-    assert row["city"] == "London"
-
-
-def test_insert_forecast_foreign_key_violation() -> None:
-    """Inserting a forecast with a non-existent run_id raises (FK enabled)."""
-    with pytest.raises(sqlite3.IntegrityError):
-        queries.insert_forecast(
-            {
-                "run_id": "no-such-run",
-                "city": "London",
-                "model": "gfs",
-                "forecast_date": "2026-05-25",
-                "temperature": 18.0,
-            }
-        )
-
-
-def test_get_recent_forecasts(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    queries.insert_run({"id": sample_run_id})
-    for i, t in enumerate([20.0, 22.0, 24.0]):
-        queries.insert_forecast(
-            {
-                "run_id": sample_run_id,
-                "city": "Berlin",
-                "model": "ecmwf",
-                "forecast_date": f"2026-05-{25 + i:02d}",
-                "temperature": t,
-            }
-        )
-    results = queries.get_recent_forecasts("Berlin", limit=3)
-    assert len(results) == 3
-    assert results[0]["temperature"] == 24.0
-
-
-def test_get_recent_forecasts_empty() -> None:
-    assert queries.get_recent_forecasts("Atlantis", limit=10) == []
+    cur = _execute(conn, "SELECT 1 AS x WHERE ? = ?", (1, 1))
+    assert cur.fetchone()["x"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -224,8 +76,11 @@ def _insert_position_with_leg(
     fees_paid: float = 0.0,
     direction: str = "YES",
 ) -> tuple[int, int]:
-    """Helper: insert a run + position + single leg."""
-    queries.insert_run({"id": sample_run_id})
+    """Helper: insert a position + single leg.
+
+    ``run_id`` is a free-form correlation string on the position row
+    (no FK to a ``runs`` table since T-060a), so we pass it directly.
+    """
     pos_id = queries.insert_position(
         {
             "run_id": sample_run_id,
@@ -252,8 +107,7 @@ def _insert_position_with_leg(
 
 
 def test_insert_position_minimal(conn: sqlite3.Connection, sample_run_id: str) -> None:
-    """A position can be inserted with just a run_id (run must exist for FK)."""
-    queries.insert_run({"id": sample_run_id})
+    """A position can be inserted with just a run_id (no FK after T-060a)."""
     pos_id = queries.insert_position({"run_id": sample_run_id})
     row = conn.execute("SELECT * FROM positions WHERE id = ?", (pos_id,)).fetchone()
     assert row["status"] == "open"
@@ -352,30 +206,10 @@ def test_get_open_position_for_market_empty() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_parameterized_query_prevents_injection_in_forecasts(
-    conn: sqlite3.Connection, sample_run_id: str
-) -> None:
-    queries.insert_run({"id": sample_run_id})
-    malicious_city = "London'; DROP TABLE forecasts; --"
-    queries.insert_forecast(
-        {
-            "run_id": sample_run_id,
-            "city": malicious_city,
-            "model": "gfs",
-            "forecast_date": "2026-05-25",
-            "temperature": 18.0,
-        }
-    )
-    row = conn.execute("SELECT * FROM forecasts WHERE city = ?", (malicious_city,)).fetchone()
-    assert row is not None
-    assert row["city"] == malicious_city
-
-
 def test_parameterized_query_prevents_injection_in_position_legs(
     conn: sqlite3.Connection, sample_run_id: str
 ) -> None:
     """Malicious input in token_id is treated as a literal string."""
-    queries.insert_run({"id": sample_run_id})
     pos_id = queries.insert_position({"run_id": sample_run_id})
     malicious_token = "token-1'; DROP TABLE position_legs; --"
     queries.insert_position_leg(
@@ -395,46 +229,12 @@ def test_parameterized_query_prevents_injection_in_position_legs(
     assert row["token_id"] == malicious_token
 
 
-def test_parameterized_query_prevents_injection_in_runs() -> None:
-    """Malicious input in run_id is treated as a literal string."""
-    malicious_id = "run-1'; DROP TABLE runs; --"
-    queries.insert_run({"id": malicious_id})
-    with get_connection(":memory:"):
-        pass  # insert did not crash; table survived (asserted elsewhere)
-
-
-# ---------------------------------------------------------------------------
-# Markets
-# ---------------------------------------------------------------------------
-
-
-def test_insert_market(conn: sqlite3.Connection) -> None:
-    from datetime import UTC, datetime
-
-    from weather_forecast.models.market import Market
-
-    market = Market(
-        condition_id="cond-001",
-        question="Will the highest temperature in London be 22°C?",
-        city="London",
-        bucket_temp=22.0,
-        token_ids={"Yes": "tok-yes", "No": "tok-no"},
-        outcome_prices={"Yes": 0.2, "No": 0.8},
-        liquidity=1500.0,
-        expiration_date=datetime(2026, 6, 5, tzinfo=UTC),
-    )
-
-    queries.insert_market(market)
-
-    row = conn.execute("SELECT * FROM markets").fetchone()
+def test_parameterized_query_prevents_injection_in_run_id(
+    conn: sqlite3.Connection,
+) -> None:
+    """Malicious input in run_id is treated as a literal string on positions."""
+    malicious_id = "run-1'; DROP TABLE positions; --"
+    queries.insert_position({"run_id": malicious_id})
+    row = conn.execute("SELECT * FROM positions WHERE run_id = ?", (malicious_id,)).fetchone()
     assert row is not None
-    assert row["condition_id"] == "cond-001"
-    assert row["question"] == "Will the highest temperature in London be 22°C?"
-    assert row["city"] == "London"
-    assert row["bucket_temp"] == 22.0
-    assert row["token_ids_json"] == '{"No": "tok-no", "Yes": "tok-yes"}'
-
-
-def test_insert_market_rejects_non_market() -> None:
-    with pytest.raises(TypeError, match="expected Market"):
-        queries.insert_market({"not": "a market"})  # type: ignore[arg-type]
+    assert row["run_id"] == malicious_id

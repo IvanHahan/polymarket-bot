@@ -83,25 +83,22 @@ async def _seed_open_position(
     current_price: float | None = None,
     exit_price: float | None = None,
     size: float = 1.0,
-    market_question: str | None = None,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
-    if leg_id is None:
-        leg_id = position_id  # default: vary by position to avoid UNIQUE conflicts
-    """Insert a run + position + leg (and optional market) for testing.
+    """Insert a position + leg for testing.
 
     T-059: the trade concept is gone; the position row is the
     aggregate, the leg row is the atomic exposure.
 
-    ``run_id`` defaults to ``"r{position_id}"`` so multiple seeds in
-    the same DB don't collide on the runs primary key.
+    T-060a: no ``runs`` or ``markets`` table to seed. ``run_id`` is a
+    free-form string; default ``"r{position_id}"`` keeps multiple
+    seeds in the same DB unique.
     """
+    if leg_id is None:
+        leg_id = position_id  # default: vary by position to avoid UNIQUE conflicts
     if run_id is None:
         run_id = f"r{position_id}"
-    await (
-        await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
-    ).close()
     await (
         await conn.execute(
             """
@@ -157,16 +154,6 @@ async def _seed_open_position(
                 ),
             )
         ).close()
-    if market_question is not None:
-        await (
-            await conn.execute(
-                """
-            INSERT INTO markets (condition_id, question, city, bucket_temp, token_ids_json)
-            VALUES (?, ?, 'London', 22.0, '[]')
-            """,
-                (condition_id, market_question),
-            )
-        ).close()
 
 
 async def _seed_closed_position(
@@ -184,12 +171,12 @@ async def _seed_closed_position(
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
-    """Insert a run + closed position + closed leg (T-059)."""
+    """Insert a closed position + closed leg (T-059 / T-060a).
+
+    T-060a: no ``runs`` table to seed. ``run_id`` is a free-form string.
+    """
     if run_id is None:
         run_id = f"r{position_id}"
-    await (
-        await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
-    ).close()
     await (
         await conn.execute(
             """
@@ -690,14 +677,14 @@ async def _seed_closed_position(
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
+    """Seed a closed position + closed leg (T-059 / T-060a).
+
+    T-060a: no ``runs`` table to seed; ``run_id`` is a free-form string.
+    """
     if leg_id is None:
         leg_id = position_id
-    """Seed a closed position + closed leg (T-059)."""
     if run_id is None:
         run_id = f"r{position_id}"
-    await (
-        await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
-    ).close()
     await (
         await conn.execute(
             """

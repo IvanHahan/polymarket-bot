@@ -240,29 +240,6 @@ async def get_open_position_for_market_async(
     return dict(row)
 
 
-async def get_market_question(
-    conn: AsyncConnection,
-    condition_id: str,
-) -> str | None:
-    """Return a cached market's question text, or ``None`` if not cached.
-
-    Used by the operator service to label positions; falls back to a
-    short ID-only label when the market is not in the cache.
-    """
-    cursor = await _execute_async(
-        conn,
-        "SELECT question FROM markets WHERE condition_id = ? LIMIT 1",
-        (condition_id,),
-    )
-    row = await cursor.fetchone()
-    if row is None:
-        return None
-    if isinstance(row, dict):
-        q = row.get("question")
-        return str(q) if q is not None else None
-    return str(row["question"])
-
-
 async def update_leg_current_price(
     conn: AsyncConnection,
     leg_id: int,
@@ -477,7 +454,6 @@ __all__ = [
     "count_open_positions_async",
     "get_closed_positions_with_legs",
     "get_leg_with_position_async",
-    "get_market_question",
     "get_open_position_for_market_async",
     "get_open_positions_with_legs",
     "get_position_with_legs_async",

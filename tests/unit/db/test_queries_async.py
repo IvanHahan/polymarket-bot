@@ -1,4 +1,4 @@
-"""Unit tests for the async database query layer (T-059).
+"""Unit tests for the async database query layer (T-059 / T-060a).
 
 All tests use an in-memory SQLite database via the async sqlite
 backend. The production DB layer is the same code, just with psycopg
@@ -7,8 +7,11 @@ T-036 compose smoke test.
 
 T-059: the trade concept is gone — orders are transient events in
 memory. The persisted state is the position aggregate plus its
-position_legs. Tests for the deleted ``trades`` table have been
-removed; positions and legs are tested below.
+position_legs.
+
+T-060a: the ``runs`` / ``forecasts`` / ``markets`` tables are gone.
+``positions.run_id`` is now a free-form correlation string (no FK),
+so the position tests below no longer need a ``_seed_run`` helper.
 """
 
 from __future__ import annotations
@@ -37,9 +40,8 @@ async def conn() -> Any:
         await c.close()
 
 
-async def _seed_run(conn: Any, run_id: str = "r1") -> None:
-    """Helper: insert a run row."""
-    await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
+# Note: there is no ``_seed_run`` helper anymore — T-060a dropped the
+# ``runs`` table. ``positions.run_id`` is a free-form string.
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +78,6 @@ class TestExecuteAsyncDispatch:
 
 class TestInsertPositionAsync:
     async def test_minimal(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
         assert isinstance(pos_id, int)
         cur = await conn.execute("SELECT status, run_id FROM positions WHERE id = ?", (pos_id,))
@@ -87,7 +88,6 @@ class TestInsertPositionAsync:
 
 class TestInsertPositionLegAsync:
     async def test_with_fees(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
         leg_id = await queries_async.insert_position_leg_async(
             conn,
@@ -119,7 +119,6 @@ class TestGetOpenPositionsWithLegs:
         assert rows == []
 
     async def test_single_position(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
         await queries_async.insert_position_leg_async(
             conn,
@@ -146,7 +145,6 @@ class TestGetClosedPositionsWithLegs:
         assert rows == []
 
     async def test_with_closed_position(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(
             conn, {"run_id": "r1", "status": "closed"}
         )
@@ -182,7 +180,6 @@ class TestGetOpenPositionForMarketAsync:
 
 class TestCloseLegAsync:
     async def test_marks_leg_closed(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
         leg_id = await queries_async.insert_position_leg_async(
             conn,
@@ -207,7 +204,6 @@ class TestCloseLegAsync:
 
 class TestMaybeClosePositionAsync:
     async def test_stays_open_when_leg_open(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
         await queries_async.insert_position_leg_async(
             conn,
@@ -229,7 +225,6 @@ class TestMaybeClosePositionAsync:
 
 class TestUpdateLegCurrentPrice:
     async def test_updates_row(self, conn: Any) -> None:
-        await _seed_run(conn)
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
         leg_id = await queries_async.insert_position_leg_async(
             conn,
@@ -247,9 +242,3 @@ class TestUpdateLegCurrentPrice:
         cur = await conn.execute("SELECT current_price FROM position_legs WHERE id = ?", (leg_id,))
         row = await cur.fetchone()
         assert row["current_price"] == 0.65
-
-
-class TestGetMarketQuestion:
-    async def test_no_market_returns_none(self, conn: Any) -> None:
-        result = await queries_async.get_market_question(conn, "no-such-condition")
-        assert result is None
