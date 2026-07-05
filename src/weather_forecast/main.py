@@ -74,6 +74,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
                 max_open_positions=settings.trading.max_open_positions,
             ),
             clob,
+            fees=settings.fees,
         )
     )
     services.register(OperatorBotService(settings.operator_bot_config, clob, services))

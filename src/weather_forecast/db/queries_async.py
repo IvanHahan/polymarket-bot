@@ -79,7 +79,11 @@ async def get_open_positions_with_metadata(
         ``closed_at`` (always ``None`` for open positions, present for
         parity with the closed-positions query),
         ``trade_side`` (``"BUY"`` or ``"SELL"``), ``market_question``
-        (may be ``None`` if the market is not in the cache).
+        (may be ``None`` if the market is not in the cache),
+        ``fee_rate`` (the rate that applied at open time; may be
+        ``None`` for pre-fee-tracking positions), ``fees_paid``
+        (cumulative USDC fees on the position — open leg only for
+        still-open positions).
 
     Ordering: most recently opened first.
     """
@@ -90,6 +94,7 @@ async def get_open_positions_with_metadata(
             p.id, p.trade_id, p.condition_id, p.token_id,
             p.entry_price, p.current_price, p.size,
             p.opened_at, p.closed_at,
+            p.fee_rate, p.fees_paid,
             t.side AS trade_side,
             m.question AS market_question
         FROM positions p
@@ -125,7 +130,9 @@ async def get_closed_positions_with_metadata(
     Returns:
         List of position rows as plain dictionaries with the same
         shape as :func:`get_open_positions_with_metadata`. The
-        ``closed_at`` field is populated for every row.
+        ``closed_at`` field is populated for every row. The
+        ``fees_paid`` column is the cumulative fee for the entire
+        position (open leg + close leg).
 
     Ordering: most recently closed first.
     """
@@ -136,6 +143,7 @@ async def get_closed_positions_with_metadata(
             p.id, p.trade_id, p.condition_id, p.token_id,
             p.entry_price, p.current_price, p.size,
             p.opened_at, p.closed_at,
+            p.fee_rate, p.fees_paid,
             t.side AS trade_side,
             m.question AS market_question
         FROM positions p
@@ -260,6 +268,7 @@ async def close_position_async(
     conn: AsyncConnection,
     position_id: int,
     current_price: float | None = None,
+    additional_fees: float = 0.0,
 ) -> None:
     """Mark a position as closed (async mirror of the sync ``close_position``).
 
@@ -267,8 +276,24 @@ async def close_position_async(
         conn: Open async connection.
         position_id: Integer ID of the position to close.
         current_price: Optional exit price to record.
+        additional_fees: Close-leg fee (USDC) to add to
+            ``positions.fees_paid``. Defaults to 0.0; the caller is
+            expected to compute the close fee from the exit price +
+            the position's ``fee_rate`` and pass it here so the
+            cumulative fee on the position is correct.
     """
-    if current_price is not None:
+    if current_price is not None and additional_fees > 0:
+        await _execute_async(
+            conn,
+            """
+            UPDATE positions
+            SET status = 'closed', closed_at = CURRENT_TIMESTAMP,
+                current_price = ?, fees_paid = fees_paid + ?
+            WHERE id = ?
+            """,
+            (current_price, additional_fees, position_id),
+        )
+    elif current_price is not None:
         await _execute_async(
             conn,
             """
@@ -277,6 +302,17 @@ async def close_position_async(
             WHERE id = ?
             """,
             (current_price, position_id),
+        )
+    elif additional_fees > 0:
+        await _execute_async(
+            conn,
+            """
+            UPDATE positions
+            SET status = 'closed', closed_at = CURRENT_TIMESTAMP,
+                fees_paid = fees_paid + ?
+            WHERE id = ?
+            """,
+            (additional_fees, position_id),
         )
     else:
         await _execute_async(
@@ -304,7 +340,10 @@ async def insert_trade_async(conn: AsyncConnection, trade: dict[str, Any]) -> st
             ``"id"``, ``"run_id"``, ``"condition_id"``, ``"token_id"``,
             ``"side"``, ``"price"``, ``"size"``.  Optional:
             ``"status"`` (default ``"pending"``), ``"order_id"``,
-            ``"created_at"``.
+            ``"created_at"``, ``"fee_rate"`` (the Polymarket taker-fee
+            rate that applied at trade time; defaults to ``NULL`` —
+            only stored for audit, the actual fee amount is persisted
+            on the position row via :func:`insert_position_async`).
 
     Returns:
         The trade ID (taken from ``trade["id"]``).
@@ -313,14 +352,15 @@ async def insert_trade_async(conn: AsyncConnection, trade: dict[str, Any]) -> st
     status = trade.get("status", "pending")
     order_id = trade.get("order_id")
     created_at = trade.get("created_at")
+    fee_rate = trade.get("fee_rate")
 
     if created_at is not None:
         await _execute_async(
             conn,
             """
             INSERT INTO trades
-                (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at, fee_rate)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade_id,
@@ -333,6 +373,7 @@ async def insert_trade_async(conn: AsyncConnection, trade: dict[str, Any]) -> st
                 status,
                 order_id,
                 created_at,
+                fee_rate,
             ),
         )
     else:
@@ -340,8 +381,8 @@ async def insert_trade_async(conn: AsyncConnection, trade: dict[str, Any]) -> st
             conn,
             """
             INSERT INTO trades
-                (id, run_id, condition_id, token_id, side, price, size, status, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, run_id, condition_id, token_id, side, price, size, status, order_id, fee_rate)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade_id,
@@ -353,6 +394,7 @@ async def insert_trade_async(conn: AsyncConnection, trade: dict[str, Any]) -> st
                 trade["size"],
                 status,
                 order_id,
+                fee_rate,
             ),
         )
 
@@ -412,19 +454,27 @@ async def insert_position_async(conn: AsyncConnection, position: dict[str, Any])
             ``"trade_id"``, ``"condition_id"``, ``"token_id"``,
             ``"entry_price"``, ``"size"``.  Optional:
             ``"current_price"``, ``"status"`` (default ``"open"``),
-            ``"opened_at"``.
+            ``"opened_at"``, ``"fee_rate"`` (Polymarket taker fee rate
+            that applied at open time, denormalized from the trade so
+            the close path can compute the close-leg fee without
+            re-joining the trade row), ``"fees_paid"`` (cumulative
+            USDC fees on the position — typically the open-leg fee at
+            insert time, with the close-leg fee added later by
+            :func:`close_position_async`).
 
     Returns:
         The auto-incremented integer ID of the new row.
     """
     opened_at = position.get("opened_at")
+    fee_rate = position.get("fee_rate")
+    fees_paid = position.get("fees_paid", 0.0)
     if opened_at is not None:
         cursor = await _execute_async(
             conn,
             """
             INSERT INTO positions
-                (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at, fee_rate, fees_paid)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
             (
@@ -436,6 +486,8 @@ async def insert_position_async(conn: AsyncConnection, position: dict[str, Any])
                 position["size"],
                 position.get("status", "open"),
                 opened_at,
+                fee_rate,
+                fees_paid,
             ),
         )
     else:
@@ -443,8 +495,8 @@ async def insert_position_async(conn: AsyncConnection, position: dict[str, Any])
             conn,
             """
             INSERT INTO positions
-                (trade_id, condition_id, token_id, entry_price, current_price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (trade_id, condition_id, token_id, entry_price, current_price, size, status, fee_rate, fees_paid)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
             (
@@ -455,6 +507,8 @@ async def insert_position_async(conn: AsyncConnection, position: dict[str, Any])
                 position.get("current_price"),
                 position["size"],
                 position.get("status", "open"),
+                fee_rate,
+                fees_paid,
             ),
         )
     row = await cursor.fetchone()
@@ -502,20 +556,28 @@ async def get_position_with_trade_async(
 ) -> dict[str, Any] | None:
     """Return a position row joined with its trade side, or None.
 
+    The result includes the ``trade_side`` column (``"BUY"`` or
+    ``"SELL"``) from the related trade, which is needed to determine
+    the correct close side. The position's own ``fee_rate`` and
+    ``fees_paid`` columns are also returned (the close path uses
+    ``fee_rate`` to compute the close-leg fee).
+
     Args:
         conn: Open async connection.
-        position_id: The integer position row id.
+        position_id: The position row id.
 
     Returns:
         A dict with keys: ``id``, ``trade_id``, ``condition_id``,
         ``token_id``, ``entry_price``, ``current_price``, ``size``,
-        ``status``, ``trade_side``. Returns ``None`` if no row matches.
+        ``status``, ``trade_side``, ``fee_rate``, ``fees_paid``.
+        Returns ``None`` if no row matches.
     """
     cursor = await _execute_async(
         conn,
         """
         SELECT p.id, p.trade_id, p.condition_id, p.token_id,
                p.entry_price, p.current_price, p.size, p.status,
+               p.fee_rate, p.fees_paid,
                t.side AS trade_side
         FROM positions p
         JOIN trades t ON p.trade_id = t.id

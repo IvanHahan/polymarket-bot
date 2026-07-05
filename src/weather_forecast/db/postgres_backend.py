@@ -18,22 +18,30 @@ from typing import Any
 import psycopg
 import psycopg.rows
 
-# Path to the initial schema migration relative to this file.
-_MIGRATION_PATH = (
-    Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.postgres.sql"
+# Paths to the schema migrations relative to this file, applied in
+# order on first connect. New migrations append to this tuple in
+# lockstep with their sqlite-side siblings — see
+# ``migrations/README.md`` rule 2.
+_MIGRATION_PATHS: tuple[Path, ...] = (
+    Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.postgres.sql",
+    Path(__file__).parent.parent.parent.parent / "migrations" / "002_trade_fees.postgres.sql",
 )
 
 
 def _ensure_schema(conn: psycopg.Connection[Any]) -> None:
-    """Execute the PostgreSQL initial migration SQL against *conn*.
+    """Execute the PostgreSQL migrations against *conn* in order.
 
-    Safe to call repeatedly: every ``CREATE`` statement uses ``IF NOT EXISTS``.
+    Safe to call repeatedly: every ``CREATE`` statement uses
+    ``IF NOT EXISTS`` and the 002 migration uses ``ADD COLUMN IF NOT
+    EXISTS`` so re-running on an already-bootstrapped database is a
+    no-op.
     """
-    if not _MIGRATION_PATH.exists():
-        raise FileNotFoundError(f"Migration file not found: {_MIGRATION_PATH}")
-    sql = _MIGRATION_PATH.read_text(encoding="utf-8")
     with conn.cursor() as cur:
-        cur.execute(sql)
+        for path in _MIGRATION_PATHS:
+            if not path.exists():
+                raise FileNotFoundError(f"Migration file not found: {path}")
+            sql = path.read_text(encoding="utf-8")
+            cur.execute(sql)
     conn.commit()
 
 

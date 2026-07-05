@@ -242,6 +242,17 @@ def _fmt_money(value: float) -> str:
     return "$0.00"
 
 
+def _fmt_money_abs(value: float) -> str:
+    """Format a non-negative dollar amount with two decimals (no sign).
+
+    Used for the ``Fees paid`` line — the value is always non-negative
+    by construction (it is a sum of fees), so the ``+/-`` sign that
+    :func:`_fmt_money` adds would be misleading. Tiny rounding noise
+    below zero is clamped to ``$0.00``.
+    """
+    return f"${max(0.0, value):.2f}"
+
+
 def format_statistics(view: StatisticsView) -> str:
     """Render the P&L statistics as a MarkdownV2 message.
 
@@ -252,11 +263,18 @@ def format_statistics(view: StatisticsView) -> str:
         Unrealized: $X.XX
         Realized profit: $X.XX
         Realized loss: -$X.XX
+        Fees paid: $X.XX
         N open / M closed
 
     Sign convention: profit figures carry a ``+`` prefix, losses a
-    ``-`` prefix, zero is unsigned. The numbers are derived from
-    :class:`StatisticsView`; the renderer does no arithmetic.
+    ``-`` prefix, zero is unsigned. ``Fees paid`` is always
+    non-negative and rendered without a sign (it is a cost, not a
+    gain/loss). The headline PnL is already net of fees; the fees
+    line is shown for transparency so the operator can see how much
+    of the realized P&L went to Polymarket commissions.
+
+    The numbers are derived from :class:`StatisticsView`; the
+    renderer does no arithmetic.
 
     Args:
         view: The statistics snapshot (from
@@ -270,6 +288,7 @@ def format_statistics(view: StatisticsView) -> str:
     lines.append(f"Unrealized: `{_fmt_money(view.unrealized_pnl)}`")
     lines.append(f"Realized profit: `{_fmt_money(view.realized_profit)}`")
     lines.append(f"Realized loss: `{_fmt_money(view.realized_loss)}`")
+    lines.append(f"Fees paid: `{_fmt_money_abs(view.fees_paid)}`")
     lines.append("")
     plural_open = "s" if view.open_count != 1 else ""
     plural_closed = "s" if view.closed_count != 1 else ""

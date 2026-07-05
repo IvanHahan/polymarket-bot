@@ -60,15 +60,26 @@ async def _insert_trade(
     side: str = "BUY",
     price: float = 0.50,
     size: float = 1.0,
+    fee_rate: float | None = None,
 ) -> None:
     await (
         await conn.execute(
             """
             INSERT INTO trades
-                (id, run_id, condition_id, token_id, side, price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'filled')
+                (id, run_id, condition_id, token_id, side, price, size, status,
+                 fee_rate)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'filled', ?)
             """,
-            (trade_id, run_id, condition_id, token_id, side, price, size),
+            (
+                trade_id,
+                run_id,
+                condition_id,
+                token_id,
+                side,
+                price,
+                size,
+                fee_rate,
+            ),
         )
     ).close()
 
@@ -82,16 +93,28 @@ async def _insert_position(
     entry_price: float = 0.50,
     current_price: float | None = None,
     size: float = 1.0,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
 ) -> None:
     if current_price is None:
         await (
             await conn.execute(
                 """
                 INSERT INTO positions
-                    (id, trade_id, condition_id, token_id, entry_price, size, status)
-                VALUES (?, ?, ?, ?, ?, ?, 'open')
+                    (id, trade_id, condition_id, token_id, entry_price, size, status,
+                     fee_rate, fees_paid)
+                VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
                 """,
-                (position_id, trade_id, condition_id, token_id, entry_price, size),
+                (
+                    position_id,
+                    trade_id,
+                    condition_id,
+                    token_id,
+                    entry_price,
+                    size,
+                    fee_rate,
+                    fees_paid,
+                ),
             )
         ).close()
     else:
@@ -99,10 +122,21 @@ async def _insert_position(
             await conn.execute(
                 """
                 INSERT INTO positions
-                    (id, trade_id, condition_id, token_id, entry_price, current_price, size, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'open')
+                    (id, trade_id, condition_id, token_id, entry_price, current_price, size, status,
+                     fee_rate, fees_paid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
                 """,
-                (position_id, trade_id, condition_id, token_id, entry_price, current_price, size),
+                (
+                    position_id,
+                    trade_id,
+                    condition_id,
+                    token_id,
+                    entry_price,
+                    current_price,
+                    size,
+                    fee_rate,
+                    fees_paid,
+                ),
             )
         ).close()
 
@@ -346,6 +380,96 @@ class TestClosePositionAsync:
         await queries_async.close_position_async(conn, 1, current_price=0.80)
         cursor = await conn.execute("SELECT status FROM positions WHERE id = 1")
         row = await cursor.fetchone()
+        assert row["status"] == "closed"
+
+
+# ---------------------------------------------------------------------------
+# Fee columns (trades.fee_rate, trades.fee_amount)
+# ---------------------------------------------------------------------------
+
+
+class TestPositionFeeColumns:
+    """Fee data is round-tripped via the position row (open + close legs)."""
+
+    async def test_open_position_surfaces_fee_columns(self, conn: Any) -> None:
+        """``get_open_positions_with_metadata`` exposes ``fee_rate`` and ``fees_paid``."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(
+            conn,
+            "t1",
+            "r1",
+            "c1",
+            "tok1",
+            side="BUY",
+            price=0.50,
+            size=100.0,
+            fee_rate=0.05,
+        )
+        await _insert_position(
+            conn,
+            1,
+            "t1",
+            "c1",
+            "tok1",
+            entry_price=0.50,
+            size=100.0,
+            fee_rate=0.05,
+            fees_paid=1.25,  # 100 * 0.05 * 0.5 * 0.5
+        )
+        rows = await queries_async.get_open_positions_with_metadata(conn)
+        assert len(rows) == 1
+        assert rows[0]["fee_rate"] == pytest.approx(0.05)
+        assert rows[0]["fees_paid"] == pytest.approx(1.25)
+
+    async def test_closed_position_surfaces_fee_columns(self, conn: Any) -> None:
+        """``get_closed_positions_with_metadata`` also exposes the fee columns."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(
+            conn,
+            "t1",
+            "r1",
+            "c1",
+            "tok1",
+            side="BUY",
+            fee_rate=0.05,
+        )
+        await _insert_position(
+            conn,
+            1,
+            "t1",
+            "c1",
+            "tok1",
+            entry_price=0.50,
+            current_price=0.60,
+            size=1.0,
+            fee_rate=0.05,
+            fees_paid=0.0205,  # 0.0125 open + 0.008 close
+        )
+        await queries_async.close_position_async(conn, 1, current_price=0.60)
+        rows = await queries_async.get_closed_positions_with_metadata(conn)
+        assert len(rows) == 1
+        assert rows[0]["fee_rate"] == pytest.approx(0.05)
+        assert rows[0]["fees_paid"] == pytest.approx(0.0205)
+
+    async def test_pre_fee_tracking_position_has_null_fee_rate_zero_fees(self, conn: Any) -> None:
+        """A position with no fee data has NULL ``fee_rate`` and 0.0 ``fees_paid``."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(conn, "t1", "r1", "c1", "tok1")  # no fee_rate
+        await _insert_position(conn, 1, "t1", "c1", "tok1")  # fees default
+        rows = await queries_async.get_open_positions_with_metadata(conn)
+        assert len(rows) == 1
+        assert rows[0]["fee_rate"] is None
+        assert rows[0]["fees_paid"] == 0.0
+
+    async def test_close_position_adds_additional_fees(self, conn: Any) -> None:
+        """``close_position_async`` with ``additional_fees`` increments ``fees_paid``."""
+        await _insert_run(conn, "r1")
+        await _insert_trade(conn, "t1", "r1", "c1", "tok1", fee_rate=0.05)
+        await _insert_position(conn, 1, "t1", "c1", "tok1", fee_rate=0.05, fees_paid=0.0125)
+        await queries_async.close_position_async(conn, 1, current_price=0.60, additional_fees=0.008)
+        cursor = await conn.execute("SELECT fees_paid, status FROM positions WHERE id = 1")
+        row = await cursor.fetchone()
+        assert row["fees_paid"] == pytest.approx(0.0205)
         assert row["status"] == "closed"
 
 

@@ -444,6 +444,7 @@ def _stats(
     unrealized_pnl: float = 0.0,
     realized_profit: float = 0.0,
     realized_loss: float = 0.0,
+    fees_paid: float = 0.0,
     open_count: int = 0,
     closed_count: int = 0,
 ) -> StatisticsView:
@@ -453,6 +454,7 @@ def _stats(
         unrealized_pnl=unrealized_pnl,
         realized_profit=realized_profit,
         realized_loss=realized_loss,
+        fees_paid=fees_paid,
         open_count=open_count,
         closed_count=closed_count,
     )
@@ -522,3 +524,30 @@ class TestFormatStatistics:
         out = format_statistics(_stats(pnl=0.123))
         assert "$0.12" in out
         assert "$0.123" not in out
+
+    def test_fees_paid_zero_renders_unsigned(self) -> None:
+        """Zero fees -> the line shows $0.00 (no sign)."""
+        out = format_statistics(_stats())
+        assert "Fees paid: `$0.00`" in out
+
+    def test_fees_paid_positive_renders_unsigned(self) -> None:
+        """Positive fees are shown without a ``+`` sign (a cost, not a gain)."""
+        out = format_statistics(_stats(fees_paid=1.25))
+        assert "Fees paid: `$1.25`" in out
+        # Make sure no ``+`` prefix snuck in
+        assert "Fees paid: `+$" not in out
+
+    def test_fees_paid_in_layout(self) -> None:
+        """The ``Fees paid`` line is placed after ``Realized loss`` and before the coverage line."""
+        out = format_statistics(_stats(fees_paid=2.50, open_count=1, closed_count=1))
+        lines = out.splitlines()
+        # Find indices of the three relevant lines
+        idx_loss = next(i for i, line in enumerate(lines) if line.startswith("Realized loss"))
+        idx_fees = next(i for i, line in enumerate(lines) if line.startswith("Fees paid"))
+        idx_cov = next(i for i, line in enumerate(lines) if line.startswith("_Coverage:"))
+        assert idx_loss < idx_fees < idx_cov
+
+    def test_fees_paid_sub_cent_rounds_down(self) -> None:
+        """Sub-cent fee values are rendered as ``$0.00`` (clamped, not negative)."""
+        out = format_statistics(_stats(fees_paid=0.0001))
+        assert "Fees paid: `$0.00`" in out

@@ -246,6 +246,91 @@ def test_dry_run_does_not_instantiate_sdk(mock_settings: Settings) -> None:
     assert result.order_id == ""
 
 
+# ---------------------------------------------------------------------------
+# Fee accounting (Polymarket taker fees)
+# ---------------------------------------------------------------------------
+
+
+def test_place_limit_order_no_fee_when_fee_rate_not_provided(
+    mock_settings: Settings,
+) -> None:
+    """Default behavior: ``fee_rate=None`` -> ``fee_amount=0`` and ``fee_rate=None``."""
+    with patch("weather_forecast.trader.clob.ClobClient"):
+        wrapper = ClobClientWrapper(mock_settings)
+        result = wrapper.place_limit_order("tk", 0.25, 2.0, "BUY_YES")
+    assert result.fee_rate is None
+    assert result.fee_amount == 0.0
+
+
+def test_place_limit_order_weather_fee_in_dry_run(mock_settings: Settings) -> None:
+    """Weather fee rate (0.05) -> ``fee = size * 0.05 * price * (1-price)``."""
+    with patch("weather_forecast.trader.clob.ClobClient"):
+        wrapper = ClobClientWrapper(mock_settings)
+        result = wrapper.place_limit_order("tk", 0.50, 100.0, "BUY_YES", fee_rate=0.05)
+    # 100 * 0.05 * 0.5 * 0.5 = 1.25
+    assert result.fee_rate == pytest.approx(0.05)
+    assert result.fee_amount == pytest.approx(1.25)
+
+
+def test_place_limit_order_crypto_fee_in_dry_run(mock_settings: Settings) -> None:
+    """Crypto fee rate (0.07) -> higher fee at the same size/price."""
+    with patch("weather_forecast.trader.clob.ClobClient"):
+        wrapper = ClobClientWrapper(mock_settings)
+        result = wrapper.place_limit_order("tk", 0.50, 100.0, "BUY_YES", fee_rate=0.07)
+    # 100 * 0.07 * 0.5 * 0.5 = 1.75
+    assert result.fee_rate == pytest.approx(0.07)
+    assert result.fee_amount == pytest.approx(1.75)
+
+
+def test_place_limit_order_geopolitics_fee_is_zero(mock_settings: Settings) -> None:
+    """Geopolitics markets charge no taker fee (rate 0)."""
+    with patch("weather_forecast.trader.clob.ClobClient"):
+        wrapper = ClobClientWrapper(mock_settings)
+        result = wrapper.place_limit_order("tk", 0.50, 100.0, "BUY_YES", fee_rate=0.0)
+    assert result.fee_rate == 0.0
+    assert result.fee_amount == 0.0
+
+
+def test_place_limit_order_live_mode_attaches_fee(
+    live_settings: Settings,
+) -> None:
+    """Live mode: the conservative fee estimate is attached to the result."""
+    with patch("weather_forecast.trader.clob.ClobClient") as mock_clob_cls:
+        mock_client = MagicMock()
+        mock_client.create_or_derive_api_creds.return_value = {"api_key": "k"}
+        mock_client.create_order.return_value = {"signedOrder": "so"}
+        mock_client.post_order.return_value = {
+            "orderID": "ord-42",
+            "status": "filled",
+            "takingAmount": "2.0",
+        }
+        mock_clob_cls.return_value = mock_client
+
+        wrapper = ClobClientWrapper(live_settings)
+        result = wrapper.place_limit_order("tk", 0.50, 2.0, "BUY_YES", fee_rate=0.05)
+    # 2.0 * 0.05 * 0.5 * 0.5 = 0.025
+    assert result.status == "filled"
+    assert result.fee_rate == pytest.approx(0.05)
+    assert result.fee_amount == pytest.approx(0.025)
+
+
+def test_place_limit_order_failure_has_zero_fee(live_settings: Settings) -> None:
+    """A failed order still carries the fee_rate but the fee is zeroed out."""
+    with patch("weather_forecast.trader.clob.ClobClient") as mock_clob_cls:
+        mock_client = MagicMock()
+        mock_client.create_or_derive_api_creds.return_value = {"api_key": "k"}
+        mock_client.create_order.side_effect = RuntimeError("boom")
+        mock_clob_cls.return_value = mock_client
+
+        wrapper = ClobClientWrapper(live_settings)
+        result = wrapper.place_limit_order("tk", 0.50, 2.0, "BUY_YES", fee_rate=0.05)
+    assert result.status.startswith("failed:")
+    # The fee rate is still recorded (so the operator can see what
+    # rate was configured) but the fee is 0 because no fill happened.
+    assert result.fee_rate == pytest.approx(0.05)
+    assert result.fee_amount == 0.0
+
+
 def test_live_mode_calls_post_order(live_settings: Settings) -> None:
     """When dry_run=False the SDK should create and post the order."""
     with patch("weather_forecast.trader.clob.ClobClient") as MockClob:

@@ -49,6 +49,29 @@ exit:
   # Hold to resolution if price_target not hit
   hold_to_resolution: true
 
+# Polymarket taker-fee accounting. See docs/scope.md §"Fees" for the
+# underlying fee schedule and weather_forecast.engine.fees for the
+# formula. ``conservative_taker: true`` models every filled share as a
+# taker fill (worst-case PnL; best for honest backtest numbers).
+# ``apply_to_realized_pnl: true`` subtracts accumulated fees from the
+# realized PnL line in the operator statistics view.
+fees:
+  by_category:
+    crypto: 0.07
+    sports: 0.03
+    finance: 0.04
+    politics: 0.04
+    economics: 0.05
+    culture: 0.05
+    weather: 0.05
+    other: 0.05
+    mentions: 0.04
+    tech: 0.04
+    geopolitics: 0.0
+  default: 0.05
+  conservative_taker: true
+  apply_to_realized_pnl: true
+
 # Operator interface (Telegram bot, T-043; see ADR-006)
 # Off by default — must be enabled explicitly in the environment.
 operator:

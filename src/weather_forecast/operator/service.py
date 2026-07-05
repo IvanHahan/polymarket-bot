@@ -22,6 +22,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from weather_forecast.db import async_connection, queries_async
+from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
 from weather_forecast.operator.models import (
     CloseResult,
@@ -41,8 +42,10 @@ def _row_to_position_view(row: dict[str, Any]) -> PositionView:
 
     Shared with :mod:`weather_forecast.trader.service` so the row -> view
     mapping has a single source of truth. ``current_price`` is ``None``
-    if the column was never populated.
+    if the column was never populated; ``fees_paid`` and ``fee_rate``
+    are read from the position row.
     """
+    fee_rate = row.get("fee_rate")
     return PositionView(
         id=int(row["id"]),
         trade_id=str(row["trade_id"]),
@@ -56,6 +59,8 @@ def _row_to_position_view(row: dict[str, Any]) -> PositionView:
         ),
         size=float(row["size"]),
         opened_at=str(row["opened_at"]),
+        fees_paid=float(row.get("fees_paid") or 0.0),
+        fee_rate=float(fee_rate) if fee_rate is not None else None,
     )
 
 
@@ -149,7 +154,7 @@ class OperatorService:
 
     @staticmethod
     def _row_pnl(row: dict[str, Any]) -> float | None:
-        """Compute signed P&L for a single position row.
+        """Compute signed P&L for a single position row, net of fees.
 
         Returns ``None`` if the row has no ``current_price`` (no live
         mark for an open position, or no recorded exit price for a
@@ -157,10 +162,19 @@ class OperatorService:
         statistics aggregate — they would otherwise skew the numbers
         with phantom zeroes.
 
-        For BUY-side positions the profit is
+        For BUY-side positions the gross P&L is
         ``(current - entry) * size``; for SELL-side positions the
-        profit is ``(entry - current) * size`` (price going down is a
-        win when short).
+        gross P&L is ``(entry - current) * size`` (price going down
+        is a win when short). The position's ``fees_paid`` (cumulative
+        USDC fees — open leg for open positions, open + close leg for
+        closed) is subtracted from the gross P&L so the per-position
+        P&L matches the operator's mental model of "what did I make
+        on this position after fees".
+
+        Pre-fee-tracking positions (NULL ``fees_paid`` from the
+        legacy schema) read as 0.0 fees and contribute their full
+        gross P&L — they predate the migration so there is no fee to
+        subtract.
         """
         current = row.get("current_price")
         entry = row.get("entry_price")
@@ -169,24 +183,56 @@ class OperatorService:
         if current is None or entry is None or size is None or side is None:
             return None
         if side == "BUY":
-            return (float(current) - float(entry)) * float(size)
-        return (float(entry) - float(current)) * float(size)
+            gross = (float(current) - float(entry)) * float(size)
+        else:
+            gross = (float(entry) - float(current)) * float(size)
+        fees = float(row.get("fees_paid") or 0.0)
+        return gross - fees
+
+    @staticmethod
+    def _row_fees(row: dict[str, Any]) -> float:
+        """Return the position's cumulative ``fees_paid`` (USDC).
+
+        Reads the ``fees_paid`` column directly from the position row
+        (no derivation, no helper). Returns ``0.0`` for pre-fee-tracking
+        positions.
+        """
+        return float(row.get("fees_paid") or 0.0)
+
+    @staticmethod
+    def _close_fee_for_position(position: PositionView, exit_price: float) -> float:
+        """Compute the close-leg fee (USDC) for a position close.
+
+        Returns ``0.0`` for pre-fee-tracking positions
+        (``fee_rate`` is ``None``) and ``0.0`` for zero-rate
+        categories (e.g. geopolitics). For active fee-tracked
+        positions the close-leg fee is
+        ``size * fee_rate * exit_price * (1 - exit_price)``.
+        """
+        if position.fee_rate is None:
+            return 0.0
+        return compute_taker_fee(position.size, exit_price, position.fee_rate)
 
     async def compute_statistics(self) -> StatisticsView:
         """Compute P&L statistics across every open and closed position.
 
-        Open positions contribute their mark-to-market P&L
-        (current_price - entry, signed by side) to ``unrealized_pnl``.
-        Closed positions contribute their realized P&L (using
-        ``current_price`` as the recorded exit price set by
-        :func:`close_position_async`) split into
-        ``realized_profit`` (sum of positive legs) and
-        ``realized_loss`` (sum of negative legs, presented as a
-        non-positive number).
+        Each position contributes its mark-to-market P&L (net of
+        accumulated fees — see :meth:`_row_pnl`) to one of
+        ``unrealized_pnl`` (still open), ``realized_profit`` (closed
+        with positive net P&L), or ``realized_loss`` (closed with
+        non-positive net P&L). The per-position ``fees_paid`` is
+        summed into ``fees_paid``.
 
         Positions without a recorded ``current_price`` are counted in
         ``open_count`` / ``closed_count`` but excluded from the P&L
-        sums — they have no defensible mark to include.
+        sums (and from the ``fees_paid`` total — so the additive check
+        holds).
+
+        The headline ``pnl`` is the sum of all the P&L components
+        above — already net of fees, no separate subtraction needed.
+        The ``fees_paid`` field is exposed for transparency so the
+        operator can see how much of the realised P&L went to
+        Polymarket commissions.
 
         Returns:
             A :class:`StatisticsView` ready to be rendered by
@@ -200,27 +246,37 @@ class OperatorService:
             await conn.close()
 
         unrealized = 0.0
+        open_fees = 0.0
         for row in open_rows:
             pnl = self._row_pnl(row)
             if pnl is not None:
                 unrealized += pnl
+                open_fees += self._row_fees(row)
 
         realized_profit = 0.0
         realized_loss = 0.0
+        closed_fees = 0.0
         for row in closed_rows:
             pnl = self._row_pnl(row)
-            if pnl is None:
-                continue
-            if pnl >= 0:
-                realized_profit += pnl
-            else:
-                realized_loss += pnl  # already negative
+            if pnl is not None:
+                if pnl >= 0:
+                    realized_profit += pnl
+                else:
+                    realized_loss += pnl  # already negative
+                closed_fees += self._row_fees(row)
+
+        fees_paid = open_fees + closed_fees
+        # ``_row_pnl`` already subtracts ``fees_paid`` per position;
+        # the headline PnL is just the sum of the (already net) P&L
+        # components. No double-counting.
+        pnl = unrealized + realized_profit + realized_loss
 
         return StatisticsView(
-            pnl=unrealized + realized_profit + realized_loss,
+            pnl=pnl,
             unrealized_pnl=unrealized,
             realized_profit=realized_profit,
             realized_loss=realized_loss,
+            fees_paid=fees_paid,
             open_count=len(open_rows),
             closed_count=len(closed_rows),
         )
@@ -345,9 +401,15 @@ class OperatorService:
 
         # 4. Mark closed (in dry-run the order is a no-op but the position
         #    is still marked closed so the operator UI stops showing it).
+        #    The close-leg fee is computed from the position's stored
+        #    fee_rate + the exit price and added to ``fees_paid``
+        #    atomically with the close.
+        close_fee = self._close_fee_for_position(view, exit_price)
         conn = await async_connection.get_async_connection()
         try:
-            await queries_async.close_position_async(conn, position_id, exit_price)
+            await queries_async.close_position_async(
+                conn, position_id, exit_price, additional_fees=close_fee
+            )
         finally:
             await conn.close()
 

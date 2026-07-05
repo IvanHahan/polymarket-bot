@@ -1,9 +1,9 @@
 """Async postgres backend using ``psycopg.AsyncConnection``.
 
-Reuses the project's existing :file:`migrations/001_initial.postgres.sql`
-exactly as the sync :mod:`weather_forecast.db.postgres_backend` does.
-The async connection is closed and reopened after the schema bootstrap
-because psycopg closes the connection on context exit; this matches the
+Reuses the project's existing migration files (001 + 002) in lockstep
+with the sync :mod:`weather_forecast.db.postgres_backend`. The async
+connection is closed and reopened after the schema bootstrap because
+psycopg closes the connection on context exit; this matches the
 two-step ``open / bootstrap / reopen`` shape used in the production
 deployment to keep the schema migration in a transaction.
 
@@ -19,9 +19,14 @@ from pathlib import Path
 import psycopg
 import psycopg.rows
 
-# Reuse the sync migration path so the async and sync layers exercise the
-# same DDL (T-029 cross-driver audit + T-036 compose smoke test).
-_MIGRATION_PATH = Path(__file__).resolve().parents[3] / "migrations" / "001_initial.postgres.sql"
+# Reuse the sync migration paths so the async and sync layers exercise
+# the same DDL (T-029 cross-driver audit + T-036 compose smoke test).
+# New migrations append to this tuple in lockstep with their sqlite-side
+# siblings — see ``migrations/README.md`` rule 2.
+_MIGRATION_PATHS: tuple[Path, ...] = (
+    Path(__file__).resolve().parents[3] / "migrations" / "001_initial.postgres.sql",
+    Path(__file__).resolve().parents[3] / "migrations" / "002_trade_fees.postgres.sql",
+)
 
 
 async def connect(url: str) -> psycopg.AsyncConnection:
@@ -48,8 +53,6 @@ async def connect(url: str) -> psycopg.AsyncConnection:
         ...     assert row["n"] == 1
         >>> await conn.close()
     """
-    sql = _MIGRATION_PATH.read_text(encoding="utf-8")
-
     # Bootstrap the schema in a one-shot transaction, then close.
     # ``row_factory`` typing differs between psycopg v3 sync and async
     # (sync accepts a dict_row factory directly; async has its own
@@ -62,7 +65,9 @@ async def connect(url: str) -> psycopg.AsyncConnection:
     )
     try:
         async with bootstrap:
-            await bootstrap.execute(sql)
+            for path in _MIGRATION_PATHS:
+                sql = path.read_text(encoding="utf-8")
+                await bootstrap.execute(sql)
     finally:
         await bootstrap.close()
 

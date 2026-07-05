@@ -17,6 +17,7 @@ from py_clob_client.client import ClobClient
 from py_clob_client.constants import POLYGON
 from py_clob_client.order_builder.constants import BUY, SELL
 
+from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import OrderResult, TradeSignal
 
 if TYPE_CHECKING:
@@ -203,6 +204,8 @@ class ClobClientWrapper:
         size: float,
         side: str,
         order_type: str = "GTC",
+        *,
+        fee_rate: float | None = None,
     ) -> OrderResult:
         """Place a limit order after validating parameters.
 
@@ -215,6 +218,17 @@ class ClobClientWrapper:
             side: ``BUY_YES`` or ``BUY_NO``.
             order_type: CLOB order type — ``GTC``, ``GTD``, ``FOK``, ``IOC``.
                 Defaults to ``GTC``.
+            fee_rate: Polymarket taker fee rate to apply to this
+                fill (e.g. ``0.05`` for a weather market). When
+                provided, the conservative fee model
+                ``fee = size * fee_rate * price * (1 - price)`` is
+                attached to the returned :class:`OrderResult` and the
+                caller can persist it on the trade row. ``None``
+                (default) means "do not track fees" — useful for
+                legacy callers and tests that do not care about fee
+                accounting. The CLOB itself does not return fee
+                amounts in the order response, so this is a
+                client-side estimate.
 
         Returns:
             ``OrderResult`` with the exchange response or dry-run metadata.
@@ -229,14 +243,20 @@ class ClobClientWrapper:
         # Map our side strings to py-clob-client constants.
         clob_side = BUY if side == "BUY_YES" else SELL
 
+        # Estimate the fee up-front (conservative: full size as taker).
+        # The real CLOB only charges fees on taker matches, so this
+        # overstates fees on orders that end up resting as makers.
+        fee_amount = compute_taker_fee(size, price, fee_rate) if fee_rate is not None else 0.0
+
         if self._dry_run:
             logger.info(
-                "[DRY RUN] Would place %s order: token_id=%s... price=%.2f size=%.2f type=%s",
+                "[DRY RUN] Would place %s order: token_id=%s... price=%.2f size=%.2f type=%s fee=%.4f",
                 side,
                 token_id[:8],
                 price,
                 size,
                 order_type,
+                fee_amount,
             )
             return OrderResult(
                 order_id="",
@@ -244,16 +264,19 @@ class ClobClientWrapper:
                 filled_amount=0.0,
                 price=price,
                 size=size,
+                fee_rate=fee_rate,
+                fee_amount=fee_amount,
             )
 
         # Live order placement via the official SDK.
         logger.info(
-            "Placing %s order: token_id=%s... price=%.2f size=%.2f type=%s",
+            "Placing %s order: token_id=%s... price=%.2f size=%.2f type=%s fee=%.4f",
             side,
             token_id[:8],
             price,
             size,
             order_type,
+            fee_amount,
         )
 
         # In live mode ``__init__`` guarantees ``_client`` is a real SDK client.
@@ -275,6 +298,8 @@ class ClobClientWrapper:
                 filled_amount=0.0,
                 price=price,
                 size=size,
+                fee_rate=fee_rate,
+                fee_amount=0.0,
             )
 
         # Parse the SDK response into our model.
@@ -294,6 +319,8 @@ class ClobClientWrapper:
             filled_amount=filled,
             price=price,
             size=size,
+            fee_rate=fee_rate,
+            fee_amount=fee_amount,
         )
 
     def place_order_from_signal(self, signal: TradeSignal) -> OrderResult:

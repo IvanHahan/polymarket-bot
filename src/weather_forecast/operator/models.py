@@ -32,6 +32,13 @@ class PositionView(BaseModel):
             yet fetched.
         size: Position size in shares.
         opened_at: ISO-formatted timestamp string from the DB.
+        fees_paid: Cumulative USDC fees paid on this position (open
+            leg only for still-open positions; open + close leg for
+            closed ones). ``0.0`` for pre-fee-tracking positions.
+        fee_rate: Polymarket taker fee rate that applied at open
+            time (denormalized from the trade so the close path can
+            compute the close-leg fee). ``None`` for pre-fee-tracking
+            positions.
     """
 
     id: int
@@ -44,6 +51,8 @@ class PositionView(BaseModel):
     current_price: float | None = None
     size: float
     opened_at: str
+    fees_paid: float = 0.0
+    fee_rate: float | None = None
 
     model_config = {"frozen": True}
 
@@ -59,6 +68,11 @@ class PositionView(BaseModel):
         succeeded) are never considered profitable — the operator
         needs live data to act on the "close profitable" filter.
 
+        The threshold is **price-based** (not P&L-based): the
+        Polymarket taker fee comes off the realised P&L on close, not
+        off the price move that triggers the take-profit. Use
+        :attr:`net_pnl` to see the after-fee P&L of a position.
+
         Args:
             threshold: Minimum price improvement required to count as
                 profitable. Comes from ``Settings.exit_.price_target_delta``.
@@ -72,6 +86,27 @@ class PositionView(BaseModel):
             return self.current_price >= self.entry_price + threshold
         # SELL side: profitable when current price is lower than entry
         return self.current_price <= self.entry_price - threshold
+
+    @property
+    def net_pnl(self) -> float | None:
+        """Signed P&L for the position, net of accumulated fees.
+
+        Returns the mark-to-market P&L
+        (``(current - entry) * size`` for BUY, ``(entry - current) * size``
+        for SELL) minus ``fees_paid``. Returns ``None`` if
+        ``current_price`` is missing — the same rows the P&L
+        aggregate skips (so the per-position view matches the
+        aggregate).
+
+        Sign convention: positive = profit, negative = loss.
+        """
+        if self.current_price is None:
+            return None
+        if self.side == "BUY":
+            gross = (self.current_price - self.entry_price) * self.size
+        else:
+            gross = (self.entry_price - self.current_price) * self.size
+        return gross - self.fees_paid
 
     @property
     def label(self) -> str:
@@ -153,30 +188,41 @@ class StatisticsView(BaseModel):
     """UI-facing view of trading P&L statistics.
 
     Built by :meth:`OperatorService.compute_statistics` from a join of
-    ``positions`` + ``trades``. The four headline numbers (PnL,
-    unrealized, realized profit, realized loss) are independent fields
+    ``positions`` + ``trades``. The headline numbers (PnL, unrealized,
+    realized profit, realized loss, fees paid) are independent fields
     so the renderer can show them as separate lines.
 
     Sign convention:
-        - ``pnl`` and ``unrealized_pnl`` are **signed** — they can be
-          negative (loss) or positive (gain).
+        - ``pnl``, ``unrealized_pnl`` and ``fees_paid`` are
+          **signed** (P&L signed; fees are non-negative but rendered
+          with a sign so the line is visually consistent).
         - ``realized_profit`` is non-negative (sum of positive realized
           P&L across closed positions).
         - ``realized_loss`` is non-positive (sum of negative realized
           P&L across closed positions, presented as a negative number).
         - Additive check: ``pnl == realized_profit + realized_loss +
-          unrealized_pnl`` (modulo positions with missing prices, which
-          are excluded from the totals).
+          unrealized_pnl - fees_paid`` (modulo positions with missing
+          prices, which are excluded from the totals, and positions
+          with no fee data, which contribute 0 to ``fees_paid``).
 
     Attributes:
-        pnl: Net P&L across all positions (realized + unrealized). This
-            is the operator's bottom line.
+        pnl: Net P&L across all positions (realized + unrealized),
+            reduced by accumulated fees. This is the operator's
+            bottom-line number.
         unrealized_pnl: Mark-to-market P&L on still-open positions
-            (signed).
+            (signed). Does **not** subtract the hypothetical exit
+            fee — the position is still open and the fee is not
+            paid yet.
         realized_profit: Sum of gains on closed positions
-            (non-negative).
+            (non-negative, before fee deduction).
         realized_loss: Sum of losses on closed positions
-            (non-positive — losses carry a minus sign).
+            (non-positive — losses carry a minus sign, before fee
+            deduction).
+        fees_paid: Total Polymarket taker fees paid across the
+            considered positions (open + closed). Open positions
+            contribute only the open-leg fee; closed positions
+            contribute open-leg + close-leg. Positions with NULL
+            fee data (pre-fee-tracking trades) contribute 0.
         open_count: Number of open positions considered. Positions
             without a ``current_price`` are excluded from the unrealized
             P&L sum but still counted here.
@@ -189,6 +235,7 @@ class StatisticsView(BaseModel):
     unrealized_pnl: float
     realized_profit: float
     realized_loss: float
+    fees_paid: float = 0.0
     open_count: int
     closed_count: int
 

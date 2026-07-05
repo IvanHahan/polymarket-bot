@@ -38,11 +38,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.db import queries_async
 from weather_forecast.db.async_connection import get_async_connection
+from weather_forecast.engine.fees import compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import get_bus
 from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
 from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
+    from weather_forecast.config import FeesConfig
     from weather_forecast.db.async_connection import AsyncConnection
     from weather_forecast.trader.clob import ClobClientWrapper
 
@@ -66,6 +68,7 @@ class OpenRequest(BaseModel):
     market_price: float = Field(ge=0.01, le=0.99)
     kelly_fraction: float = Field(ge=0.0)
     market_question: str | None = None
+    category: str | None = None  # Polymarket category for fee lookup
 
 
 class ExitRequest(BaseModel):
@@ -161,11 +164,18 @@ class TradingService(Service):
         self,
         config: TradingServiceConfig,
         clob: ClobClientWrapper,
+        fees: FeesConfig | None = None,
     ) -> None:
         super().__init__("trading", "Trading Service")
         self._config = config
         self._bus = get_bus()
         self._clob = clob
+        # When fees is ``None`` (the default for tests that do not
+        # care about fee accounting) every order is placed without a
+        # fee rate and the trade rows will have NULL fee columns. The
+        # real wiring in :mod:`weather_forecast.main` always passes
+        # ``settings.fees``.
+        self._fees = fees
         self._pending_tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
@@ -273,8 +283,7 @@ class TradingService(Service):
             open_count = await queries_async.count_open_positions_async(conn)
             if open_count >= self._config.max_open_positions:
                 logger.info(
-                    "TradingService: skip open for condition=%s "
-                    "(open positions %d >= max %d)",
+                    "TradingService: skip open for condition=%s (open positions %d >= max %d)",
                     req.condition_id[:8],
                     open_count,
                     self._config.max_open_positions,
@@ -297,12 +306,22 @@ class TradingService(Service):
                 return
 
             # ---- Place order ----
-            result = await self._place_order(req.token_id, req.price, size, req.side)
+            fee_rate = (
+                resolve_fee_rate(req.category, self._fees) if self._fees is not None else None
+            )
+            result = await self._place_order(
+                req.token_id, req.price, size, req.side, fee_rate=fee_rate
+            )
             if result is None:
                 return
 
             trade_id = f"{req.run_id}:{req.condition_id}:{req.token_id}:{req.side}"
             trade_side = "BUY" if req.side == "BUY_YES" else "SELL"
+
+            # The open-leg fee goes onto the position row as the
+            # initial ``fees_paid`` (close-leg fee is added at close
+            # time by :meth:`_record_close`).
+            open_fee = result.fee_amount
 
             try:
                 await queries_async.insert_trade_async(
@@ -317,6 +336,7 @@ class TradingService(Service):
                         "size": size,
                         "status": result.status,
                         "order_id": result.order_id,
+                        "fee_rate": result.fee_rate,
                     },
                 )
                 position_id = await queries_async.insert_position_async(
@@ -329,6 +349,8 @@ class TradingService(Service):
                         "current_price": req.price,
                         "size": size,
                         "status": "open",
+                        "fee_rate": result.fee_rate,
+                        "fees_paid": open_fee,
                     },
                 )
                 logger.info(
@@ -373,6 +395,7 @@ class TradingService(Service):
             if result is None:
                 return
 
+            close_fee = self._close_fee(row, req.exit_price)
             await self._record_close(
                 conn,
                 req.position_id,
@@ -381,6 +404,7 @@ class TradingService(Service):
                 result.order_id,
                 row["token_id"],
                 row["condition_id"],
+                close_fee,
             )
         finally:
             await conn.close()
@@ -402,6 +426,7 @@ class TradingService(Service):
             if result is None:
                 return
 
+            close_fee = self._close_fee(row, exit_price)
             await self._record_close(
                 conn,
                 req.position_id,
@@ -410,6 +435,7 @@ class TradingService(Service):
                 result.order_id,
                 row["token_id"],
                 row["condition_id"],
+                close_fee,
             )
         finally:
             await conn.close()
@@ -424,11 +450,15 @@ class TradingService(Service):
         price: float,
         size: float,
         side: str,
+        *,
+        fee_rate: float | None = None,
     ) -> Any | None:
         """Place a limit order via the CLOB wrapper.
 
         Returns the :class:`OrderResult` on success, or ``None`` if
-        the order failed / was rejected.
+        the order failed / was rejected. ``fee_rate`` is forwarded to
+        the CLOB wrapper so the result carries the taker-fee estimate
+        that downstream code persists on the trade row.
         """
         from weather_forecast.models.trade import OrderResult
 
@@ -439,6 +469,7 @@ class TradingService(Service):
                 price,
                 size,
                 side,
+                fee_rate=fee_rate,
             )
         except Exception as exc:
             logger.exception(
@@ -509,10 +540,18 @@ class TradingService(Service):
         order_id: str,
         token_id: str,
         condition_id: str,
+        close_fee: float = 0.0,
     ) -> None:
-        """Update DB: mark position closed and trade status. Emit ``position_closed``."""
+        """Update DB: mark position closed and trade status. Emit ``position_closed``.
+
+        The ``close_fee`` is added to ``positions.fees_paid`` atomically
+        with the close (open-leg fee was already persisted when the
+        position was opened).
+        """
         try:
-            await queries_async.close_position_async(conn, position_id, exit_price)
+            await queries_async.close_position_async(
+                conn, position_id, exit_price, additional_fees=close_fee
+            )
         except Exception as exc:
             logger.exception(
                 "TradingService: failed to close position %d: %s",
@@ -522,9 +561,10 @@ class TradingService(Service):
             return
 
         logger.info(
-            "TradingService: closed position %d at %.4f",
+            "TradingService: closed position %d at %.4f (close_fee=%.4f)",
             position_id,
             exit_price,
+            close_fee,
         )
         self._bus.emit(
             _EVENT_CLOSED,
@@ -543,6 +583,19 @@ class TradingService(Service):
                 trade_id,
                 exc,
             )
+
+    @staticmethod
+    def _close_fee(row: dict[str, Any], exit_price: float) -> float:
+        """Compute the close-leg fee (USDC) for a position close.
+
+        Returns 0.0 for pre-fee-tracking positions (``row["fee_rate"]``
+        is ``None``) and 0.0 for zero-rate categories (e.g. geopolitics).
+        """
+        fee_rate = row.get("fee_rate")
+        size = row.get("size")
+        if fee_rate is None or size is None:
+            return 0.0
+        return compute_taker_fee(float(size), exit_price, float(fee_rate))
 
     async def _cancel_pending(self) -> None:
         """Cancel all in-flight handler tasks and wait for them to finish."""

@@ -21,19 +21,62 @@ import os
 import sqlite3
 from pathlib import Path
 
-# Path to the initial schema migration relative to this file.
-_MIGRATION_PATH = Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.sql"
+# Path to the schema migrations relative to this file, applied in order
+# on first connect. New migrations append to this tuple in lockstep
+# with their postgres-side siblings — see ``migrations/README.md`` rule 2.
+_MIGRATION_PATHS: tuple[Path, ...] = (
+    Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.sql",
+    Path(__file__).parent.parent.parent.parent / "migrations" / "002_trade_fees.sql",
+)
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Execute the SQLite initial migration SQL against *conn*.
+    """Execute the SQLite migrations against *conn* in order.
 
-    Safe to call repeatedly: every ``CREATE`` statement uses ``IF NOT EXISTS``.
+    Idempotent across re-runs: every ``CREATE`` statement uses
+    ``IF NOT EXISTS`` (in 001) and the ``ALTER TABLE`` statements in
+    002 are tolerated on re-run via a "duplicate column" check
+    (SQLite's ``ADD COLUMN`` does not support ``IF NOT EXISTS`` — the
+    postgres dialect does, see ``postgres_backend``). The trade-off is
+    that any other OperationalError in the migration still propagates
+    and aborts the bootstrap, which is the desired behaviour.
+
+    Statements are executed one at a time (not via ``executescript``)
+    so that a "duplicate column" error on one statement does not
+    abort the rest of the migration — every ``ALTER TABLE`` is
+    independent and its own failure must be inspected in isolation.
+    Line comments (``--``) are stripped before splitting on ``;`` so
+    semicolons inside a comment cannot split a statement.
     """
-    if not _MIGRATION_PATH.exists():
-        raise FileNotFoundError(f"Migration file not found: {_MIGRATION_PATH}")
-    sql = _MIGRATION_PATH.read_text(encoding="utf-8")
-    conn.executescript(sql)
+    for path in _MIGRATION_PATHS:
+        if not path.exists():
+            raise FileNotFoundError(f"Migration file not found: {path}")
+        sql = _strip_line_comments(path.read_text(encoding="utf-8"))
+        for raw in sql.split(";"):
+            stmt = raw.strip()
+            if not stmt:
+                continue
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError as exc:
+                # Re-raise unless the only failure is a column we
+                # already added on a previous bootstrap. This is a
+                # SQLite quirk, not a migration bug — the schema is
+                # already what we want.
+                if "duplicate column" not in str(exc):
+                    raise
+
+
+def _strip_line_comments(sql: str) -> str:
+    """Strip ``-- …\\n`` line comments from a SQL script.
+
+    SQLite does not support semicolons inside ``--`` comments, so a
+    naive ``split(";")`` would split a comment into a separate
+    (empty) statement. The migration scripts are simple (no block
+    comments, no string literals containing ``--``) so stripping
+    whole lines is sufficient.
+    """
+    return "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
 
 
 def _set_permissions(db_path: str) -> None:

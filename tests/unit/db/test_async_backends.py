@@ -23,7 +23,7 @@ import pytest
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.db import async_connection
-from weather_forecast.db.postgres_async_backend import _MIGRATION_PATH, connect
+from weather_forecast.db.postgres_async_backend import _MIGRATION_PATHS, connect
 
 
 class TestAsyncConnectionFacade:
@@ -93,9 +93,13 @@ class TestPostgresAsyncBackend:
     """
 
     async def test_migration_path_exists_and_is_postgres_specific(self) -> None:
-        """The bootstrap migration is the postgres-flavored file."""
-        assert _MIGRATION_PATH.name == "001_initial.postgres.sql"
-        assert _MIGRATION_PATH.exists()
+        """The bootstrap migration list starts with the postgres-flavored file."""
+        assert _MIGRATION_PATHS[0].name == "001_initial.postgres.sql"
+        assert _MIGRATION_PATHS[0].exists()
+        # The 002 fee-tracking migration is also present in the list
+        # (added in the same commit as the schema change — see
+        # migrations/README.md rule 2).
+        assert any(p.name == "002_trade_fees.postgres.sql" for p in _MIGRATION_PATHS)
 
     async def test_connect_uses_dict_row_factory(self) -> None:
         """Both the bootstrap and the returned connection use dict_row."""
@@ -136,7 +140,7 @@ class TestPostgresAsyncBackend:
         assert result is not None
 
     async def test_connect_reads_postgres_migration(self) -> None:
-        """The SQL passed to bootstrap.execute() is the postgres migration text."""
+        """The SQL passed to bootstrap.execute() covers every postgres migration."""
         captured_sql: list[str] = []
 
         class _FakeConn:
@@ -159,31 +163,24 @@ class TestPostgresAsyncBackend:
         ):
             await connect("postgresql://u:p@host:5432/db")
 
-        # Exactly one execute() call (the bootstrap), with the real
-        # postgres migration content.
-        assert len(captured_sql) == 1
-        sql = captured_sql[0]
-        # The postgres migration uses BIGSERIAL (in the CREATE TABLE
-        # bodies) and TIMESTAMPTZ (in column types) — those are the
-        # canonical markers that we read the postgres dialect, not the
-        # sqlite one. The header comment may mention AUTOINCREMENT as
-        # a translation note, so we only check the CREATE TABLE bodies.
-        bigserial_in_bodies = "BIGSERIAL" in sql and (
-            "CREATE TABLE" in sql
-            and sql.split("CREATE TABLE")[1].startswith(" runs")
-            or "BIGSERIAL" in sql
-        )
-        assert "BIGSERIAL" in sql, "postgres migration should use BIGSERIAL"
-        assert "TIMESTAMPTZ" in sql, "postgres migration should use TIMESTAMPTZ"
-        # No CREATE TABLE statement in the postgres migration should
-        # use the sqlite-only ``AUTOINCREMENT`` keyword. We strip the
-        # header comment lines (starting with ``--``) before checking.
-        non_comment_lines = "\n".join(
-            line for line in sql.splitlines() if not line.strip().startswith("--")
-        )
-        assert "AUTOINCREMENT" not in non_comment_lines, (
-            "CREATE TABLE bodies must not use sqlite-only AUTOINCREMENT"
-        )
+        # Every migration file in the package is executed in order.
+        # The 001 file alone carries the dialect markers (BIGSERIAL /
+        # TIMESTAMPTZ) that distinguish postgres from sqlite — the
+        # subsequent migrations reuse the same dialect.
+        assert len(captured_sql) == len(_MIGRATION_PATHS)
+        first_sql = captured_sql[0]
+        assert "BIGSERIAL" in first_sql, "postgres migration should use BIGSERIAL"
+        assert "TIMESTAMPTZ" in first_sql, "postgres migration should use TIMESTAMPTZ"
+        # No CREATE TABLE statement in any of the postgres migrations
+        # should use the sqlite-only ``AUTOINCREMENT`` keyword. We strip
+        # the header comment lines (starting with ``--``) before checking.
+        for sql in captured_sql:
+            non_comment_lines = "\n".join(
+                line for line in sql.splitlines() if not line.strip().startswith("--")
+            )
+            assert "AUTOINCREMENT" not in non_comment_lines, (
+                "CREATE TABLE bodies must not use sqlite-only AUTOINCREMENT"
+            )
 
     async def test_connect_closes_bootstrap_on_success(self) -> None:
         """The bootstrap connection is closed after the migration runs."""

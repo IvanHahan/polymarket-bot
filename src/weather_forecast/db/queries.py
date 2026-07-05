@@ -254,7 +254,10 @@ def insert_trade(trade: dict[str, Any]) -> str:
             ``"id"``, ``"run_id"``, ``"condition_id"``, ``"token_id"``,
             ``"side"``, ``"price"``, ``"size"``.  Optional:
             ``"status"`` (default ``"pending"``), ``"order_id"``,
-            ``"created_at"``.
+            ``"created_at"``, ``"fee_rate"`` (the Polymarket taker-fee
+            rate that applied at trade time; defaults to ``NULL`` —
+            only stored for audit, the actual fee amount is persisted
+            on the position row via :func:`insert_position`).
 
     Returns:
         The trade ID (taken from ``trade["id"]``).
@@ -263,6 +266,7 @@ def insert_trade(trade: dict[str, Any]) -> str:
     status = trade.get("status", "pending")
     order_id = trade.get("order_id")
     created_at = trade.get("created_at")
+    fee_rate = trade.get("fee_rate")
 
     with get_connection() as conn:
         if created_at is not None:
@@ -270,8 +274,8 @@ def insert_trade(trade: dict[str, Any]) -> str:
                 conn,
                 """
                 INSERT INTO trades
-                    (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, run_id, condition_id, token_id, side, price, size, status, order_id, created_at, fee_rate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trade_id,
@@ -284,6 +288,7 @@ def insert_trade(trade: dict[str, Any]) -> str:
                     status,
                     order_id,
                     created_at,
+                    fee_rate,
                 ),
             )
         else:
@@ -291,8 +296,8 @@ def insert_trade(trade: dict[str, Any]) -> str:
                 conn,
                 """
                 INSERT INTO trades
-                    (id, run_id, condition_id, token_id, side, price, size, status, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, run_id, condition_id, token_id, side, price, size, status, order_id, fee_rate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     trade_id,
@@ -304,6 +309,7 @@ def insert_trade(trade: dict[str, Any]) -> str:
                     trade["size"],
                     status,
                     order_id,
+                    fee_rate,
                 ),
             )
 
@@ -363,20 +369,28 @@ def insert_position(position: dict[str, Any]) -> int:
             ``"trade_id"``, ``"condition_id"``, ``"token_id"``,
             ``"entry_price"``, ``"size"``.  Optional:
             ``"current_price"``, ``"status"`` (default ``"open"``),
-            ``"opened_at"``.
+            ``"opened_at"``, ``"fee_rate"`` (Polymarket taker fee rate
+            that applied at open time, denormalized from the trade so
+            the close path can compute the close-leg fee without
+            re-joining the trade row), ``"fees_paid"`` (cumulative
+            USDC fees on the position — typically the open-leg fee at
+            insert time, with the close-leg fee added later by
+            :func:`close_position`).
 
     Returns:
         The auto-incremented integer ID of the new row.
     """
     opened_at = position.get("opened_at")
+    fee_rate = position.get("fee_rate")
+    fees_paid = position.get("fees_paid", 0.0)
     with get_connection() as conn:
         if opened_at is not None:
             cursor = _execute(
                 conn,
                 """
                 INSERT INTO positions
-                    (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (trade_id, condition_id, token_id, entry_price, current_price, size, status, opened_at, fee_rate, fees_paid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """,
                 (
@@ -388,6 +402,8 @@ def insert_position(position: dict[str, Any]) -> int:
                     position["size"],
                     position.get("status", "open"),
                     opened_at,
+                    fee_rate,
+                    fees_paid,
                 ),
             )
         else:
@@ -395,8 +411,8 @@ def insert_position(position: dict[str, Any]) -> int:
                 conn,
                 """
                 INSERT INTO positions
-                    (trade_id, condition_id, token_id, entry_price, current_price, size, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (trade_id, condition_id, token_id, entry_price, current_price, size, status, fee_rate, fees_paid)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """,
                 (
@@ -407,6 +423,8 @@ def insert_position(position: dict[str, Any]) -> int:
                     position.get("current_price"),
                     position["size"],
                     position.get("status", "open"),
+                    fee_rate,
+                    fees_paid,
                 ),
             )
         row = cursor.fetchone()
@@ -435,15 +453,34 @@ def get_open_positions() -> list[dict[str, Any]]:
 def close_position(
     position_id: int,
     current_price: float | None = None,
+    additional_fees: float = 0.0,
 ) -> None:
     """Mark a position as closed.
 
     Args:
         position_id: Integer ID of the position to close.
         current_price: Optional exit price to record.
+        additional_fees: Close-leg fee (USDC) to add to
+            ``positions.fees_paid``. Defaults to 0.0 (no fee recorded,
+            e.g. for the no-price close branch in the operator
+            service). The caller is expected to compute the close
+            fee from the exit price + position's ``fee_rate`` and
+            pass it here so the cumulative fee on the position is
+            correct.
     """
     with get_connection() as conn:
-        if current_price is not None:
+        if current_price is not None and additional_fees > 0:
+            _execute(
+                conn,
+                """
+                UPDATE positions
+                SET status = 'closed', closed_at = CURRENT_TIMESTAMP,
+                    current_price = ?, fees_paid = fees_paid + ?
+                WHERE id = ?
+                """,
+                (current_price, additional_fees, position_id),
+            )
+        elif current_price is not None:
             _execute(
                 conn,
                 """
@@ -452,6 +489,17 @@ def close_position(
                 WHERE id = ?
                 """,
                 (current_price, position_id),
+            )
+        elif additional_fees > 0:
+            _execute(
+                conn,
+                """
+                UPDATE positions
+                SET status = 'closed', closed_at = CURRENT_TIMESTAMP,
+                    fees_paid = fees_paid + ?
+                WHERE id = ?
+                """,
+                (additional_fees, position_id),
             )
         else:
             _execute(
@@ -506,7 +554,9 @@ def get_position_with_trade(position_id: int) -> dict[str, Any] | None:
 
     The result includes the ``trade_side`` column (``"BUY"`` or
     ``"SELL"``) from the related trade, which is needed to determine
-    the correct close side.
+    the correct close side. The position's own ``fee_rate`` and
+    ``fees_paid`` columns are also returned (the close path uses
+    ``fee_rate`` to compute the close-leg fee).
 
     Args:
         position_id: The integer position row id.
@@ -514,7 +564,8 @@ def get_position_with_trade(position_id: int) -> dict[str, Any] | None:
     Returns:
         A dict with keys: ``id``, ``trade_id``, ``condition_id``,
         ``token_id``, ``entry_price``, ``current_price``, ``size``,
-        ``status``, ``trade_side``. Returns ``None`` if no row matches.
+        ``status``, ``trade_side``, ``fee_rate``, ``fees_paid``.
+        Returns ``None`` if no row matches.
     """
     with get_connection() as conn:
         cursor = _execute(
@@ -522,6 +573,7 @@ def get_position_with_trade(position_id: int) -> dict[str, Any] | None:
             """
             SELECT p.id, p.trade_id, p.condition_id, p.token_id,
                    p.entry_price, p.current_price, p.size, p.status,
+                   p.fee_rate, p.fees_paid,
                    t.side AS trade_side
             FROM positions p
             JOIN trades t ON p.trade_id = t.id

@@ -83,11 +83,20 @@ async def _seed_open_position(
     current_price: float | None = None,
     size: float = 1.0,
     market_question: str | None = None,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
 ) -> None:
     """Insert a run + trade + position (and optional market) for testing.
 
     ``run_id`` defaults to ``"r{position_id}"`` so multiple seeds in the
     same DB don't collide on the runs primary key.
+
+    ``fee_rate`` is persisted on both the trade and position rows when
+    provided (the position denormalizes the trade's rate for the
+    close path). ``fees_paid`` is persisted on the position row when
+    provided (the cumulative fee; for open positions this is just the
+    open-leg fee). ``None`` / ``0.0`` defaults leave the new fee
+    columns NULL / zero (pre-fee-tracking behaviour).
     """
     if run_id is None:
         run_id = f"r{position_id}"
@@ -98,10 +107,20 @@ async def _seed_open_position(
         await conn.execute(
             """
         INSERT INTO trades
-            (id, run_id, condition_id, token_id, side, price, size, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'filled')
+            (id, run_id, condition_id, token_id, side, price, size, status,
+             fee_rate)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'filled', ?)
         """,
-            (trade_id, run_id, condition_id, token_id, side, entry_price, size),
+            (
+                trade_id,
+                run_id,
+                condition_id,
+                token_id,
+                side,
+                entry_price,
+                size,
+                fee_rate,
+            ),
         )
     ).close()
     if current_price is None:
@@ -109,10 +128,20 @@ async def _seed_open_position(
             await conn.execute(
                 """
             INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'open')
+                (id, trade_id, condition_id, token_id, entry_price, size, status,
+                 fee_rate, fees_paid)
+            VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
             """,
-                (position_id, trade_id, condition_id, token_id, entry_price, size),
+                (
+                    position_id,
+                    trade_id,
+                    condition_id,
+                    token_id,
+                    entry_price,
+                    size,
+                    fee_rate,
+                    fees_paid,
+                ),
             )
         ).close()
     else:
@@ -120,10 +149,21 @@ async def _seed_open_position(
             await conn.execute(
                 """
             INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price, current_price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'open')
+                (id, trade_id, condition_id, token_id, entry_price, current_price, size, status,
+                 fee_rate, fees_paid)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
             """,
-                (position_id, trade_id, condition_id, token_id, entry_price, current_price, size),
+                (
+                    position_id,
+                    trade_id,
+                    condition_id,
+                    token_id,
+                    entry_price,
+                    current_price,
+                    size,
+                    fee_rate,
+                    fees_paid,
+                ),
             )
         ).close()
     if market_question is not None:
@@ -592,8 +632,16 @@ async def _seed_closed_position(
     entry_price: float,
     current_price: float | None,
     size: float = 1.0,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
 ) -> None:
-    """Seed a closed position row (with the exit price stored as current_price)."""
+    """Seed a closed position row (with the exit price stored as current_price).
+
+    ``fee_rate`` is persisted on both the trade and position rows when
+    provided; ``fees_paid`` is the cumulative USDC fees for the
+    position (open leg + close leg). ``None`` / ``0.0`` defaults leave
+    the fee columns NULL / zero.
+    """
     if run_id is None:
         run_id = f"r{position_id}"
     await (
@@ -603,10 +651,20 @@ async def _seed_closed_position(
         await conn.execute(
             """
             INSERT INTO trades
-                (id, run_id, condition_id, token_id, side, price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'filled')
+                (id, run_id, condition_id, token_id, side, price, size, status,
+                 fee_rate)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'filled', ?)
             """,
-            (trade_id, run_id, condition_id, token_id, side, entry_price, size),
+            (
+                trade_id,
+                run_id,
+                condition_id,
+                token_id,
+                side,
+                entry_price,
+                size,
+                fee_rate,
+            ),
         )
     ).close()
     await (
@@ -614,11 +672,23 @@ async def _seed_closed_position(
             """
             INSERT INTO positions
                 (id, trade_id, condition_id, token_id, entry_price,
-                 current_price, size, status, opened_at, closed_at)
+                 current_price, size, status, opened_at, closed_at,
+                 fee_rate, fees_paid)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'closed',
-                    '2026-07-01 12:00:00', '2026-07-02 12:00:00')
+                    '2026-07-01 12:00:00', '2026-07-02 12:00:00',
+                    ?, ?)
             """,
-            (position_id, trade_id, condition_id, token_id, entry_price, current_price, size),
+            (
+                position_id,
+                trade_id,
+                condition_id,
+                token_id,
+                entry_price,
+                current_price,
+                size,
+                fee_rate,
+                fees_paid,
+            ),
         )
     ).close()
 
@@ -892,3 +962,187 @@ class TestComputeStatistics:
         view = await service.compute_statistics()
         assert view.realized_pnl == pytest.approx(0.0)
         assert view.realized_pnl == pytest.approx(view.realized_profit + view.realized_loss)
+
+
+# ---------------------------------------------------------------------------
+# compute_statistics with fees
+# ---------------------------------------------------------------------------
+
+
+class TestComputeStatisticsFees:
+    """Fees are stored on the position row and subtracted from per-position PnL."""
+
+    async def test_open_position_fees_subtract_from_unrealized(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """An open position's open-leg fee lives on ``positions.fees_paid`` and
+        is subtracted from the per-position mark-to-market PnL in
+        :meth:`_row_pnl`. The headline PnL is therefore net of fees.
+        """
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # unrealized (gross) = (0.60-0.50)*2 = 0.20
+        # open fee = 2 * 0.05 * 0.5 * 0.5 = 0.025
+        # unrealized (net) = 0.20 - 0.025 = 0.175
+        await _seed_open_position(
+            seed,
+            position_id=1,
+            current_price=0.60,
+            entry_price=0.50,
+            size=2.0,
+            fee_rate=0.05,
+            fees_paid=0.025,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == pytest.approx(0.175)
+        assert view.fees_paid == pytest.approx(0.025)
+        assert view.pnl == pytest.approx(0.175)
+
+    async def test_closed_position_fees_are_cumulative(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """A closed position's ``fees_paid`` is the cumulative open-leg + close-leg."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # realized (gross) = (0.80-0.50)*1 = 0.30
+        # total fee = 0.0125 + 0.008 = 0.0205
+        # realized (net) = 0.30 - 0.0205 = 0.2795
+        await _seed_closed_position(
+            seed,
+            position_id=1,
+            trade_id="t1",
+            run_id="r1",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.80,
+            size=1.0,
+            fee_rate=0.05,
+            fees_paid=0.0205,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.fees_paid == pytest.approx(0.0205)
+        assert view.realized_profit == pytest.approx(0.2795)
+        assert view.pnl == pytest.approx(0.2795)
+
+    async def test_pre_fee_trading_contributes_zero_to_fees_paid(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """A position with no fee data (default ``fees_paid=0``) is treated as gross."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        await _seed_closed_position(
+            seed,
+            position_id=1,
+            trade_id="t1",
+            run_id="r1",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.70,
+            size=1.0,
+            # fee_rate / fees_paid default to None / 0
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.fees_paid == 0.0
+        # PnL is gross (no fees recorded pre-fee-tracking)
+        assert view.realized_profit == pytest.approx(0.20)
+
+    async def test_additive_check_with_fees(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """``pnl`` = sum of per-position net P&L components (already net of fees)."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # Open: BUY 0.50 -> 0.80, size 1, fees 0.0125 -> net 0.30-0.0125 = 0.2875
+        await _seed_open_position(
+            seed,
+            position_id=1,
+            current_price=0.80,
+            entry_price=0.50,
+            size=1.0,
+            fee_rate=0.05,
+            fees_paid=0.0125,
+        )
+        # Closed winner: BUY 0.50 -> 0.70, size 2, total fees 0.046 -> net 0.40-0.046 = 0.354
+        await _seed_closed_position(
+            seed,
+            position_id=2,
+            trade_id="t2",
+            run_id="r2",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.70,
+            size=2.0,
+            fee_rate=0.05,
+            fees_paid=0.046,  # 0.025 open + 0.021 close
+        )
+        # Closed loser: BUY 0.50 -> 0.30, size 1, total fees 0.023 -> net -0.20-0.023 = -0.223
+        await _seed_closed_position(
+            seed,
+            position_id=3,
+            trade_id="t3",
+            run_id="r3",
+            side="BUY",
+            entry_price=0.50,
+            current_price=0.30,
+            size=1.0,
+            fee_rate=0.05,
+            fees_paid=0.023,  # 0.0125 open + 0.0105 close
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        # Per-position P&L (already net of fees via _row_pnl)
+        assert view.unrealized_pnl == pytest.approx(0.2875)
+        assert view.realized_profit == pytest.approx(0.354)
+        assert view.realized_loss == pytest.approx(-0.223)
+        # Total fees across the three positions
+        assert view.fees_paid == pytest.approx(0.0125 + 0.046 + 0.023)
+        # PnL is the sum of the (already net) components — no
+        # double-counting of fees.
+        assert view.pnl == pytest.approx(
+            view.unrealized_pnl + view.realized_profit + view.realized_loss
+        )
+
+    async def test_zero_fees_paid_field_default(self, mock_clob: MagicMock) -> None:
+        """An empty DB returns ``fees_paid=0.0`` (the field default)."""
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.fees_paid == 0.0
