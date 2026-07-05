@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -19,13 +19,17 @@ from weather_forecast.fetcher.open_meteo import (
     OpenMeteoHTTPError,
     OpenMeteoParseError,
     OpenMeteoRetryExhaustedError,
+    _archive_cache_key,
+    _archive_cache_path,
     _cache_key,
     _cache_path,
     _is_cache_valid,
+    _parse_archive_response,
     _read_cache,
     _write_cache,
     clear_cache,
     fetch_ensemble,
+    fetch_historical_ensemble,
     fetch_single_model,
 )
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
@@ -717,4 +721,196 @@ class TestErrorHandling:
             with pytest.raises(OpenMeteoParseError):
                 await fetch_single_model(
                     client, "London", 51.5074, -0.1278, "best_match", use_cache=False
+                )
+
+
+# ---------------------------------------------------------------------------
+# Archive (historical) API tests
+# ---------------------------------------------------------------------------
+
+
+class TestArchiveCacheKey:
+    """Tests for archive cache key helpers."""
+
+    def test_archive_cache_key_deterministic(self) -> None:
+        k1 = _archive_cache_key(51.5, -0.13, "2024-06-01", "2024-06-30")
+        k2 = _archive_cache_key(51.5, -0.13, "2024-06-01", "2024-06-30")
+        assert k1 == k2
+        assert len(k1) == 16
+
+    def test_archive_cache_key_different_dates(self) -> None:
+        k1 = _archive_cache_key(51.5, -0.13, "2024-06-01", "2024-06-30")
+        k2 = _archive_cache_key(51.5, -0.13, "2024-07-01", "2024-07-31")
+        assert k1 != k2
+
+    def test_archive_cache_path_includes_key(self) -> None:
+        path = _archive_cache_path(51.5, -0.13, "2024-06-01", "2024-06-30")
+        assert path.suffix == ".json"
+        assert path.parent == CACHE_DIR
+
+
+class TestParseArchiveResponse:
+    """Tests for parsing the archive API response."""
+
+    def test_basic_parse(self) -> None:
+        data = {
+            "daily": {
+                "time": ["2024-06-01", "2024-06-02"],
+                "temperature_2m_max": [22.0, 24.5],
+                "temperature_2m_max_ecmwf": [21.5, 23.8],
+                "temperature_2m_max_gfs_seamless": [22.3, 25.0],
+            }
+        }
+        forecasts = _parse_archive_response(
+            "London", 51.5, -0.13, data, ["best_match", "ecmwf", "gfs"]
+        )
+        assert len(forecasts) == 3
+        names = {f.model_name for f in forecasts}
+        assert names == {"best_match", "ecmwf", "gfs"}
+        assert all(f.city == "London" for f in forecasts)
+        assert all(
+            f.temperatures == [22.0, 24.5]
+            if f.model_name == "best_match"
+            else [21.5, 23.8]
+            if f.model_name == "ecmwf"
+            else [22.3, 25.0]
+            for f in forecasts
+        )
+
+    def test_missing_model_data(self) -> None:
+        data = {
+            "daily": {
+                "time": ["2024-06-01", "2024-06-02"],
+                "temperature_2m_max": [22.0, 24.5],
+            }
+        }
+        forecasts = _parse_archive_response("London", 51.5, -0.13, data, ["best_match", "ecmwf"])
+        assert len(forecasts) == 1
+        assert forecasts[0].model_name == "best_match"
+
+    def test_empty_response_raises(self) -> None:
+        data = {"daily": {"time": [], "temperature_2m_max": []}}
+        with pytest.raises(OpenMeteoParseError):
+            _parse_archive_response("London", 51.5, -0.13, data, ["best_match"])
+
+    def test_missing_daily_field_raises(self) -> None:
+        with pytest.raises(OpenMeteoParseError):
+            _parse_archive_response("London", 51.5, -0.13, {}, ["best_match"])
+
+    def test_missing_time_raises(self) -> None:
+        data = {"daily": {"temperature_2m_max": [22.0]}}
+        with pytest.raises(OpenMeteoParseError):
+            _parse_archive_response("London", 51.5, -0.13, data, ["best_match"])
+
+
+class TestFetchHistoricalEnsemble:
+    """Tests for fetch_historical_ensemble."""
+
+    @respx.mock
+    async def test_fetches_and_parses(self, tmp_path) -> None:
+        url = "https://archive-api.open-meteo.com/v1/archive"
+        respx.get(url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "daily": {
+                        "time": ["2024-06-01", "2024-06-02"],
+                        "temperature_2m_max": [22.0, 24.5],
+                        "temperature_2m_max_ecmwf": [21.5, 23.8],
+                        "temperature_2m_max_gfs_seamless": [22.3, 25.0],
+                    }
+                },
+            )
+        )
+
+        start = date(2024, 6, 1)
+        end = date(2024, 6, 2)
+        async with httpx.AsyncClient() as client:
+            ensemble = await fetch_historical_ensemble(
+                client,
+                "London",
+                51.5,
+                -0.13,
+                start_date=start,
+                end_date=end,
+                use_cache=False,
+            )
+
+        assert ensemble.city == "London"
+        assert set(ensemble.model_forecasts.keys()) == {"best_match", "ecmwf", "gfs"}
+        assert ensemble.model_forecasts["best_match"].temperatures == [22.0, 24.5]
+
+    @respx.mock
+    async def test_applies_model_mapping(self, tmp_path) -> None:
+        url = "https://archive-api.open-meteo.com/v1/archive"
+        respx.get(url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "daily": {
+                        "time": ["2024-06-01"],
+                        "temperature_2m_max": [22.0],
+                        "temperature_2m_max_gfs_seamless": [23.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as client:
+            ensemble = await fetch_historical_ensemble(
+                client,
+                "London",
+                51.5,
+                -0.13,
+                models=["best_match", "gfs"],
+                start_date=date(2024, 6, 1),
+                end_date=date(2024, 6, 1),
+                use_cache=False,
+            )
+
+        assert "gfs" in ensemble.model_forecasts
+        assert ensemble.model_forecasts["gfs"].model_name == "gfs"
+
+    @respx.mock
+    async def test_default_date_range(self, tmp_path) -> None:
+        url = "https://archive-api.open-meteo.com/v1/archive"
+        respx.get(url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "daily": {
+                        "time": ["2024-06-01"],
+                        "temperature_2m_max": [22.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as client:
+            ensemble = await fetch_historical_ensemble(
+                client,
+                "London",
+                51.5,
+                -0.13,
+                use_cache=False,
+            )
+
+        assert ensemble.city == "London"
+        assert "best_match" in ensemble.model_forecasts
+
+    @respx.mock
+    async def test_http_error_propagates(self) -> None:
+        url = "https://archive-api.open-meteo.com/v1/archive"
+        respx.get(url).mock(return_value=httpx.Response(500))
+
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(OpenMeteoRetryExhaustedError):
+                await fetch_historical_ensemble(
+                    client,
+                    "London",
+                    51.5,
+                    -0.13,
+                    start_date=date(2024, 6, 1),
+                    end_date=date(2024, 6, 1),
+                    use_cache=False,
                 )

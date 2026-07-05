@@ -21,6 +21,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.config import get_settings
+from weather_forecast.jobs.bias_recalculation import BiasRecalculationJob
 from weather_forecast.jobs.job import Job, JobContext, Schedule
 from weather_forecast.services.service import Service
 from weather_forecast.strategies import WeatherStrategy
@@ -335,12 +336,15 @@ class GlobalScheduler(Service):
 
 
 def start_scheduler() -> GlobalScheduler:
-    """Create, configure, and register the weather strategy job.
+    """Create, configure, and register domain jobs.
 
-    Creates a :class:`GlobalScheduler` with the :class:`WeatherStrategy`
-    registered and sets the module-level singleton. The scheduler is
-    **not started** here — the Service lifecycle (via
-    :meth:`ServiceRegistry.start_all`) handles starting.
+    Registers:
+      - :class:`WeatherStrategy` (4× daily at 00:15/06:15/12:15/18:15 UTC)
+      - :class:`BiasRecalculationJob` (1× daily at 03:00 UTC)
+
+    Sets the module-level singleton. The scheduler is **not started**
+    here — the Service lifecycle (via :meth:`ServiceRegistry.start_all`)
+    handles starting.
 
     Returns:
         A configured GlobalScheduler instance (not yet running).
@@ -350,11 +354,13 @@ def start_scheduler() -> GlobalScheduler:
     trigger_times = [
         (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
     ]
-    job = WeatherStrategy(
+    weather_job = WeatherStrategy(
         schedule=Schedule(trigger_times=trigger_times),
     )
+    bias_job = BiasRecalculationJob()
     config = SchedulerConfig(timezone="UTC")
     scheduler = GlobalScheduler(config)
-    scheduler.register(job)
+    scheduler.register(weather_job)
+    scheduler.register(bias_job)
     set_global_scheduler(scheduler)
     return scheduler

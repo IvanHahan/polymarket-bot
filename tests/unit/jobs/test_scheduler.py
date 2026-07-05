@@ -205,6 +205,26 @@ class TestStartScheduler:
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 
+    def test_registers_both_jobs(self, monkeypatch) -> None:
+        settings = SimpleNamespace(
+            schedule=SimpleNamespace(
+                frequency_hours=6,
+                pipeline_delay_minutes=15,
+            ),
+        )
+        monkeypatch.setattr(
+            "weather_forecast.jobs.scheduler.get_settings",
+            lambda: settings,
+        )
+        reset_global_scheduler()
+        scheduler = start_scheduler()
+        assert "weather_strategy" in scheduler._jobs
+        assert "bias_recalculation" in scheduler._jobs
+        bias_job = scheduler._jobs["bias_recalculation"]
+        assert bias_job.schedule.trigger_times == [(3, 0)]
+        scheduler.shutdown(wait=False)
+        reset_global_scheduler()
+
     def test_sets_singleton(self, monkeypatch) -> None:
         settings = SimpleNamespace(
             schedule=SimpleNamespace(
