@@ -45,6 +45,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from websockets.exceptions import ConnectionClosed
 
 from weather_forecast.db import async_connection, queries_async
+from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import get_bus
 from weather_forecast.operator.service import _row_to_position_view
 from weather_forecast.services.service import Service, ServiceStatus
@@ -138,13 +139,25 @@ class PositionWatch:
         token_id: Polymarket token ID.
         condition_id: Market condition ID.
         position_id: Position row ID.
-        entry_price: Price at which the position was opened.
+        entry_price: Price at which the position was entered.
         size: Position size in shares.
         direction: ``"BUY_YES"`` or ``"BUY_NO"``.
         target_delta: Price improvement required to trigger a
-            take-profit exit (default 0.20).
+            take-profit exit (default 0.20). The take-profit is
+            **fee-aware**: it also requires the net P&L (after the
+            open-leg fee already paid and the estimated close-leg
+            fee) to be positive. See :func:`_should_exit`.
         stop_loss_delta: Adverse price move that triggers a
-            stop-loss exit (default 0.20).
+            stop-loss exit (default 0.20). Stop-loss is
+            **price-only** — we want to cut losses fast, not wait
+            for fees to "recover".
+        fee_rate: Polymarket taker fee rate that applied at open
+            time (denormalized from the trade for the close-fee
+            estimate). ``None`` for pre-fee-tracking positions; the
+            monitor treats ``None`` as zero fees.
+        open_fee: Open-leg fee already paid (USDC), snapshotted from
+            ``positions.fees_paid`` when the watch was created.
+            ``0.0`` for pre-fee-tracking positions.
     """
 
     token_id: str
@@ -155,6 +168,8 @@ class PositionWatch:
     direction: str
     target_delta: float = 0.20
     stop_loss_delta: float = 0.20
+    fee_rate: float | None = None
+    open_fee: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -162,18 +177,75 @@ class PositionWatch:
 # ---------------------------------------------------------------------------
 
 
+def _gross_pnl(position: PositionWatch, current_price: float) -> float:
+    """Compute the gross (pre-fee) mark-to-market P&L for a position.
+
+    Positive when the price has moved in our favour; negative when
+    against us. ``BUY_YES``: profit when current > entry. ``BUY_NO``:
+    profit when current < entry.
+    """
+    if position.direction == "BUY_YES":
+        return (current_price - position.entry_price) * position.size
+    if position.direction == "BUY_NO":
+        return (position.entry_price - current_price) * position.size
+    return 0.0
+
+
+def _estimated_net_pnl(position: PositionWatch, current_price: float) -> float:
+    """Compute the estimated net P&L if the position were closed now.
+
+    Net of the open-leg fee already paid (snapshotted on the watch)
+    and the estimated close-leg fee computed via the conservative
+    taker-fee model. For pre-fee-tracking positions
+    (``fee_rate is None``) the result is just the gross P&L.
+    """
+    gross = _gross_pnl(position, current_price)
+    if position.fee_rate is None:
+        return gross
+    close_fee = compute_taker_fee(position.size, current_price, position.fee_rate)
+    return gross - position.open_fee - close_fee
+
+
 def _should_exit(position: PositionWatch, current_price: float) -> bool:
     """Check whether the current price warrants a take-profit signal.
 
-    For ``BUY_YES`` positions: exit if price has risen by at least
-    ``target_delta``. For ``BUY_NO`` positions: exit if price has
-    fallen by at least ``target_delta``.
+    Two checks, both must pass:
+
+    1. **Price target** — for ``BUY_YES`` positions: exit if price
+       has risen by at least ``target_delta``. For ``BUY_NO``
+       positions: exit if price has fallen by at least
+       ``target_delta``.
+    2. **Net P&L is positive** — the position is actually
+       profitable AFTER fees. We estimate the close-leg fee from
+       the position's stored ``fee_rate`` and the current price,
+       then subtract it (plus the open-leg fee already paid) from
+       the gross mark-to-market. The position only exits if this
+       estimate is positive. The rationale: at the conservative
+       taker-fee rate (0.05 for weather, 0.07 for crypto), a small
+       price move (e.g. 0.025) can be entirely consumed by the
+       open + close fees — exiting on the price target alone
+       would lock in a small loss for the operator. The fee-aware
+       check ensures we never exit a position that is, on net, a
+       loss.
+
+    For pre-fee-tracking positions (``fee_rate is None``) the
+    fee check is skipped — these are dev artefacts from before the
+    fee-tracking migration and should not be fee-aware.
     """
     if position.direction == "BUY_YES":
-        return current_price >= position.entry_price + position.target_delta
-    if position.direction == "BUY_NO":
-        return current_price <= position.entry_price - position.target_delta
-    return False
+        price_target_hit = current_price >= position.entry_price + position.target_delta
+    elif position.direction == "BUY_NO":
+        price_target_hit = current_price <= position.entry_price - position.target_delta
+    else:
+        return False
+
+    if not price_target_hit:
+        return False
+
+    # Fee-aware check: the position must be net profitable.
+    if position.fee_rate is None:
+        return True
+    return _estimated_net_pnl(position, current_price) > 0
 
 
 def _should_stop_loss(position: PositionWatch, current_price: float) -> bool:
@@ -182,6 +254,11 @@ def _should_stop_loss(position: PositionWatch, current_price: float) -> bool:
     For ``BUY_YES`` positions: stop if price has fallen by at least
     ``stop_loss_delta``. For ``BUY_NO`` positions: stop if price has
     risen by at least ``stop_loss_delta``.
+
+    Stop-loss is **price-only**: we want to cut losses fast, not
+    wait for fees to "recover" or for the price to swing back.
+    The fee on the closing order is paid regardless and is
+    accounted for in the position's ``fees_paid`` at close time.
     """
     if position.direction == "BUY_YES":
         return current_price <= position.entry_price - position.stop_loss_delta
@@ -282,6 +359,14 @@ class PositionMonitorService(Service):
                 direction="BUY_YES" if view.side == "BUY" else "BUY_NO",
                 target_delta=self._config.price_target_delta,
                 stop_loss_delta=self._config.stop_loss_delta,
+                # Feed the fee-aware exit check: the position's
+                # denormalized fee_rate (set by the trading service
+                # at open time) and the cumulative open-leg fee
+                # already paid (== positions.fees_paid for an open
+                # position; the close-leg fee is added at close
+                # time and is not the monitor's concern).
+                fee_rate=view.fee_rate,
+                open_fee=view.fees_paid,
             )
 
         self._positions = new_positions

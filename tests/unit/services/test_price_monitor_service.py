@@ -95,7 +95,7 @@ def make_fake_ws_factory(scripts: list[list[str]]) -> Any:
 
 def _watch(
     *,
-    token_id: str = "tk-1",
+    token_id: str = "tk",
     condition_id: str = "cond-1",
     position_id: int = 1,
     entry_price: float = 0.20,
@@ -103,6 +103,8 @@ def _watch(
     direction: str = "BUY_YES",
     target_delta: float = 0.20,
     stop_loss_delta: float = 0.20,
+    fee_rate: float | None = None,
+    open_fee: float = 0.0,
 ) -> PositionWatch:
     return PositionWatch(
         token_id=token_id,
@@ -113,6 +115,8 @@ def _watch(
         direction=direction,
         target_delta=target_delta,
         stop_loss_delta=stop_loss_delta,
+        fee_rate=fee_rate,
+        open_fee=open_fee,
     )
 
 
@@ -247,6 +251,122 @@ class TestShouldExit:
         pos = _watch(entry_price=0.30, direction="BUY_WHATEVER")  # type: ignore[arg-type]
         assert _should_exit(pos, 0.99) is False
         assert _should_exit(pos, 0.01) is False
+
+
+class TestShouldExitFeeAware:
+    """``_should_exit`` is fee-aware: a price-target hit does NOT trigger
+    if the position would be net unprofitable after fees. This is the
+    whole point of the refactor — without it, a small price move can
+    be entirely consumed by the open + close fees, locking in a
+    small loss for the operator.
+    """
+
+    def test_price_target_hit_but_net_negative_does_not_exit(self) -> None:
+        """Entry 0.50, target +0.05 (price 0.55) on a 100-share position with
+        fee_rate=0.05.
+
+        Gross P&L at 0.55 = 5.00
+        Open fee (at entry 0.50) = 100 * 0.05 * 0.5 * 0.5 = 1.25
+        Close fee (at exit 0.55) = 100 * 0.05 * 0.55 * 0.45 = 1.2375
+        Net P&L = 5.00 - 1.25 - 1.2375 = 2.5125 (still positive)
+
+        A 0.01 price target is too small to fully cover the fees:
+        Gross at 0.51 = 1.00
+        Open fee 1.25
+        Close fee at 0.51 = 100 * 0.05 * 0.51 * 0.49 = 1.2495
+        Net = 1.00 - 1.25 - 1.2495 = -1.4995 (negative -> no exit)
+        """
+        pos = _watch(
+            entry_price=0.50,
+            size=100.0,
+            direction="BUY_YES",
+            target_delta=0.01,
+            fee_rate=0.05,
+            open_fee=1.25,  # already paid at open
+        )
+        # Price hits the (tiny) target but net P&L is negative.
+        assert _should_exit(pos, 0.51) is False
+        # Larger move: net P&L is positive -> exit fires.
+        assert _should_exit(pos, 0.60) is True
+
+    def test_exit_fires_when_price_target_and_fees_both_covered(self) -> None:
+        """Standard happy path: target 0.20 hit, fees are small relative
+        to the gross profit, net is comfortably positive -> exit.
+        """
+        pos = _watch(
+            entry_price=0.50,
+            size=100.0,
+            direction="BUY_YES",
+            target_delta=0.20,
+            fee_rate=0.05,
+            open_fee=1.25,
+        )
+        # At exit 0.70: gross 20, open fee 1.25, close fee 1.05, net 17.70
+        assert _should_exit(pos, 0.70) is True
+
+    def test_zero_fee_rate_skips_fee_check(self) -> None:
+        """``fee_rate is None`` (pre-fee-tracking) or ``0`` (geopolitics): the
+        fee check is skipped and only the price target matters.
+        """
+        pos = _watch(
+            entry_price=0.50,
+            size=100.0,
+            direction="BUY_YES",
+            target_delta=0.05,
+            fee_rate=None,
+            open_fee=0.0,
+        )
+        # Price target hit, no fees -> exit.
+        assert _should_exit(pos, 0.55) is True
+        # With fee_rate=0 also no fees.
+        pos_zero = _watch(
+            entry_price=0.50,
+            size=100.0,
+            direction="BUY_YES",
+            target_delta=0.05,
+            fee_rate=0.0,
+            open_fee=0.0,
+        )
+        assert _should_exit(pos_zero, 0.55) is True
+
+    def test_buy_no_direction_also_fee_aware(self) -> None:
+        """SELL-side positions (BUY_NO) check net P&L the same way."""
+        pos = _watch(
+            entry_price=0.80,
+            size=100.0,
+            direction="BUY_NO",
+            target_delta=0.01,
+            fee_rate=0.05,
+            # open fee at p=0.80: 100 * 0.05 * 0.8 * 0.2 = 0.80
+            open_fee=0.80,
+        )
+        # Price drops to 0.79 (target hit, gross = 1.00). Close fee at
+        # p=0.79: 100 * 0.05 * 0.79 * 0.21 = 0.8295. Net = 1.00 - 0.80
+        # - 0.8295 = -0.6295. Negative -> no exit.
+        assert _should_exit(pos, 0.79) is False
+        # Larger drop: net positive.
+        assert _should_exit(pos, 0.50) is True
+
+    def test_high_size_makes_fees_meaningful(self) -> None:
+        """A small price target on a large position can be eaten by fees
+        even when the percentage move seems fine.
+        """
+        pos = _watch(
+            entry_price=0.50,
+            size=10000.0,  # 100x larger than the unit tests
+            direction="BUY_YES",
+            target_delta=0.01,
+            fee_rate=0.05,
+            # open fee at p=0.50: 10000 * 0.05 * 0.5 * 0.5 = 125
+            open_fee=125.0,
+        )
+        # Gross at 0.51 = (0.51-0.50)*10000 = 100. Open 125, close at
+        # 0.51 = 10000*0.05*0.51*0.49 = 124.95. Net = 100 - 125 -
+        # 124.95 = -149.95 (negative -> no exit).
+        assert _should_exit(pos, 0.51) is False
+        # At 0.55: gross 500, close at 0.55 = 10000*0.05*0.55*0.45
+        # = 123.75. Net = 500 - 125 - 123.75 = 251.25 (positive -> exit).
+        assert _should_exit(pos, 0.55) is True
 
 
 class TestShouldStopLoss:
