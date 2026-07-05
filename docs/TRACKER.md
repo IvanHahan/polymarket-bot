@@ -529,8 +529,8 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 - Scope: scope.md § In Scope (CLOB API order placement)
 - Design: design.md §3.2 (Trader Layer), §2.1 (Fail Safe principle)
 - Acceptance criteria:
-  - ✅ `src/trader/clob.py` `place_limit_order()` submits limit orders via CLOB API
-  - ✅ Supports order types: GTC, GTD, FOK, IOC
+  - ✅ `src/trader/clob.py` `place_market_order()` submits FOK market orders via CLOB API
+  - ✅ Supports order types: FOK, FAK, GTC, GTD, IOC
   - ✅ `DRY_RUN=true` mode: validates order but does NOT submit (logs instead)
   - ✅ Validates order params before submission (price in [0.01, 0.99], size > 0)
   - ✅ Returns `OrderResult` with order_id, status, filled amount
@@ -790,7 +790,7 @@ None currently.
   - ✅ `db/queries.py` is otherwise **unchanged** (the sync pipeline path keeps using it)
   - ✅ `db/connection.py`, `db/sqlite_backend.py`, `db/postgres_backend.py` are **unchanged**
   - ✅ New `src/weather_forecast/operator/` subpackage with `__init__.py`, `models.py` (Pydantic `PositionView`, `CloseResult`, `CloseResults`), `service.py` (`OperatorService` with `async def` methods: `list_open_positions`, `get_position_view`, `close_position_manual`, `close_all_positions`, `close_profitable_positions`)
-  - ✅ `OperatorService` uses `queries_async` and `asyncio.to_thread` for the CLOB client (`get_midpoint_price`, `place_limit_order`)
+  - ✅ `OperatorService` uses `queries_async` and `asyncio.to_thread` for the CLOB client (`get_midpoint_price`, `place_market_order`)
   - ✅ `close_position_manual` in dry-run: returns `CloseResult(success=True, status="dry_run")`; DB row is marked closed (so the UI stops showing it). In live mode with order failure: returns `CloseResult(success=False)`; DB row is **not** marked closed
   - ✅ `close_all_positions` continues on per-position failure (one bad row does not abort the rest) — matches the "one-city failure ≠ pipeline failure" convention
   - ✅ `close_profitable_positions` filters by `is_profitable(threshold)` where `threshold = settings.exit_.price_target_delta`; for `BUY` side: `current_price >= entry_price + threshold`; for `SELL` side (rare): `current_price <= entry_price - threshold`; no current_price → not profitable
@@ -799,7 +799,7 @@ None currently.
   - ✅ All `pytest --ignore=tests/integration` tests pass (existing 410 + new async tests)
   - ✅ Coverage on `operator/`, `db/_sql_translation.py`, `db/sqlite_async_backend.py`, `db/postgres_async_backend.py`, `db/async_connection.py`, `db/queries_async.py` ≥80% (per methodology §6)
   - ✅ `ruff` / `mypy` clean on changed files
-  - ✅ `asyncio.to_thread` usage in `operator/` is limited to the 2 expected sites (`get_midpoint_price`, `place_limit_order`); verified by `grep -r "asyncio.to_thread" src/weather_forecast/operator/`
+  - ✅ `asyncio.to_thread` usage in `operator/` is limited to the 2 expected sites (`get_midpoint_price`, `place_market_order`); verified by `grep -r "asyncio.to_thread" src/weather_forecast/operator/`
 - Evidence: (will be added) — file paths + commit hash + test count + coverage report
 - Dependencies: T-041 (✅), T-038 (✅), T-039 (✅)
 - Notes: **Sync `db/queries.py` and the pipeline path are explicitly out of scope** — keeps the T-029 cross-driver audit and T-036 smoke test valid. The async layer is a parallel API following the same dual-dialect pattern as `migrations/001_initial.sql` vs `001_initial.postgres.sql`.

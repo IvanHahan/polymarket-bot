@@ -191,7 +191,7 @@ class TestOrdersConfig:
     def test_defaults(self) -> None:
         """Default order config values."""
         cfg = OrdersConfig()
-        assert cfg.default_type == "GTC"
+        assert cfg.default_type == "FOK"
         assert cfg.types_allowed == []
 
 
@@ -480,8 +480,8 @@ class TestDefaultYamlIntegration:
         assert settings.schedule.pipeline_delay_minutes == 15
         assert settings.models.weights["ecmwf"] == 0.4
         assert settings.ensemble.max_std == 2.0
-        assert settings.orders.default_type == "GTC"
-        assert settings.orders.types_allowed == ["GTC", "GTD", "FOK", "IOC"]
+        assert settings.orders.default_type == "FOK"
+        assert settings.orders.types_allowed == ["GTC", "GTD", "FOK", "FAK", "IOC"]
         assert settings.micro_bets.enabled is False
         assert settings.exit_.price_target_delta == 0.20
         assert settings.exit_.hold_to_resolution is True

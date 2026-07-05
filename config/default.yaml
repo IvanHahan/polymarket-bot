@@ -30,8 +30,8 @@ ensemble:
 
 # Order configuration
 orders:
-  default_type: "GTC"
-  types_allowed: ["GTC", "GTD", "FOK", "IOC"]
+  default_type: "FOK"
+  types_allowed: ["GTC", "GTD", "FOK", "FAK", "IOC"]
 
 # Micro-bet rules (gopfan2-style simplified)
 micro_bets:

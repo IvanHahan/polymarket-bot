@@ -49,7 +49,7 @@ def mock_clob() -> MagicMock:
     """MagicMock standing in for ClobClientWrapper."""
     clob = MagicMock()
     clob.get_midpoint_price.return_value = 0.50
-    clob.place_limit_order.return_value = OrderResult(
+    clob.place_market_order.return_value = OrderResult(
         order_id="",
         status="dry_run",
         filled_amount=0.0,
@@ -383,7 +383,7 @@ class TestServiceNotFoundPaths:
         assert result.success is False
         assert "not found" in (result.error_message or "").lower()
         # CLOB must NOT be called when the position doesn't exist.
-        assert mock_clob.place_limit_order.call_count == 0
+        assert mock_clob.place_market_order.call_count == 0
 
     async def test_list_open_on_empty_db_returns_empty(self, mock_clob: MagicMock) -> None:
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
@@ -460,12 +460,12 @@ class TestCloseWithSharedDb:
         finally:
             await verify.close()
 
-        call = mock_clob.place_limit_order.call_args
-        # Service calls place_limit_order positionally: (token_id, price, size, side).
+        call = mock_clob.place_market_order.call_args
+        # Service calls place_market_order as (token_id, amount, side, *, price=...)
         assert call.args[0] == "tok1"
-        assert call.args[1] == 0.50
-        assert call.args[2] == 1.0
-        assert call.args[3] == "BUY_NO"
+        assert call.args[1] == 1.0  # amount = leg.size
+        assert call.args[2] == "BUY_NO"
+        assert call.kwargs["price"] == 0.50
 
     async def test_order_failure_leaves_position_open(
         self,
@@ -474,7 +474,7 @@ class TestCloseWithSharedDb:
         temp_db: str,
     ) -> None:
         """If the CLOB order fails, the position stays open."""
-        mock_clob.place_limit_order.return_value = OrderResult(
+        mock_clob.place_market_order.return_value = OrderResult(
             order_id="ord-123",
             status="failed",
             filled_amount=0.0,
@@ -531,9 +531,10 @@ class TestCloseWithSharedDb:
 
         result = await service.close_position_manual(3)
         assert result.success is True
-        call = mock_clob.place_limit_order.call_args
-        # (token_id, price, size, side) — price should be the cached 0.65.
-        assert call.args[1] == 0.65
+        call = mock_clob.place_market_order.call_args
+        # (token_id, amount, side, *, price=...) — price should be the cached 0.65.
+        assert call.args[1] == 1.0  # amount = leg.size
+        assert call.kwargs["price"] == 0.65
 
     async def test_close_all_continues_on_failure(
         self,
@@ -566,19 +567,19 @@ class TestCloseWithSharedDb:
             _make_patched_get_async_connection(temp_db, ac),
         )
 
-        def _side_effect(*args: Any, **kwargs: Any) -> OrderResult:
-            # place_limit_order is called positionally: (token_id, price, size, side)
-            if args and args[0] == "tok11":
+        def _side_effect(token_id: str, amount: float, side: str, **kwargs: Any) -> OrderResult:
+            # place_market_order is called as (token_id, amount, side, *, price=...)
+            if token_id == "tok11":
                 raise ConnectionError("CLOB temporary failure")
             return OrderResult(
                 order_id="",
                 status="dry_run",
                 filled_amount=0.0,
-                price=(args[1] if len(args) > 1 else 0.50),
-                size=(args[2] if len(args) > 2 else 1.0),
+                price=kwargs.get("price", 0.50),
+                size=amount,
             )
 
-        mock_clob.place_limit_order.side_effect = _side_effect
+        mock_clob.place_market_order.side_effect = _side_effect
 
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 

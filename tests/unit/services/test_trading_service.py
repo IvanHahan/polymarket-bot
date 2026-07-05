@@ -62,7 +62,7 @@ def _reset_bus() -> None:
 @pytest.fixture
 def mock_clob() -> MagicMock:
     clob = MagicMock()
-    clob.place_limit_order.return_value = OrderResult(
+    clob.place_market_order.return_value = OrderResult(
         order_id="",
         status="dry_run",
         filled_amount=0.0,
@@ -343,7 +343,7 @@ class TestPositionOpenedEmission:
         service: TradingService,
         mock_clob: MagicMock,
     ) -> None:
-        mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
+        mock_clob.place_market_order.side_effect = RuntimeError("CLOB down")
 
         req = OpenRequest(
             run_id="r-fail",
@@ -436,7 +436,7 @@ class TestPositionClosedEmission:
         db_path: str,
     ) -> None:
         _seed_position(db_path, position_id=903, trade_id="t-close-fail", token_id="tok-close-f")
-        mock_clob.place_limit_order.side_effect = RuntimeError("CLOB down")
+        mock_clob.place_market_order.side_effect = RuntimeError("CLOB down")
 
         req = ExitRequest(position_id=903, leg_id=903, token_id="tok-close-f", exit_price=0.60)
         await service._handle_exit(req)

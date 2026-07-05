@@ -32,7 +32,7 @@ Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`sci
 - Full process:  `~/.config/opencode/skills/methodology/SKILL.md`
 
 ## Project context
-Automated trading bot for **weather prediction markets on Polymarket**. Single operator, runs locally or on a VPS. Pipeline (every 6h, APScheduler at 00:15/06:15/12:15/18:15 UTC): Open-Meteo multi-model forecasts → NOAA-station bias correction → probability buckets → edge vs CLOB market price → Kelly-sized limit orders. **`DRY_RUN=true` is the default** and must remain so until operator explicitly enables live trading (no Polymarket testnet exists). See `docs/scope.md` for goals/SLOs/milestones and `docs/design.md` for architecture and ADRs.
+Automated trading bot for **weather prediction markets on Polymarket**. Single operator, runs locally or on a VPS. Pipeline (every 6h, APScheduler at 00:15/06:15/12:15/18:15 UTC): Open-Meteo multi-model forecasts → NOAA-station bias correction → probability buckets → edge vs CLOB market price → Kelly-sized FOK market orders. **`DRY_RUN=true` is the default** and must remain so until operator explicitly enables live trading (no Polymarket testnet exists). See `docs/scope.md` for goals/SLOs/milestones and `docs/design.md` for architecture and ADRs.
 
 ## Docs
 - Tasks:         `docs/tracker.md`

@@ -41,7 +41,7 @@ def mock_settings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         dry_run=True,
         polymarket_private_key="0x" + "ab" * 32,
         polygon_rpc_url="https://polygon-rpc.com",
-        orders=SimpleNamespace(default_type="GTC", types_allowed=["GTC"]),
+        orders=SimpleNamespace(default_type="FOK", types_allowed=["FOK", "FAK"]),
         database_url="sqlite:///:memory:",
     )
     monkeypatch.setattr(

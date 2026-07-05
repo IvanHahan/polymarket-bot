@@ -11,7 +11,7 @@ the corresponding position operations:
 All order placement goes through :class:`ClobClientWrapper`; all
 persistence goes through the async ``queries`` module.  The service is
 the **single process-level owner** of CLOB write operations — no other
-module calls ``place_limit_order``.
+module calls ``place_market_order``.
 
 Multi-leg (T-059)
 -----------------
@@ -497,32 +497,36 @@ class TradingService(Service):
         self,
         token_id: str,
         price: float,
-        size: float,
+        amount: float,
         side: str,
         *,
         fee_rate: float | None = None,
     ) -> Any | None:
-        """Place a limit order via the CLOB wrapper.
+        """Place a market order via the CLOB wrapper.
 
         Returns the :class:`OrderResult` on success, or ``None`` if
         the order failed / was rejected. ``fee_rate`` is forwarded to
         the CLOB wrapper so the result carries the taker-fee estimate
         that downstream code persists on the leg row.
+
+        ``amount`` follows market-order semantics:
+            - BUY (BUY_YES): USDC to spend.
+            - SELL (BUY_NO / closes): shares to sell.
         """
         from weather_forecast.models.trade import OrderResult
 
         try:
             result: OrderResult = await asyncio.to_thread(
-                self._clob.place_limit_order,
+                self._clob.place_market_order,
                 token_id,
-                price,
-                size,
+                amount,
                 side,
                 fee_rate=fee_rate,
+                price=price,
             )
         except Exception as exc:
             logger.exception(
-                "TradingService: place_limit_order raised for token=%s: %s",
+                "TradingService: place_market_order raised for token=%s: %s",
                 token_id[:8],
                 exc,
             )

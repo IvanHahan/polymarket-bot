@@ -17,7 +17,7 @@ This document defines the technical architecture, design patterns, and implement
 
 ### 1.1 System Context
 
-- **Primary purpose**: Automated trading bot that fetches weather forecasts, detects mispriced prediction markets on Polymarket, and executes limit orders when statistical edge exceeds threshold
+- **Primary purpose**: Automated trading bot that fetches weather forecasts, detects mispriced prediction markets on Polymarket, and executes market orders (FOK) when statistical edge exceeds threshold
 - **Serves**: Single operator running locally or on a VPS
 - **Integrates with**: Open-Meteo API (forecasts), Polymarket Gamma API (market discovery), Polymarket CLOB API (order book + trading), NOAA station data (calibration), Polygon blockchain (settlement)
 - **Does not handle**: Non-weather markets, real-time HFT, multi-user management, web dashboards, on-chain smart contracts
@@ -55,7 +55,7 @@ Component responsibilities:
 - **Scheduler**: Triggers pipeline every 6 hours at 00:15, 06:15, 12:15, 18:15 UTC (15 min after model update)
 - **Fetcher**: Retrieves forecasts from Open-Meteo (GFS, ECMWF, HRRR, best_match), fetches historical station data for bias correction
 - **Engine**: Applies bias correction, fits probability distribution, maps to market buckets, calculates edge vs live prices
-- **Trader**: Places limit orders via CLOB API, manages open positions, handles exits
+- **Trader**: Places market orders (FOK) via CLOB API, manages open positions, handles exits
 - **Database**: Logs all forecasts, edges, orders, and outcomes for analysis and audit
 - **Monitor**: WebSocket listener tracks position prices in real-time and triggers exit orders
 
@@ -326,10 +326,10 @@ def compute_edge(
 Purpose: Execute trading decisions and monitor positions
 
 Responsibilities:
-- ✅ Place limit orders via CLOB API
+- ✅ Place market orders (FOK) via CLOB API
 - ✅ Calculate position size via Kelly criterion
 - ✅ Monitor open positions via WebSocket
-- ✅ Submit exit orders when price targets are hit
+- ✅ Submit market orders (FOK) for exits when price targets are hit
 - ❌ Make trading decisions (receives decisions from engine)
 - ❌ Fetch forecast data
 

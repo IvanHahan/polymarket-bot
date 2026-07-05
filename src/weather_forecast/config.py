@@ -116,7 +116,7 @@ class EnsembleConfig(BaseModel):
 class OrdersConfig(BaseModel):
     """Order configuration sub-config."""
 
-    default_type: str = Field(min_length=1, default="GTC")
+    default_type: str = Field(min_length=1, default="FOK")
     types_allowed: list[str] = Field(default_factory=list)
 
 

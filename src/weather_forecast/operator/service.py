@@ -383,15 +383,15 @@ class OperatorService:
         # collapsed to SELL here for the CLOB call.
         try:
             order_result = await asyncio.to_thread(
-                self._clob.place_limit_order,
+                self._clob.place_market_order,
                 leg.token_id,
-                exit_price,
                 leg.size,
                 CLOSE_SIDE_MAP["BUY"],  # all opens are BUY in our bot
+                price=exit_price,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Operator: CLOB place_limit_order raised for leg %d: %s",
+                "Operator: CLOB place_market_order raised for leg %d: %s",
                 leg.id,
                 exc,
             )
