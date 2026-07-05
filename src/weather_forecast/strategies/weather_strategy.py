@@ -10,17 +10,18 @@ with the :class:`GlobalScheduler` and run on a cron schedule.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import httpx
 
 from weather_forecast.config import get_cities, get_settings
-from weather_forecast.db import queries
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
-from weather_forecast.engine.edge import detect_edge
+from weather_forecast.engine.edge import SignalDirection, detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
 from weather_forecast.events import get_bus
@@ -235,18 +236,20 @@ class WeatherStrategy(Strategy):
             )
 
         # -- Discover markets --
-        markets = self._find_markets(city_cfg, run_id, gamma_client)
+        markets = await self._find_markets(city_cfg, run_id, gamma_client)
         if not markets:
             logger.info("[%s] No markets found for %s", run_id, city_cfg.name)
             return CityResult(city=city_cfg.name, run_id=run_id)
 
         logger.info("[%s] Found %d market(s) for %s", run_id, len(markets), city_cfg.name)
 
-        # -- Process each market --
-        signals_found = 0
-        for market in markets:
-            if self._evaluate_market(market, ensemble, city_cfg, run_id, clob_wrapper):
-                signals_found += 1
+        # -- Process each market (concurrently) --
+        tasks = [
+            self._evaluate_market(m, ensemble, city_cfg, run_id, clob_wrapper)
+            for m in markets
+        ]
+        results = await asyncio.gather(*tasks)
+        signals_found = sum(results)
 
         return CityResult(city=city_cfg.name, run_id=run_id, signals_found=signals_found)
 
@@ -306,14 +309,14 @@ class WeatherStrategy(Strategy):
     # Internal: market discovery
     # ------------------------------------------------------------------
 
-    def _find_markets(
+    async def _find_markets(
         self,
         city_cfg: CityConfig,
         run_id: str,
         gamma_client: GammaClient,
-    ) -> list:
+    ) -> list[Market]:
         try:
-            markets = gamma_client.fetch_weather_markets()
+            markets = await gamma_client.fetch_weather_markets_async()
             city_markets = markets.filter_by_city(city_cfg.name)
             filtered = city_markets.filter_by_liquidity(
                 self._resolved_settings.trading.min_liquidity
@@ -332,7 +335,7 @@ class WeatherStrategy(Strategy):
     # Internal: evaluate a single market (edge + Kelly + emit)
     # ------------------------------------------------------------------
 
-    def _evaluate_market(
+    async def _evaluate_market(
         self,
         market: Market,
         ensemble: EnsembleForecast,
@@ -350,7 +353,15 @@ class WeatherStrategy(Strategy):
             )
             return False
 
-        target_date = ensemble.model_forecasts[next(iter(ensemble.model_forecasts))].dates[0]
+        # ---- Resolve target forecast date from market expiration ----
+        target_date = self._resolve_target_date(market, ensemble)
+        if target_date is None:
+            logger.debug(
+                "[%s] Skipping market %s: no matching forecast date",
+                run_id,
+                market.condition_id[:8],
+            )
+            return False
 
         try:
             ensemble_result = compute_ensemble(ensemble, target_date=target_date)
@@ -389,11 +400,9 @@ class WeatherStrategy(Strategy):
             )
             return False
 
-        forecast_prob = None
-        for key, prob in bucket_probs.probabilities.items():
-            if str(market.bucket_temp) in key:
-                forecast_prob = prob
-                break
+        # ---- Exact key match: find the bucket where bucket_temp is the lower bound ----
+        target_key = f"{market.bucket_temp}–{market.bucket_temp + 1.0}°C"
+        forecast_prob = bucket_probs.probabilities.get(target_key)
 
         if forecast_prob is None:
             logger.debug(
@@ -407,9 +416,12 @@ class WeatherStrategy(Strategy):
         if not yes_token_id:
             logger.debug("[%s] No YES token for market %s", run_id, market.condition_id[:8])
             return False
+        no_token_id = market.token_ids.get("No")
 
         try:
-            market_price = clob_wrapper.get_midpoint_price(yes_token_id)
+            market_price = await asyncio.to_thread(
+                clob_wrapper.get_midpoint_price, yes_token_id
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[%s] Failed to get market price for %s: %s",
@@ -431,12 +443,19 @@ class WeatherStrategy(Strategy):
             )
             return False
 
-        # ---- Kelly computation ----
-        f_kelly = compute_kelly_fraction(
-            forecast_prob,
-            market_price,
-            fraction=settings.trading.kelly_fraction,
-        )
+        # ---- Kelly computation (side-aware) ----
+        if signal == SignalDirection.BUY_YES:
+            f_kelly = compute_kelly_fraction(
+                forecast_prob,
+                market_price,
+                fraction=settings.trading.kelly_fraction,
+            )
+        else:  # BUY_NO
+            f_kelly = compute_kelly_fraction(
+                1.0 - forecast_prob,
+                1.0 - market_price,
+                fraction=settings.trading.kelly_fraction,
+            )
         if f_kelly <= 0:
             logger.debug(
                 "[%s] Kelly <= 0 for %s: forecast=%.4f market=%.4f",
@@ -450,8 +469,15 @@ class WeatherStrategy(Strategy):
         side = signal.value
         if side == "BUY_YES":
             target_price = min(market_price + 0.01, 0.99)
+            token_id = yes_token_id
         else:
+            if not no_token_id:
+                logger.debug(
+                    "[%s] No NO token for market %s", run_id, market.condition_id[:8]
+                )
+                return False
             target_price = max(market_price - 0.01, 0.01)
+            token_id = no_token_id
 
         # ---- Emit signal ----
         get_bus().emit(
@@ -459,7 +485,7 @@ class WeatherStrategy(Strategy):
             {
                 "run_id": run_id,
                 "condition_id": market.condition_id,
-                "token_id": yes_token_id,
+                "token_id": token_id,
                 "side": side,
                 "price": target_price,
                 "forecast_prob": forecast_prob,
@@ -477,3 +503,20 @@ class WeatherStrategy(Strategy):
             f_kelly,
         )
         return True
+
+    @staticmethod
+    def _resolve_target_date(market: Market, ensemble: EnsembleForecast) -> str | None:
+        """Resolve the forecast target date from a market's expiration date.
+
+        Polymarket weather markets typically resolve the day after the
+        weather event.  The forecast target date is therefore
+        ``expiration_date - 1 day``.  Falls back to the first forecast
+        date if the resolved date is not present in any model.
+        """
+        market_event_date = (market.expiration_date.date() - timedelta(days=1)).isoformat()
+        for fc in ensemble.model_forecasts.values():
+            if market_event_date in fc.dates:
+                return market_event_date
+        # Fallback: first date from first model
+        first_fc = next(iter(ensemble.model_forecasts.values()))
+        return first_fc.dates[0] if first_fc.dates else None

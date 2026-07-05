@@ -242,7 +242,7 @@ class ClobClientWrapper:
         self._validate_order_params(token_id, price, size, side, order_type)
 
         # Map our side strings to py-clob-client constants.
-        clob_side = BUY if side == "BUY_YES" else SELL
+        clob_side = BUY if side in ("BUY_YES", "BUY_NO") else SELL
 
         # Estimate the fee up-front (conservative: full size as taker).
         # The real CLOB only charges fees on taker matches, so this
@@ -339,7 +339,7 @@ class ClobClientWrapper:
         Market orders fill immediately at the best available price.
 
         **Amount semantics (Polymarket CLOB):**
-            - BUY: ``amount`` is USDC to spend.
+            - BUY_YES / BUY_NO: ``amount`` is USDC to spend.
             - SELL: ``amount`` is the number of shares to sell.
 
         If ``dry_run`` is enabled the order is logged but **not** submitted.
@@ -347,7 +347,7 @@ class ClobClientWrapper:
         Args:
             token_id: Polymarket token ID.
             amount: USDC for BUY, shares for SELL.
-            side: ``BUY_YES`` or ``BUY_NO``.
+            side: ``BUY_YES`` or ``BUY_NO``. Both map to BUY (USDC).
             order_type: Market order type — ``FOK`` or ``FAK``.
                 Defaults to ``FOK``.
             fee_rate: Polymarket taker fee rate. When provided the
@@ -371,7 +371,7 @@ class ClobClientWrapper:
         if not token_id or not isinstance(token_id, str):
             raise OrderValidationError("token_id must be a non-empty string")
 
-        clob_side = BUY if side == "BUY_YES" else SELL
+        clob_side = BUY if side in ("BUY_YES", "BUY_NO") else SELL
         est_price = price if price is not None else 0.0
 
         # Fee estimate: BUY amount is USDC, SELL amount is shares.

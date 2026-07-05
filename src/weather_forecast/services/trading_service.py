@@ -298,6 +298,8 @@ class TradingService(Service):
             )
             return
 
+        # BUY_NO buys the NO token with USDC (same CLOB operation as BUY_YES).
+
         conn = await get_async_connection()
         try:
             # ---- Max open positions check ----
@@ -510,8 +512,8 @@ class TradingService(Service):
         that downstream code persists on the leg row.
 
         ``amount`` follows market-order semantics:
-            - BUY (BUY_YES): USDC to spend.
-            - SELL (BUY_NO / closes): shares to sell.
+            - BUY (BUY_YES / BUY_NO): USDC to spend.
+            - SELL (closes): shares to sell.
         """
         from weather_forecast.models.trade import OrderResult
 

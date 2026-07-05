@@ -8,6 +8,7 @@ DB) are mocked.
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -84,8 +85,6 @@ def mock_ensemble() -> SimpleNamespace:
 @pytest.fixture
 def mock_market() -> SimpleNamespace:
     """Mock Market."""
-    from datetime import UTC, datetime
-
     from weather_forecast.models.market import Market
 
     return Market(
@@ -235,7 +234,12 @@ class TestRunCities:
 
 
 class TestEvaluateMarket:
-    def test_no_bucket_temp_returns_false(
+    @pytest.fixture
+    def _shared_expiration(self) -> datetime:
+        return datetime(2026, 6, 16, tzinfo=UTC)
+
+    @pytest.mark.asyncio
+    async def test_no_bucket_temp_returns_false(
         self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace
     ) -> None:
         market = SimpleNamespace(
@@ -244,7 +248,7 @@ class TestEvaluateMarket:
             token_ids={"Yes": "tk-yes"},
         )
         clob = MagicMock()
-        result = strategy._evaluate_market(
+        result = await strategy._evaluate_market(
             market,
             mock_ensemble,
             SimpleNamespace(name="London"),
@@ -253,25 +257,53 @@ class TestEvaluateMarket:
         )
         assert result is False
 
-    def test_no_yes_token_returns_false(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace
+    @pytest.mark.asyncio
+    async def test_no_yes_token_returns_false(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        _shared_expiration: datetime,
     ) -> None:
         market = SimpleNamespace(
             condition_id="c1",
             bucket_temp=21.0,
             token_ids={},
+            expiration_date=_shared_expiration,
         )
         clob = MagicMock()
-        result = strategy._evaluate_market(
-            market,
-            mock_ensemble,
-            SimpleNamespace(name="London"),
-            "r1",
-            clob,
+
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
         )
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.map_to_buckets",
+                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.7}),
+            ),
+        ):
+            result = await strategy._evaluate_market(
+                market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
         assert result is False
 
-    def test_clob_failure_returns_false(
+    @pytest.mark.asyncio
+    async def test_clob_failure_returns_false(
         self,
         strategy: WeatherStrategy,
         mock_ensemble: SimpleNamespace,
@@ -301,7 +333,7 @@ class TestEvaluateMarket:
                 return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.7}),
             ),
         ):
-            result = strategy._evaluate_market(
+            result = await strategy._evaluate_market(
                 mock_market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
@@ -310,14 +342,19 @@ class TestEvaluateMarket:
             )
         assert result is False
 
-    def test_no_edge_returns_false(
-        self, strategy: WeatherStrategy, mock_ensemble: SimpleNamespace
+    @pytest.mark.asyncio
+    async def test_no_edge_returns_false(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        _shared_expiration: datetime,
     ) -> None:
         market = SimpleNamespace(
             condition_id="c1",
             bucket_temp=21.0,
             token_ids={"Yes": "tk-yes"},
             question="?",
+            expiration_date=_shared_expiration,
         )
         clob = MagicMock()
         clob.get_midpoint_price.return_value = 0.50
@@ -344,7 +381,7 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.detect_edge", return_value=None),
         ):
-            result = strategy._evaluate_market(
+            result = await strategy._evaluate_market(
                 market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
@@ -353,7 +390,8 @@ class TestEvaluateMarket:
             )
         assert result is False
 
-    def test_low_confidence_skipped(
+    @pytest.mark.asyncio
+    async def test_low_confidence_skipped(
         self,
         strategy: WeatherStrategy,
         mock_ensemble: SimpleNamespace,
@@ -375,7 +413,7 @@ class TestEvaluateMarket:
             "weather_forecast.strategies.weather_strategy.compute_ensemble",
             return_value=ensemble_result,
         ):
-            result = strategy._evaluate_market(
+            result = await strategy._evaluate_market(
                 mock_market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
@@ -384,7 +422,8 @@ class TestEvaluateMarket:
             )
         assert result is False
 
-    def test_emits_signal_with_kelly_fraction(
+    @pytest.mark.asyncio
+    async def test_emits_signal_with_kelly_fraction(
         self,
         strategy: WeatherStrategy,
         mock_ensemble: SimpleNamespace,
@@ -425,7 +464,7 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
         ):
-            result = strategy._evaluate_market(
+            result = await strategy._evaluate_market(
                 mock_market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
@@ -443,7 +482,8 @@ class TestEvaluateMarket:
         assert payload["market_price"] == 0.20
         assert payload["price"] == pytest.approx(0.21)
 
-    def test_emits_buy_no_signal(
+    @pytest.mark.asyncio
+    async def test_emits_buy_no_signal(
         self,
         strategy: WeatherStrategy,
         mock_ensemble: SimpleNamespace,
@@ -484,7 +524,7 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
         ):
-            result = strategy._evaluate_market(
+            result = await strategy._evaluate_market(
                 mock_market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
@@ -496,7 +536,8 @@ class TestEvaluateMarket:
         assert payload["side"] == "BUY_NO"
         assert payload["price"] == pytest.approx(0.79)
 
-    def test_zero_kelly_does_not_emit(
+    @pytest.mark.asyncio
+    async def test_zero_kelly_does_not_emit(
         self,
         strategy: WeatherStrategy,
         mock_ensemble: SimpleNamespace,
@@ -537,7 +578,7 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
         ):
-            result = strategy._evaluate_market(
+            result = await strategy._evaluate_market(
                 mock_market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
