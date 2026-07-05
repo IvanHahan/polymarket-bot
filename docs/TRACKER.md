@@ -85,6 +85,71 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 - Dependencies: None
 - Notes: Pre-flight for Session A. Landed on `feature/postgres-docker` (same branch as the Session A cluster) per the option in the previous handoff. Smoke test (no wallet key, dry-run=True) succeeded; smoke test (no wallet key, dry-run=False) raised `WalletNotConfiguredError` as expected.
 
+## T-058 — [feature] Fee-aware position monitor take-profit
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-04, completed 2026-07-04
+- Scope: scope.md § In Scope (position monitoring)
+- Design: design.md §3.2 (Services — Monitor)
+- Acceptance criteria:
+  - ✅ `PositionWatch` dataclass gains `fee_rate` and `open_fee` fields
+  - ✅ `_should_exit` requires positive net P&L after estimated close fee + open fee
+  - ✅ Stop-loss stays price-only (no fee check)
+  - ✅ Pre-fee-tracking positions (`fee_rate is NULL`) skip the fee check
+  - ✅ All existing tests pass; 5 new tests in `TestShouldExitFeeAware`
+- Evidence: Commit `50b2a0c` on `feature/price-monitor-service`; `src/weather_forecast/services/position_monitor.py`; 929 tests passing at commit time
+- Dependencies: T-057 (fee tracking)
+- Notes: Fee-aware exit prevents locking in small net losses after taker fees.
+
+## T-059 — [refactor] Multi-leg positions (replace trades with position_legs)
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-04, completed 2026-07-05
+- Scope: scope.md § In Scope (position management)
+- Design: design.md §3.2 (Database Layer, Services)
+- Acceptance criteria:
+  - ✅ `positions` table with `position_legs` child table (replaces `trades`)
+  - ✅ `positions.run_id` is TEXT with no FK constraint
+  - ✅ Position lifecycle: open → partial_filled → filled → closed, with per-leg tracking
+  - ✅ `trades` table and all `trades`-related queries/functions removed
+  - ✅ All 851 unit tests pass at commit time; no regressions
+- Evidence: Commit `4df7041` on `feature/multi-leg-positions`; `src/weather_forecast/db/schema.sql`
+- Dependencies: T-058
+- Notes: Enables multiple condition IDs per position (required for Polymarket's per-token CLOB model).
+
+## T-060a — [refactor] Drop unused tables (runs, forecasts, markets)
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-05, completed 2026-07-05
+- Scope: scope.md § In Scope (database schema)
+- Design: design.md §3.2 (Database Layer)
+- Acceptance criteria:
+  - ✅ `runs`, `forecasts`, `markets` tables dropped from schema
+  - ✅ `positions.run_id` changed from FK to free-form TEXT
+  - ✅ All associated query functions removed: `insert_run`, `update_run_status`, `insert_forecast`, `get_recent_forecasts`, `insert_market`, `get_market_question`
+  - ✅ `weather_strategy.py` no longer writes to those tables
+  - ✅ `trading_service.py` no longer carries `market_question`
+  - ✅ `scripts/metrics.py` rewritten to date-filter on `positions.opened_at`
+  - ✅ All 835 tests pass; no regressions from 851 baseline (16 tests dropped for deleted functions)
+- Evidence: Commit `459d9d6` on `feature/multi-leg-positions`; 12 files, +145/-690
+- Dependencies: T-059
+- Notes: Only 3 tables remain (bias_factors, positions, position_legs). Every table has at least one consumer outside metrics.py.
+
+## T-060 — [feature] Daily bias recalculation job
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-05, completed 2026-07-05
+- Scope: scope.md § In Scope (bias correction automation)
+- Design: design.md §3.2 (Engine — Bias, Jobs)
+- Acceptance criteria:
+  - ✅ `fetch_historical_ensemble` in `fetcher/open_meteo.py` hits `archive-api.open-meteo.com/v1/archive`
+  - ✅ Returns per-model Forecast objects (best_match, ecmwf, gfs) from a single HTTP call
+  - ✅ `BiasRecalculationJob(Job)` iterates active cities daily at 03:00 UTC
+  - ✅ Per-city isolation: one city failure doesn't block others
+  - ✅ Calls `recalculate_bias_for_city` (sync) after async NOAA + archive fetches
+  - ✅ Results persisted to `bias_factors` table via existing upsert
+  - ✅ `start_scheduler()` registers the bias job alongside WeatherStrategy
+  - ✅ All 856 unit tests pass; mypy clean on new code; 0 regressions
+- Evidence: Commit `5f2783e` on `feature/bias-recalculation-job`; 6 files, +803/-9
+- Dependencies: T-059, T-060a
+- Notes: The bias correction loop is now fully closed — the job feeds `bias_factors`, the strategy reads them. No manual triggers needed.
+
 ---
 
 ## Active — Dockerization & Postgres Migration (cluster)

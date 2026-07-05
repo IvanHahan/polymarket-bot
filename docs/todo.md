@@ -1,60 +1,49 @@
-# todo.md — T-054 complete; T-055 (next) operator's call
+# todo.md — T-059 / T-060a / T-060 complete
 
-**Session Date:** 2026-07-04
-**Branch:** `feature/price-monitor-service` (T-052 / T-053 / T-054 landed; pending commit + push per operator)
-**Session Goal:** T-054 — add a Services status view in the Telegram operator bot alongside the existing Jobs (scheduler) view. **DONE.**
+**Session Date:** 2026-07-05
+**Branch:** `feature/bias-recalculation-job` (based on `feature/multi-leg-positions`)
+**Session Goal:** Multi-leg position refactor (T-059), schema cleanup (T-060a), daily bias recalculation job (T-060). **All done.**
 
 ---
 
 ## Completed This Session
 
-### T-054 — [feature] Services status in Telegram operator bot
+### T-059 — Multi-leg position refactor
 
-**Status:** ✅ Closed 2026-07-04
+**Status:** ✅ Committed `4df7041`
 
-**User-visible change:**
-- Status submenu now shows two buttons: `🤖 Jobs` (renamed from `Scheduler`) and `🛎 Services`. Plus the existing back-to-main-menu button.
-- The Services view lists every registered service (one per line) with an icon (⏸️ paused / 🟢 running / 🔄 starting / ❌ failed / ⚪ stopped), name, effective status word, `service_id`, `started_at`, and a truncated `last_error` if the service is `FAILED`. Read-only — no per-service control buttons (see "Decisions" below).
+Replaced the `trades` table with `position_legs` — a proper child table of `positions`. Each position leg tracks one CLOB token/condition_id with its own entry price, exit price, direction (YES/NO), and size. The position lifecycle model was formalised (open → partial_filled → filled → closed). All 851 tests passed at commit time.
 
-**Architectural change:**
-- `ServiceRegistry` is now injected into the dispatcher via `dp.workflow_data["registry"]` (same pattern as the scheduler). Handlers receive it as a typed parameter and remain fully mockable in tests.
-- `OperatorBot.__init__` and `OperatorBotService.__init__` each gained a `registry: ServiceRegistry` parameter; `main._build_services` passes the registry when constructing `OperatorBotService`.
+### T-060a — Drop unused tables (runs, forecasts, markets)
 
-**Decisions:**
-1. Read-only Services view (no per-service Start/Stop/Restart). Killing a service out-of-band would bypass the bus wiring. Pause/resume is a process-wide "maintenance mode" concept — deferred.
-2. Renamed `🤖 Scheduler` → `🤖 Jobs`. The callback action stays `scheduler` so deployed bots keep working.
-3. `GlobalScheduler` appears in both the Jobs view and the Services view (intentional — the registry is the single source of truth for "what is the process currently running").
+**Status:** ✅ Committed `459d9d6`
 
-**Files (working tree, pending commit):**
-- New: `src/weather_forecast/operator_bot/handlers/services.py` (~80 LoC), `tests/unit/operator_bot/test_services_handlers.py` (6 tests)
-- Modified: `operator_bot/callbacks.py` (StatusCallback `action="services"`), `operator_bot/formatting.py` (`format_services`), `operator_bot/keyboards.py` (`services_keyboard` + Status submenu + label rename), `operator_bot/handlers/__init__.py` (re-export), `operator_bot/bot.py` (`build_dispatcher` + `OperatorBot.__init__` registry param), `services/telegrambot.py` (`OperatorBotService.__init__` registry param), `main.py` (passes registry), plus 5 test files (callback, formatting, keyboards, bot, main).
+Analysis confirmed all three tables were write-only:
+- `runs` — only used as a date-filter source in `metrics.py` (replaced by `positions.opened_at`)
+- `forecasts` — pure logging, no consumer
+- `markets` — `get_market_question` defined but never called in production code
 
-**Verification:**
-- 825 unit tests pass (was 811, +14 new).
-- `ruff check` + `ruff format` clean on every changed file.
-- `mypy src/weather_forecast/operator_bot/ src/weather_forecast/main.py src/weather_forecast/services/telegrambot.py` — 0 errors.
-- Coverage on new code: `format_services` 100%, `services_keyboard` 100%, `on_services_view` 100% (6 tests, all branches).
+12 files modified, 690 lines removed. Schema is now 3 tables (`bias_factors`, `positions`, `position_legs`).
+
+### T-060 — Daily bias recalculation job
+
+**Status:** ✅ Committed `5f2783e`
+
+New `BiasRecalculationJob` runs at 03:00 UTC daily:
+- Fetches 60 days of NOAA station data + Open-Meteo archive forecasts per city
+- Calls `recalculate_bias_for_city` (already existed, was untriggered)
+- Persists to `bias_factors` via existing upsert
+- Per-city isolation (one failure → others continue)
+- `fetch_historical_ensemble` is a new reusable component in `open_meteo.py`
+
+**Verification:** 856 tests pass (835 baseline + 21 new, −15 deleted for dropped tables). mypy clean on new code. ruff clean on src/.
 
 ---
 
 ## Next Steps (operator's call)
 
-1. **Commit + push T-054** on `feature/price-monitor-service`. Suggested:
-   ```bash
-   git add -A
-   git commit -m "feat(operator_bot): add Services status view alongside Jobs (T-054)"
-   git push
-   ```
-   Note: the rename of `🤖 Scheduler` → `🤖 Jobs` is the only user-visible behavior change; the `callback_data` wire format (`status:scheduler`) is unchanged so deployed bots keep working.
-2. **T-020** — Live micro-trading mode: enable `DRY_RUN=false` only after operator is satisfied with dry-run signals and paper trading.
-3. **Optional:** add a "maintenance mode" process-wide flag (R2 in handoff) — deferred until a real operational need surfaces.
-4. **Optional:** filter `GlobalScheduler` out of the Services view (R4) — defer until operator feedback.
-5. **Optional:** a "show full error" callback for failed services (R6) — defer until needed.
-
----
-
-## Context
-
-- **T-052 / T-053 ✅** — Position-lifecycle refactor (working tree, pending commit; see handoff R1). Split into `PositionMonitorService` (refresh-driven) + `PositionWatcher` (bus subscriber). Standardised the `Service` start/stop shape: subscriber/worker services override `start`/`stop`; loop-owner (bot) uses the base `_run` task.
-- **T-054 ✅** — Services status in Telegram operator bot. The Services view is the natural follow-up to T-047/048/049 (services architecture) — exposes the `ServiceRegistry` in the operator interface.
-- **Validation:** 825 unit tests; `ruff`/`ruff format` clean on changed files; `mypy` clean on changed source files (14 pre-existing errors in `engine/`, `health.py`, `fetcher/`, `models/market.py` are unrelated).
+1. **Merge chain**: `feature/bias-recalculation-job` → `feature/multi-leg-positions` → `main`.
+2. **T-020 (live micro-trading)**: enable `DRY_RUN=false` after the bias job has completed at least one full cycle (populating `bias_factors`).
+3. **Integration test for bias job**: a test that calls the real archive API once and verifies the DB update (requires dedicated test DB infrastructure).
+4. **Pre-existing ruff debt**: 39 errors in test files (`SIM115`, `N806`, `PT011`, `B017`). A dedicated sweep after feature branches land.
+5. **ADR for schema decisions**: T-060a dropped 3 tables (decision D1–D3 in handoff). If the operator wants this formally captured, an ADR can be written.
