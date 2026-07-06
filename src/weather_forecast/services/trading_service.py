@@ -41,11 +41,11 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from weather_forecast.db import queries_async
 from weather_forecast.db.async_connection import get_async_connection
+from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import get_bus
-from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.models.position import PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.services.service import Service, ServiceStatus
 
@@ -300,9 +300,10 @@ class TradingService(Service):
             return
 
         conn = await get_async_connection()
+        crud = PositionCrud(conn)
         try:
             # ---- Max open positions check ----
-            open_count = await queries_async.count_open_positions_async(conn)
+            open_count = await crud.count_open()
             if open_count >= self._config.max_open_positions:
                 logger.info(
                     "TradingService: skip open run=%s (open positions %d >= max %d)",
@@ -315,9 +316,7 @@ class TradingService(Service):
             # ---- Idempotency: drop legs whose token already has an open leg ----
             new_legs: list[OpenLeg] = []
             for leg in req.legs:
-                already = await queries_async.has_open_leg_for_token_async(
-                    conn, leg.condition_id, leg.token_id
-                )
+                already = await crud.has_open_leg_for_token(leg.condition_id, leg.token_id)
                 if already:
                     logger.info(
                         "TradingService: drop leg token=%s (already open)",
@@ -368,47 +367,44 @@ class TradingService(Service):
             if not filled:
                 return
 
-            # ---- Insert the position aggregate, then one leg per fill ----
-            try:
-                position_id = await queries_async.insert_position_async(
-                    conn,
-                    {
-                        "run_id": req.run_id,
-                        "status": "open",
-                        "target_delta": self._config.target_delta,
-                        "stop_loss_delta": self._config.stop_loss_delta,
-                    },
-                )
-                for leg, result, cost_usdc, entry_price, shares in filled:
-                    direction: Literal["YES", "NO"] = "YES" if leg.side == "BUY_YES" else "NO"
-                    await queries_async.insert_position_leg_async(
-                        conn,
-                        {
-                            "position_id": position_id,
-                            "condition_id": leg.condition_id,
-                            "token_id": leg.token_id,
-                            "direction": direction,
-                            "entry_price": entry_price,
-                            "current_price": entry_price,
-                            "cost_usdc": cost_usdc,
-                            "shares": shares,
-                            "status": "open",
-                            "fee_rate": result.fee_rate,
-                            "fees_paid": result.fee_amount,
-                            "order_id": result.order_id,
-                        },
+            # ---- Build typed leg data from filled orders ----
+            legs_data: list[LegCreate] = []
+            for leg, result, cost_usdc, entry_price, shares in filled:
+                direction: Literal["YES", "NO"] = "YES" if leg.side == "BUY_YES" else "NO"
+                legs_data.append(
+                    LegCreate(
+                        condition_id=leg.condition_id,
+                        token_id=leg.token_id,
+                        direction=direction,
+                        entry_price=entry_price,
+                        current_price=entry_price,
+                        cost_usdc=cost_usdc,
+                        shares=shares,
+                        fee_rate=result.fee_rate,
+                        fees_paid=result.fee_amount or 0.0,
+                        order_id=result.order_id,
                     )
+                )
+
+            # ---- Insert position with all legs in one call ----
+            try:
+                position = await crud.create(
+                    run_id=req.run_id,
+                    target_delta=self._config.target_delta,
+                    stop_loss_delta=self._config.stop_loss_delta,
+                    legs=legs_data,
+                )
             except Exception:
                 logger.exception("TradingService: DB insert failed for open run=%s", req.run_id[:8])
                 return
 
             logger.info(
                 "TradingService: opened position id=%d run=%s legs=%d",
-                position_id,
+                position.id,
                 req.run_id[:8],
-                len(filled),
+                len(legs_data),
             )
-            self._bus.emit(_EVENT_OPENED, {"position_id": position_id})
+            self._bus.emit(_EVENT_OPENED, {"position_id": position.id})
         finally:
             await conn.close()
 
@@ -426,15 +422,15 @@ class TradingService(Service):
         marked closed.
         """
         conn = await get_async_connection()
+        crud = PositionCrud(conn)
         try:
-            data = await queries_async.get_position_with_legs_async(conn, req.position_id)
-            if data is None:
+            position = await crud.get_by_id(req.position_id)
+            if position is None:
                 logger.warning(
                     "TradingService: position %d does not exist",
                     req.position_id,
                 )
                 return
-            position = Position.from_db_rows(data["position"], data["legs"])
             open_legs = [leg for leg in position.legs if leg.status == "open"]
             if not open_legs:
                 logger.warning(
@@ -553,8 +549,9 @@ class TradingService(Service):
         ``maybe_close_position_async`` to mark the aggregate closed
         iff every leg is closed.
         """
+        crud = PositionCrud(conn)
         try:
-            await queries_async.close_leg_async(conn, leg_id, exit_price, additional_fees=close_fee)
+            await crud.close_leg(leg_id, exit_price, additional_fees=close_fee)
         except Exception as exc:
             logger.exception(
                 "TradingService: failed to close leg %d (position %d): %s",
@@ -565,7 +562,7 @@ class TradingService(Service):
             return
 
         try:
-            await queries_async.maybe_close_position_async(conn, position_id)
+            await crud.maybe_close(position_id)
         except Exception as exc:
             logger.exception(
                 "TradingService: maybe_close_position failed for %d: %s",

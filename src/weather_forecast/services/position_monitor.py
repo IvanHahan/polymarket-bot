@@ -57,7 +57,8 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from websockets.exceptions import ConnectionClosed
 
-from weather_forecast.db import async_connection, queries_async
+from weather_forecast.db import async_connection
+from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import get_bus
 from weather_forecast.models.position import Position, PositionLeg
@@ -316,7 +317,8 @@ class PositionMonitorService(Service):
         try:
             conn = await async_connection.get_async_connection()
             try:
-                rows = await queries_async.get_open_positions_with_legs(conn)
+                crud = PositionCrud(conn)
+                positions = await crud.get_open_positions()
             finally:
                 await conn.close()
         except Exception:
@@ -324,8 +326,7 @@ class PositionMonitorService(Service):
             return
 
         new_positions: dict[int, Position] = {}
-        for row in rows:
-            pos = Position.from_db_rows(row["position"], row["legs"])
+        for pos in positions:
             # Subscribe any newly-added condition on an active connection.
             if pos.id not in self._positions and self._ws is not None:
                 for leg in pos.legs:

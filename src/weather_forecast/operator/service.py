@@ -22,7 +22,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
-from weather_forecast.db import async_connection, queries_async
+from weather_forecast.db import async_connection
+from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
@@ -99,22 +100,19 @@ class OperatorService:
         """
         conn = await async_connection.get_async_connection()
         try:
-            rows = await queries_async.get_open_positions_with_legs(conn)
+            crud = PositionCrud(conn)
+            return await crud.get_open_positions()
         finally:
             await conn.close()
-
-        return [Position.from_db_rows(r["position"], r["legs"]) for r in rows]
 
     async def get_position(self, position_id: int) -> Position | None:
         """Return a single position by id (any status), or ``None`` if not found."""
         conn = await async_connection.get_async_connection()
         try:
-            row = await queries_async.get_position_with_legs_async(conn, position_id)
+            crud = PositionCrud(conn)
+            return await crud.get_by_id(position_id)
         finally:
             await conn.close()
-        if row is None:
-            return None
-        return Position.from_db_rows(row["position"], row["legs"])
 
     # ------------------------------------------------------------------
     # Statistics
@@ -169,15 +167,15 @@ class OperatorService:
         """
         conn = await async_connection.get_async_connection()
         try:
-            open_rows = await queries_async.get_open_positions_with_legs(conn)
-            closed_rows = await queries_async.get_closed_positions_with_legs(conn)
+            crud = PositionCrud(conn)
+            open_positions = await crud.get_open_positions()
+            closed_positions = await crud.get_closed_positions()
         finally:
             await conn.close()
 
         unrealized = 0.0
         open_fees = 0.0
-        for r in open_rows:
-            pos = Position.from_db_rows(r["position"], r["legs"])
+        for pos in open_positions:
             for leg in pos.open_legs:
                 pnl = self._leg_pnl(leg)
                 if pnl is not None:
@@ -187,8 +185,7 @@ class OperatorService:
         realized_profit = 0.0
         realized_loss = 0.0
         closed_fees = 0.0
-        for r in closed_rows:
-            pos = Position.from_db_rows(r["position"], r["legs"])
+        for pos in closed_positions:
             for leg in pos.legs:
                 pnl = self._leg_pnl(leg)
                 if pnl is not None:
@@ -207,8 +204,8 @@ class OperatorService:
             realized_profit=realized_profit,
             realized_loss=realized_loss,
             fees_paid=fees_paid,
-            open_count=len(open_rows),
-            closed_count=len(closed_rows),
+            open_count=len(open_positions),
+            closed_count=len(closed_positions),
         )
 
     # ------------------------------------------------------------------
@@ -245,7 +242,8 @@ class OperatorService:
 
         conn = await async_connection.get_async_connection()
         try:
-            await queries_async.update_leg_current_price(conn, leg.id, mid)
+            crud = PositionCrud(conn)
+            await crud.update_leg_price(leg.id, mid)
         finally:
             await conn.close()
         return mid
@@ -305,7 +303,8 @@ class OperatorService:
         if any_success:
             conn = await async_connection.get_async_connection()
             try:
-                await queries_async.maybe_close_position_async(conn, position_id)
+                crud = PositionCrud(conn)
+                await crud.maybe_close(position_id)
             finally:
                 await conn.close()
 
@@ -370,7 +369,8 @@ class OperatorService:
         close_fee = self._close_fee_for_leg(leg, exit_price)
         conn = await async_connection.get_async_connection()
         try:
-            await queries_async.close_leg_async(conn, leg.id, exit_price, additional_fees=close_fee)
+            crud = PositionCrud(conn)
+            await crud.close_leg(leg.id, exit_price, additional_fees=close_fee)
         finally:
             await conn.close()
 

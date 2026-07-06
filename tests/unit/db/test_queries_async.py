@@ -5,13 +5,8 @@ backend. The production DB layer is the same code, just with psycopg
 as the underlying driver; cross-driver behaviour is verified by the
 T-036 compose smoke test.
 
-T-059: the trade concept is gone — orders are transient events in
-memory. The persisted state is the position aggregate plus its
-position_legs.
-
-T-060a: the ``runs`` / ``forecasts`` / ``markets`` tables are gone.
-``positions.run_id`` is now a free-form correlation string (no FK),
-so the position tests below no longer need a ``_seed_run`` helper.
+Position CRUD is tested via :class:`PositionCrud` — results are
+:class:`~weather_forecast.models.position.Position` model instances.
 """
 
 from __future__ import annotations
@@ -21,17 +16,14 @@ from typing import Any
 import pytest
 
 from weather_forecast.db import async_connection, queries_async
+from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
+from weather_forecast.models.position import Position
 
 
 @pytest.fixture
 async def conn() -> Any:
-    """Fresh in-memory async sqlite connection per test.
-
-    Each test gets its own connection so the schema is fresh; tests
-    that need to seed + read in the same test should reuse ``conn``
-    for both operations.
-    """
+    """Fresh in-memory async sqlite connection per test."""
     c = await async_connection.get_async_connection(":memory:")
     assert isinstance(c, AsyncSqliteConnection)
     try:
@@ -40,8 +32,24 @@ async def conn() -> Any:
         await c.close()
 
 
-# Note: there is no ``_seed_run`` helper anymore — T-060a dropped the
-# ``runs`` table. ``positions.run_id`` is a free-form string.
+@pytest.fixture
+async def crud(conn: Any) -> PositionCrud:
+    """A :class:`PositionCrud` bound to the in-memory connection."""
+    return PositionCrud(conn)
+
+
+def _sample_leg(**overrides: Any) -> LegCreate:
+    """Build a minimal :class:`LegCreate` with sensible defaults."""
+    kwargs: dict[str, Any] = {
+        "condition_id": "c1",
+        "token_id": "tok1",
+        "direction": "YES",
+        "entry_price": 0.50,
+        "cost_usdc": 1.0,
+        "shares": 2.0,
+    }
+    kwargs.update(overrides)
+    return LegCreate(**kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -72,173 +80,215 @@ class TestExecuteAsyncDispatch:
 
 
 # ---------------------------------------------------------------------------
-# Position + leg CRUD (async)
+# PositionCrud.create
 # ---------------------------------------------------------------------------
 
 
-class TestInsertPositionAsync:
-    async def test_minimal(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
-        assert isinstance(pos_id, int)
-        cur = await conn.execute("SELECT status, run_id FROM positions WHERE id = ?", (pos_id,))
+class TestCreate:
+    async def test_minimal_position(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1")
+        assert isinstance(pos, Position)
+        assert pos.run_id == "r1"
+        assert pos.status == "open"
+        assert pos.legs == []
+
+        # Verify it actually persisted
+        cur = await conn.execute("SELECT status, run_id FROM positions WHERE id = ?", (pos.id,))
         row = await cur.fetchone()
         assert row["status"] == "open"
         assert row["run_id"] == "r1"
 
-
-class TestInsertPositionLegAsync:
-    async def test_with_fees(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
-        leg_id = await queries_async.insert_position_leg_async(
-            conn,
-            {
-                "position_id": pos_id,
-                "condition_id": "c1",
-                "token_id": "tok1",
-                "direction": "YES",
-                "entry_price": 0.50,
-                "current_price": 0.55,
-                "cost_usdc": 100.0,
-                "shares": 200.0,
-                "fee_rate": 0.05,
-                "fees_paid": 1.25,
-                "order_id": "order-1",
-            },
+    async def test_with_legs(self, crud: PositionCrud) -> None:
+        leg = _sample_leg(
+            condition_id="c1",
+            token_id="tok1",
+            direction="YES",
+            entry_price=0.50,
+            cost_usdc=100.0,
+            shares=200.0,
+            fee_rate=0.05,
+            fees_paid=1.25,
+            order_id="order-1",
         )
-        assert isinstance(leg_id, int)
+        pos = await crud.create(run_id="r1", legs=[leg])
+        assert len(pos.legs) == 1
+        assert pos.legs[0].condition_id == "c1"
+        assert pos.legs[0].token_id == "tok1"
+        assert pos.legs[0].fee_rate == 0.05
+        assert pos.legs[0].fees_paid == 1.25
+        assert pos.legs[0].order_id == "order-1"
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.get_open_positions
+# ---------------------------------------------------------------------------
+
+
+class TestGetOpenPositions:
+    async def test_empty(self, crud: PositionCrud) -> None:
+        assert await crud.get_open_positions() == []
+
+    async def test_single_position(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        positions = await crud.get_open_positions()
+        assert len(positions) == 1
+        assert positions[0].id == pos.id
+        assert len(positions[0].legs) == 1
+
+    async def test_excludes_closed(self, crud: PositionCrud) -> None:
+        await crud.create(run_id="open", legs=[_sample_leg()])
+        assert len(await crud.get_open_positions()) == 1
+
+        # Close the leg, then the position
+        pos = (await crud.get_open_positions())[0]
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id)
+
+        assert await crud.get_open_positions() == []
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.get_closed_positions
+# ---------------------------------------------------------------------------
+
+
+class TestGetClosedPositions:
+    async def test_empty(self, crud: PositionCrud) -> None:
+        assert await crud.get_closed_positions() == []
+
+    async def test_with_closed_position(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id)
+
+        closed = await crud.get_closed_positions()
+        assert len(closed) == 1
+        assert closed[0].id == pos.id
+        assert closed[0].status == "closed"
+
+        # Open list should be empty
+        assert await crud.get_open_positions() == []
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.count_open
+# ---------------------------------------------------------------------------
+
+
+class TestCountOpen:
+    async def test_zero_in_empty_db(self, crud: PositionCrud) -> None:
+        assert await crud.count_open() == 0
+
+    async def test_counts_only_open(self, crud: PositionCrud) -> None:
+        await crud.create(run_id="r1", legs=[_sample_leg()])
+        assert await crud.count_open() == 1
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.get_by_id
+# ---------------------------------------------------------------------------
+
+
+class TestGetById:
+    async def test_nonexistent(self, crud: PositionCrud) -> None:
+        assert await crud.get_by_id(999) is None
+
+    async def test_returns_position(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        loaded = await crud.get_by_id(pos.id)
+        assert loaded is not None
+        assert loaded.id == pos.id
+        assert loaded.run_id == "r1"
+        assert len(loaded.legs) == 1
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.get_leg_with_position
+# ---------------------------------------------------------------------------
+
+
+class TestGetLegWithPosition:
+    async def test_nonexistent(self, crud: PositionCrud) -> None:
+        assert await crud.get_leg_with_position(999) is None
+
+    async def test_returns_leg_and_position(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        leg_obj, pos_obj = await crud.get_leg_with_position(pos.legs[0].id)
+        assert leg_obj.id == pos.legs[0].id
+        assert leg_obj.direction == "YES"
+        assert pos_obj.id == pos.id
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.has_open_leg_for_token
+# ---------------------------------------------------------------------------
+
+
+class TestHasOpenLegForToken:
+    async def test_no_legs(self, crud: PositionCrud) -> None:
+        assert not await crud.has_open_leg_for_token("c1", "tok1")
+
+    async def test_finds_open_leg(self, crud: PositionCrud) -> None:
+        await crud.create(run_id="r1", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        assert await crud.has_open_leg_for_token("c1", "tok1")
+
+    async def test_false_when_leg_closed(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id)
+        assert not await crud.has_open_leg_for_token("c1", "tok1")
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.close_leg
+# ---------------------------------------------------------------------------
+
+
+class TestCloseLeg:
+    async def test_marks_leg_closed(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
         cur = await conn.execute(
-            "SELECT fee_rate, fees_paid FROM position_legs WHERE id = ?", (leg_id,)
-        )
-        row = await cur.fetchone()
-        assert row["fee_rate"] == 0.05
-        assert row["fees_paid"] == 1.25
-
-
-class TestGetOpenPositionsWithLegs:
-    async def test_empty(self, conn: Any) -> None:
-        rows = await queries_async.get_open_positions_with_legs(conn)
-        assert rows == []
-
-    async def test_single_position(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
-        await queries_async.insert_position_leg_async(
-            conn,
-            {
-                "position_id": pos_id,
-                "condition_id": "c1",
-                "token_id": "tok1",
-                "direction": "YES",
-                "entry_price": 0.50,
-                "current_price": 0.55,
-                "cost_usdc": 1.0,
-                "shares": 2.0,
-                "order_id": "order-1",
-            },
-        )
-        rows = await queries_async.get_open_positions_with_legs(conn)
-        assert len(rows) == 1
-        assert rows[0]["position"]["id"] == pos_id
-        assert len(rows[0]["legs"]) == 1
-
-
-class TestGetClosedPositionsWithLegs:
-    async def test_empty(self, conn: Any) -> None:
-        rows = await queries_async.get_closed_positions_with_legs(conn)
-        assert rows == []
-
-    async def test_with_closed_position(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(
-            conn, {"run_id": "r1", "status": "closed"}
-        )
-        await queries_async.insert_position_leg_async(
-            conn,
-            {
-                "position_id": pos_id,
-                "condition_id": "c1",
-                "token_id": "tok1",
-                "direction": "YES",
-                "entry_price": 0.50,
-                "exit_price": 0.55,
-                "cost_usdc": 1.0,
-                "shares": 2.0,
-                "status": "closed",
-                "order_id": "order-1",
-            },
-        )
-        rows = await queries_async.get_closed_positions_with_legs(conn)
-        assert len(rows) == 1
-        assert rows[0]["position"]["id"] == pos_id
-
-
-class TestCountOpenPositionsAsync:
-    async def test_zero_in_empty_db(self, conn: Any) -> None:
-        assert await queries_async.count_open_positions_async(conn) == 0
-
-
-class TestCloseLegAsync:
-    async def test_marks_leg_closed(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
-        leg_id = await queries_async.insert_position_leg_async(
-            conn,
-            {
-                "position_id": pos_id,
-                "condition_id": "c1",
-                "token_id": "tok1",
-                "direction": "YES",
-                "entry_price": 0.50,
-                "cost_usdc": 1.0,
-                "shares": 2.0,
-                "order_id": "order-1",
-            },
-        )
-        await queries_async.close_leg_async(conn, leg_id, exit_price=0.55)
-        cur = await conn.execute(
-            "SELECT status, exit_price FROM position_legs WHERE id = ?", (leg_id,)
+            "SELECT status, exit_price FROM position_legs WHERE id = ?", (pos.legs[0].id,)
         )
         row = await cur.fetchone()
         assert row["status"] == "closed"
         assert row["exit_price"] == 0.55
 
 
-class TestMaybeClosePositionAsync:
-    async def test_stays_open_when_leg_open(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
-        await queries_async.insert_position_leg_async(
-            conn,
-            {
-                "position_id": pos_id,
-                "condition_id": "c1",
-                "token_id": "tok1",
-                "direction": "YES",
-                "entry_price": 0.50,
-                "cost_usdc": 1.0,
-                "shares": 2.0,
-                "order_id": "order-1",
-            },
-        )
-        await queries_async.maybe_close_position_async(conn, pos_id)
-        cur = await conn.execute("SELECT status FROM positions WHERE id = ?", (pos_id,))
+# ---------------------------------------------------------------------------
+# PositionCrud.maybe_close
+# ---------------------------------------------------------------------------
+
+
+class TestMaybeClose:
+    async def test_stays_open_when_leg_open(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.maybe_close(pos.id)
+        cur = await conn.execute("SELECT status FROM positions WHERE id = ?", (pos.id,))
         row = await cur.fetchone()
         assert row["status"] == "open"
 
+    async def test_closes_when_all_legs_closed(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id)
+        cur = await conn.execute("SELECT status FROM positions WHERE id = ?", (pos.id,))
+        row = await cur.fetchone()
+        assert row["status"] == "closed"
 
-class TestUpdateLegCurrentPrice:
-    async def test_updates_row(self, conn: Any) -> None:
-        pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
-        leg_id = await queries_async.insert_position_leg_async(
-            conn,
-            {
-                "position_id": pos_id,
-                "condition_id": "c1",
-                "token_id": "tok1",
-                "direction": "YES",
-                "entry_price": 0.50,
-                "cost_usdc": 1.0,
-                "shares": 2.0,
-                "order_id": "order-1",
-            },
+
+# ---------------------------------------------------------------------------
+# PositionCrud.update_leg_price
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateLegPrice:
+    async def test_updates_row(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.update_leg_price(pos.legs[0].id, 0.65)
+        cur = await conn.execute(
+            "SELECT current_price FROM position_legs WHERE id = ?", (pos.legs[0].id,)
         )
-        await queries_async.update_leg_current_price(conn, leg_id, 0.65)
-        cur = await conn.execute("SELECT current_price FROM position_legs WHERE id = ?", (leg_id,))
         row = await cur.fetchone()
         assert row["current_price"] == 0.65
