@@ -57,6 +57,7 @@ def build_scheduler_router() -> Router:
     """Return a fresh Router with the status + scheduler handlers."""
     r = Router(name="operator.scheduler")
     r.message.register(cmd_status, Command("status"))
+    r.message.register(cmd_status, F.text == "📊 Status")
     r.callback_query.register(on_status_main, StatusCallback.filter(F.action == "main"))
     r.callback_query.register(on_status_menu, StatusCallback.filter(F.action == "menu"))
     r.callback_query.register(on_scheduler_view, StatusCallback.filter(F.action == "scheduler"))

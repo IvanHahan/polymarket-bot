@@ -95,17 +95,17 @@ class TestMainMenuKeyboard:
         kb = main_menu_keyboard()
         assert kb.resize_keyboard is True
 
-    def test_positions_button_sends_command(self) -> None:
+    def test_positions_button_label(self) -> None:
         kb = main_menu_keyboard()
-        assert kb.keyboard[0][0].text == "/positions"
+        assert kb.keyboard[0][0].text == "📋 Positions"
 
-    def test_statistics_button_sends_command(self) -> None:
+    def test_statistics_button_label(self) -> None:
         kb = main_menu_keyboard()
-        assert kb.keyboard[1][0].text == "/statistics"
+        assert kb.keyboard[1][0].text == "📈 Statistics"
 
-    def test_status_button_sends_command(self) -> None:
+    def test_status_button_label(self) -> None:
         kb = main_menu_keyboard()
-        assert kb.keyboard[2][0].text == "/status"
+        assert kb.keyboard[2][0].text == "📊 Status"
 
 
 class TestPositionsKeyboard:

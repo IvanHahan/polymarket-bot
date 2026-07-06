@@ -32,6 +32,7 @@ def build_statistics_router() -> Router:
     """Return a fresh Router with the statistics view handler."""
     r = Router(name="operator.statistics")
     r.message.register(cmd_statistics, Command("statistics"))
+    r.message.register(cmd_statistics, F.text == "📈 Statistics")
     r.callback_query.register(on_statistics_view, StatisticsCallback.filter(F.action == "view"))
     return r
 

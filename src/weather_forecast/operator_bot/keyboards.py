@@ -50,9 +50,9 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
     """
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="/positions")],
-            [KeyboardButton(text="/statistics")],
-            [KeyboardButton(text="/status")],
+            [KeyboardButton(text="📋 Positions")],
+            [KeyboardButton(text="📈 Statistics")],
+            [KeyboardButton(text="📊 Status")],
         ],
         resize_keyboard=True,
     )

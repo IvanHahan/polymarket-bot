@@ -22,6 +22,7 @@ def build_positions_router() -> Router:
     """Return a fresh Router with the /positions + list-callback handlers."""
     r = Router(name="operator.positions")
     r.message.register(cmd_positions, Command("positions"))
+    r.message.register(cmd_positions, F.text == "📋 Positions")
     r.callback_query.register(on_list_positions, PositionsCallback.filter(F.action == "list"))
     return r
 
