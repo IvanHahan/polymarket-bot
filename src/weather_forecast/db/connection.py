@@ -16,8 +16,10 @@ precedence). When *database* is an explicit path, ``":memory:"``, a
 sqlite — this preserves the legacy explicit-arg behaviour used by tests.
 
 Both backends run their own ``_ensure_schema()`` on first connection, so
-the returned object is ready to query.  See ``migrations/README.md`` for
-the dual-dialect migration policy.
+the returned object is ready to query.  The schema is a single file
+(``src/weather_forecast/db/schema.sql``) — the postgres backend applies
+a mechanical SQLite→Postgres translation at load time, so there are no
+parallel migration files to keep in sync.
 """
 
 from __future__ import annotations

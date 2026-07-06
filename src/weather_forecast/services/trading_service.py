@@ -35,7 +35,6 @@ tasks — there is no long-running ``_run`` task blocking on a gate.
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -53,8 +52,7 @@ if TYPE_CHECKING:
     from weather_forecast.db.async_connection import AsyncConnection
     from weather_forecast.trader.clob import ClobClientWrapper
 
-logger = logging.getLogger(__name__)
-
+from loguru import logger
 
 # ---------------------------------------------------------------------------
 # Event payload models

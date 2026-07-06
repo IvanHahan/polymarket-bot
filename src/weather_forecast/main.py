@@ -23,7 +23,7 @@ from weather_forecast.services import ServiceRegistry
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 def _build_services(settings: Settings) -> ServiceRegistry:

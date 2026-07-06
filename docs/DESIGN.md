@@ -625,24 +625,29 @@ VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?);
 
 ---
 
-### 7.3 Database Migrations
+### 7.3 Database Schema
 
-**Tool:** Raw SQL schema files + Python migration runner
+**Tool:** Single schema file + per-backend loaders
 
-**Versioning:** Sequential: `migrations/001_initial.sql`, `migrations/002_add_positions.sql`
+**Source of truth:** `src/weather_forecast/db/schema.sql` (3 tables: `bias_factors`, `positions`, `position_legs`)
 
-**Location:** `migrations/` directory
+**Per-backend loaders:**
+- `db/sqlite_backend.py` — runs the file via `sqlite3.Connection.executescript` on first connect (tests + local dev).
+- `db/postgres_backend.py` — reads the same file, applies a mechanical SQLite→Postgres translation (`INTEGER PRIMARY KEY AUTOINCREMENT` → `SERIAL`, `TIMESTAMP` → `TIMESTAMPTZ`, `CURRENT_TIMESTAMP` → `NOW()`, `REAL` → `DOUBLE PRECISION`, drops `PRAGMA` lines), then executes on first connect (production).
 
-**Process:**
-1. Write migration file
-2. Test on fresh local SQLite
-3. Apply to paper environment
-4. Apply to live environment during maintenance window
+**Why no separate `migrations/` directory:** the dual-migration model (separate `.sql` files per backend) was retired in T-060a (2026-07-06) when the `runs` / `forecasts` / `markets` tables were dropped and the remaining 3 tables consolidated. With a single schema and `CREATE TABLE IF NOT EXISTS` everywhere, the in-place translation in `db/postgres_backend.py` is the single source of truth — see ADR-005 Addendum 2026-07-06.
+
+**Process (schema changes):**
+1. Edit `src/weather_forecast/db/schema.sql` (additive only — see Rules below).
+2. Test on fresh local SQLite (`pytest`).
+3. Verify the translation is dialect-correct (`db/postgres_backend.py:31` covers the mechanical cases).
+4. Apply to live Postgres during maintenance window (the bot re-runs `_ensure_schema()` on first connect).
 
 **Rules:**
 - ✅ Migrations must be backward-compatible (only additive changes)
 - ✅ Never rename columns; add new and deprecate old
-- ❌ Never drop data in a migration
+- ❌ Never drop data in a schema change
+- ❌ Never edit the schema while a position is open (additive changes are safe; destructive ones are not)
 
 ---
 
@@ -745,7 +750,7 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 **Date:** 2026-06-11
 **Status:** Accepted (partially supersedes ADR-002 for production deployment; ADR-002's SQLite choice remains valid for the test environment)
 
-**Summary:** Production deployment moves to PostgreSQL 16 inside a Docker Compose stack; tests continue to use SQLite in-memory. A thin per-driver abstraction in `db/connection.py` dispatches to `sqlite_backend.py` (extracted) or `postgres_backend.py` (new, `psycopg[binary]>=3.1,<4`) by `DATABASE_URL` scheme. Two parallel migration files exist; a `migrations/README.md` documents the rule. No Postgres testcontainers integration test (operator decision 2026-06-11); end-to-end verification via the manual compose smoke test (T-036).
+**Summary:** Production deployment moves to PostgreSQL 16 inside a Docker Compose stack; tests continue to use SQLite in-memory. A thin per-driver abstraction in `db/connection.py` dispatches to `sqlite_backend.py` (extracted) or `postgres_backend.py` (new, `psycopg[binary]>=3.1,<4`) by `DATABASE_URL` scheme. The schema is a single file (`src/weather_forecast/db/schema.sql`); the postgres backend applies a mechanical SQLite→Postgres translation at load time. No Postgres testcontainers integration test (operator decision 2026-06-11); end-to-end verification via the manual compose smoke test (T-036). **The dual-migration-file model in Decision 4 was retired 2026-07-06 (T-060a) — see Addendum 2026-07-06.**
 
 **Full record:** `docs/adrs/adr-005-postgres-deployment.md`
 

@@ -10,7 +10,6 @@ scheduler state without a database table.
 from __future__ import annotations
 
 import contextlib
-import logging
 import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from datetime import datetime
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 _global_scheduler: GlobalScheduler | None = None
 _scheduler_lock = threading.Lock()

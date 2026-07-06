@@ -6,14 +6,13 @@ and schedule configuration.
 
 from __future__ import annotations
 
-import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 class JobStatus(StrEnum):

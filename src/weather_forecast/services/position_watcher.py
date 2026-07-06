@@ -20,7 +20,6 @@ starts the monitor first (which refreshes on startup), then the watcher.
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import TYPE_CHECKING, Any
 
 from weather_forecast.events import get_bus
@@ -29,8 +28,7 @@ from weather_forecast.services.service import Service
 if TYPE_CHECKING:
     from weather_forecast.services.position_monitor import PositionMonitorService
 
-logger = logging.getLogger(__name__)
-
+from loguru import logger
 
 # ---------------------------------------------------------------------------
 # Event type constants

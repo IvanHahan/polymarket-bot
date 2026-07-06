@@ -7,11 +7,11 @@ depth).  All trading is gated by the ``DRY_RUN`` setting.
 
 from __future__ import annotations
 
-import logging
 import time
 from collections import deque
 
 import httpx
+from loguru import logger
 from py_clob_client.client import ClobClient
 from py_clob_client.clob_types import MarketOrderArgs, OrderType
 from py_clob_client.constants import POLYGON
@@ -21,8 +21,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import OrderResult, TradeSignal
-
-logger = logging.getLogger(__name__)
 
 # CLOB REST endpoints (read-only, no auth required)
 _CLOB_HOST = "https://clob.polymarket.com"
@@ -409,9 +407,7 @@ class ClobClientWrapper:
         # to sell (see docstring). ``BUY_YES`` / ``BUY_NO`` both map to a CLOB
         # ``BUY`` (``amount`` is USDC to spend).
         if side not in {"BUY_YES", "BUY_NO", "SELL"}:
-            raise OrderValidationError(
-                f"side must be BUY_YES, BUY_NO, or SELL, got {side}"
-            )
+            raise OrderValidationError(f"side must be BUY_YES, BUY_NO, or SELL, got {side}")
         if amount <= 0:
             raise OrderValidationError(f"amount must be > 0, got {amount}")
         if not token_id or not isinstance(token_id, str):

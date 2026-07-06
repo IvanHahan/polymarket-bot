@@ -12,15 +12,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 import os
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
-
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 

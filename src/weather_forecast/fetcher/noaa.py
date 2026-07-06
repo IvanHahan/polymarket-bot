@@ -7,17 +7,15 @@ daily maximum temperatures for bias-correction calibration.
 from __future__ import annotations
 
 import json
-import logging
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
+from loguru import logger
 
 from weather_forecast.models.forecast import StationData
-
-logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants

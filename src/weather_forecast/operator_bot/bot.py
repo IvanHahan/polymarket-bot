@@ -14,7 +14,6 @@ Wires together:
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher
@@ -22,6 +21,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.enums import ParseMode
 from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
+from loguru import logger
 
 from weather_forecast.jobs import GlobalScheduler
 from weather_forecast.operator import OperatorService
@@ -41,8 +41,6 @@ from weather_forecast.services.registry import ServiceRegistry
 from weather_forecast.trader.clob import (
     ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
 )
-
-logger = logging.getLogger(__name__)
 
 
 class ErrorMiddleware(BaseMiddleware):

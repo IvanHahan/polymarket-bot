@@ -7,18 +7,16 @@ variant sends a new message.
 
 from __future__ import annotations
 
-import logging
 
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from loguru import logger
 
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator_bot.callbacks import PositionsCallback
 from weather_forecast.operator_bot.formatting import format_positions
 from weather_forecast.operator_bot.keyboards import positions_keyboard
-
-logger = logging.getLogger(__name__)
 
 
 def build_positions_router() -> Router:

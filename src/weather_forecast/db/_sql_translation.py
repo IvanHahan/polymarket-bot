@@ -11,7 +11,7 @@ this file only.
 See also:
     - :mod:`weather_forecast.db.queries` (sync path)
     - :mod:`weather_forecast.db.queries_async` (async path)
-    - ``migrations/README.md`` (dual-dialect policy)
+    - :mod:`weather_forecast.db.schema` (single schema file, dialect-translated in-place)
 """
 
 from __future__ import annotations

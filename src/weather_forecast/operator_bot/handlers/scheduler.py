@@ -20,10 +20,10 @@ and the view is re-rendered once it completes.
 from __future__ import annotations
 
 import asyncio
-import logging
 
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup
+from loguru import logger
 
 from weather_forecast.jobs import GlobalScheduler
 from weather_forecast.operator_bot.callbacks import SchedulerJobCallback, StatusCallback
@@ -33,8 +33,6 @@ from weather_forecast.operator_bot.keyboards import (
     scheduler_keyboard,
     status_menu_keyboard,
 )
-
-logger = logging.getLogger(__name__)
 
 #: Short prompt shown when returning to the top-level menu via a button.
 _MAIN_MENU_TEXT = (

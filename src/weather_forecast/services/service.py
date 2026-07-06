@@ -32,13 +32,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 class ServiceStatus(StrEnum):
