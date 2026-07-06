@@ -15,6 +15,7 @@ from weather_forecast.operator_bot.callbacks import (  # noqa: E402
     ConfirmCallback,
     PositionsCallback,
     SchedulerJobCallback,
+    StatisticsCallback,
     StatusCallback,
 )
 
@@ -89,7 +90,7 @@ class TestConfirmCallback:
 
 
 class TestStatusCallback:
-    """StatusCallback: navigation action (main / menu / scheduler)."""
+    """StatusCallback: navigation action (main / menu / scheduler / services)."""
 
     def test_main_action(self) -> None:
         assert StatusCallback(action="main").pack().startswith("status:main")
@@ -100,13 +101,21 @@ class TestStatusCallback:
     def test_scheduler_action(self) -> None:
         assert StatusCallback(action="scheduler").pack().startswith("status:scheduler")
 
+    def test_services_action(self) -> None:
+        assert StatusCallback(action="services").pack().startswith("status:services")
+
     def test_unpack_round_trip(self) -> None:
         original = StatusCallback(action="scheduler")
         unpacked = StatusCallback.unpack(original.pack())
         assert unpacked.action == "scheduler"
 
+    def test_unpack_round_trip_services(self) -> None:
+        original = StatusCallback(action="services")
+        unpacked = StatusCallback.unpack(original.pack())
+        assert unpacked.action == "services"
+
     def test_packed_size_under_telegram_limit(self) -> None:
-        for action in ("main", "menu", "scheduler"):
+        for action in ("main", "menu", "scheduler", "services"):
             packed = StatusCallback(action=action).pack()
             assert len(packed.encode("utf-8")) <= 64
 
@@ -115,26 +124,44 @@ class TestSchedulerJobCallback:
     """SchedulerJobCallback: per-job action + job_id."""
 
     def test_pause(self) -> None:
-        cb = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        cb = SchedulerJobCallback(action="pause", job_id="weather_strategy")
         packed = cb.pack()
-        assert packed.startswith("sched:pause:trading_pipeline")
+        assert packed.startswith("sched:pause:weather_strategy")
 
     def test_resume(self) -> None:
-        cb = SchedulerJobCallback(action="resume", job_id="trading_pipeline")
-        assert cb.pack().startswith("sched:resume:trading_pipeline")
+        cb = SchedulerJobCallback(action="resume", job_id="weather_strategy")
+        assert cb.pack().startswith("sched:resume:weather_strategy")
 
     def test_run(self) -> None:
         cb = SchedulerJobCallback(action="run", job_id="backup")
         assert cb.pack().startswith("sched:run:backup")
 
     def test_unpack_round_trip(self) -> None:
-        original = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        original = SchedulerJobCallback(action="pause", job_id="weather_strategy")
         unpacked = SchedulerJobCallback.unpack(original.pack())
         assert unpacked.action == "pause"
-        assert unpacked.job_id == "trading_pipeline"
+        assert unpacked.job_id == "weather_strategy"
 
     def test_packed_size_under_telegram_limit(self) -> None:
         """A long job_id still stays under 64 bytes."""
         long_id = "a" * 50
         packed = SchedulerJobCallback(action="resume", job_id=long_id).pack()
+        assert len(packed.encode("utf-8")) <= 64
+
+
+class TestStatisticsCallback:
+    """StatisticsCallback: action='view' (open / refresh the stats view)."""
+
+    def test_view_action(self) -> None:
+        packed = StatisticsCallback(action="view").pack()
+        # Format: ``stats:view``
+        assert packed == "stats:view"
+
+    def test_unpack_round_trip(self) -> None:
+        original = StatisticsCallback(action="view")
+        unpacked = StatisticsCallback.unpack(original.pack())
+        assert unpacked.action == "view"
+
+    def test_packed_size_under_telegram_limit(self) -> None:
+        packed = StatisticsCallback(action="view").pack()
         assert len(packed.encode("utf-8")) <= 64

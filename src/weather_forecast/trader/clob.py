@@ -10,17 +10,17 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from typing import TYPE_CHECKING
 
 import httpx
 from py_clob_client.client import ClobClient
+from py_clob_client.clob_types import MarketOrderArgs, OrderType
 from py_clob_client.constants import POLYGON
 from py_clob_client.order_builder.constants import BUY, SELL
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import OrderResult, TradeSignal
-
-if TYPE_CHECKING:
-    from weather_forecast.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,47 @@ class WalletNotConfiguredError(Exception):
     """
 
 
+class ClobClientConfig(BaseSettings):
+    """Configuration for :class:`ClobClientWrapper`.
+
+    The dedicated config for the CLOB wrapper. The wrapper, the
+    strategy, the trading service, and ``main.py`` all consume this
+    class directly — no other module's config duplicates any of
+    these fields.
+
+    Subclass of :class:`BaseSettings` with an empty
+    ``env_prefix`` so the standard Polymarket env vars
+    (``POLYMARKET_PRIVATE_KEY``, ``POLYGON_RPC_URL``, ``DRY_RUN``,
+    ``CLOB_DEFAULT_TYPE``, ``CLOB_TYPES_ALLOWED``) populate the
+    config directly. The same values can also live under a ``clob:``
+    section of ``config/default.yaml`` — env vars take precedence.
+
+    Attributes:
+        dry_run: When ``True`` the wrapper never signs orders; the SDK
+            is not even initialised.
+        polymarket_private_key: Wallet key for the live mode. Optional
+            when ``dry_run`` is ``True``.
+        polygon_rpc_url: RPC endpoint for the CLOB SDK.
+        default_type: Polymarket order type used by default
+            (e.g. ``"FOK"``).
+        types_allowed: Whitelist of order types the bot may submit. An
+            empty list means "use the wrapper's built-in default set".
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_nested_delimiter="__",
+        extra="ignore",
+    )
+
+    dry_run: bool = Field(default=True)
+    polymarket_private_key: str | None = Field(default=None)
+    polygon_rpc_url: str = Field(default="https://polygon-rpc.com")
+    default_type: str = Field(default="FOK", min_length=1)
+    types_allowed: list[str] = Field(default_factory=list)
+
+
 class ClobClientWrapper:
     """Wraps Polymarket's CLOB SDK and lightweight ``httpx`` calls.
 
@@ -60,26 +101,26 @@ class ClobClientWrapper:
           (live mode only; skipped entirely in dry-run).
         - Read midpoint prices and order-book depth via ``httpx`` (no auth).
         - Validate orders before submission.
-        - Place limit orders via the official SDK (or log in dry-run mode).
+        - Place market orders (FOK) via the official SDK (or log in dry-run mode).
         - Enforce a 60 req/min rate limit across REST calls.
 
     Secrets handling:
         - The private key is passed to ``ClobClient`` but is **never** logged.
     """
 
-    def __init__(self, settings: Settings) -> None:
-        """Initialise the wrapper with application settings.
+    def __init__(self, config: ClobClientConfig) -> None:
+        """Initialise the wrapper with its config.
 
         Args:
-            settings: Validated application settings containing the Polymarket
-                private key, RPC URL, and ``dry_run`` flag.
+            config: Wrapper configuration (mode flag, credentials,
+                order-type policy).
 
         Raises:
             WalletNotConfiguredError: If ``dry_run`` is ``False`` and
                 ``polymarket_private_key`` is ``None``.
         """
-        self._settings = settings
-        self._dry_run = settings.dry_run
+        self._config = config
+        self._dry_run = config.dry_run
 
         # Rolling window of REST request timestamps for rate limiting.
         self._request_timestamps: deque[float] = deque()
@@ -93,7 +134,7 @@ class ClobClientWrapper:
             )
             return
 
-        if not settings.polymarket_private_key:
+        if not config.polymarket_private_key:
             raise WalletNotConfiguredError(
                 "polymarket_private_key is required when DRY_RUN=false",
             )
@@ -102,9 +143,9 @@ class ClobClientWrapper:
         # We truncate the wallet address (first/last 4 chars) for safe logging.
         self._client = ClobClient(
             host=_CLOB_HOST,
-            key=settings.polymarket_private_key,
+            key=config.polymarket_private_key,
             chain_id=POLYGON,
-            funder=settings.polygon_rpc_url,
+            funder=config.polygon_rpc_url,
         )
 
         # Derive API credentials (L2 key) — one-time operation per wallet.
@@ -203,6 +244,8 @@ class ClobClientWrapper:
         size: float,
         side: str,
         order_type: str = "GTC",
+        *,
+        fee_rate: float | None = None,
     ) -> OrderResult:
         """Place a limit order after validating parameters.
 
@@ -215,6 +258,17 @@ class ClobClientWrapper:
             side: ``BUY_YES`` or ``BUY_NO``.
             order_type: CLOB order type — ``GTC``, ``GTD``, ``FOK``, ``IOC``.
                 Defaults to ``GTC``.
+            fee_rate: Polymarket taker fee rate to apply to this
+                fill (e.g. ``0.05`` for a weather market). When
+                provided, the conservative fee model
+                ``fee = size * fee_rate * price * (1 - price)`` is
+                attached to the returned :class:`OrderResult` and the
+                caller can persist it on the trade row. ``None``
+                (default) means "do not track fees" — useful for
+                legacy callers and tests that do not care about fee
+                accounting. The CLOB itself does not return fee
+                amounts in the order response, so this is a
+                client-side estimate.
 
         Returns:
             ``OrderResult`` with the exchange response or dry-run metadata.
@@ -227,16 +281,22 @@ class ClobClientWrapper:
         self._validate_order_params(token_id, price, size, side, order_type)
 
         # Map our side strings to py-clob-client constants.
-        clob_side = BUY if side == "BUY_YES" else SELL
+        clob_side = BUY if side in ("BUY_YES", "BUY_NO") else SELL
+
+        # Estimate the fee up-front (conservative: full size as taker).
+        # The real CLOB only charges fees on taker matches, so this
+        # overstates fees on orders that end up resting as makers.
+        fee_amount = compute_taker_fee(size, price, fee_rate) if fee_rate is not None else 0.0
 
         if self._dry_run:
             logger.info(
-                "[DRY RUN] Would place %s order: token_id=%s... price=%.2f size=%.2f type=%s",
+                "[DRY RUN] Would place %s order: token_id=%s... price=%.2f size=%.2f type=%s fee=%.4f",
                 side,
                 token_id[:8],
                 price,
                 size,
                 order_type,
+                fee_amount,
             )
             return OrderResult(
                 order_id="",
@@ -244,16 +304,19 @@ class ClobClientWrapper:
                 filled_amount=0.0,
                 price=price,
                 size=size,
+                fee_rate=fee_rate,
+                fee_amount=fee_amount,
             )
 
         # Live order placement via the official SDK.
         logger.info(
-            "Placing %s order: token_id=%s... price=%.2f size=%.2f type=%s",
+            "Placing %s order: token_id=%s... price=%.2f size=%.2f type=%s fee=%.4f",
             side,
             token_id[:8],
             price,
             size,
             order_type,
+            fee_amount,
         )
 
         # In live mode ``__init__`` guarantees ``_client`` is a real SDK client.
@@ -275,6 +338,8 @@ class ClobClientWrapper:
                 filled_amount=0.0,
                 price=price,
                 size=size,
+                fee_rate=fee_rate,
+                fee_amount=0.0,
             )
 
         # Parse the SDK response into our model.
@@ -294,6 +359,168 @@ class ClobClientWrapper:
             filled_amount=filled,
             price=price,
             size=size,
+            fee_rate=fee_rate,
+            fee_amount=fee_amount,
+        )
+
+    def place_market_order(
+        self,
+        token_id: str,
+        amount: float,
+        side: str,
+        order_type: str = "FOK",
+        *,
+        fee_rate: float | None = None,
+        price: float | None = None,
+    ) -> OrderResult:
+        """Place a market order (FOK by default).
+
+        Market orders fill immediately at the best available price.
+
+        **Amount semantics (Polymarket CLOB):**
+            - BUY_YES / BUY_NO: ``amount`` is USDC to spend.
+            - SELL: ``amount`` is the number of shares to sell.
+
+        If ``dry_run`` is enabled the order is logged but **not** submitted.
+
+        Args:
+            token_id: Polymarket token ID.
+            amount: USDC for BUY, shares for SELL.
+            side: ``BUY_YES`` or ``BUY_NO`` (both map to a CLOB ``BUY``;
+                ``amount`` is USDC to spend) or ``SELL`` (close an existing
+                long; ``amount`` is the number of shares to sell).
+            order_type: Market order type — ``FOK`` or ``FAK``.
+                Defaults to ``FOK``.
+            fee_rate: Polymarket taker fee rate. When provided the
+                result carries a client-side fee estimate.
+            price: Estimated execution price (used for dry-run fee
+                computation and entry-price recording). If ``None``
+                the fee is computed with a zero price estimate.
+
+        Returns:
+            ``OrderResult`` with the exchange response or dry-run metadata.
+
+        Raises:
+            OrderValidationError: If parameters are out of bounds.
+            httpx.HTTPStatusError: On non-2xx response from the CLOB API.
+            httpx.RequestError: On network failure.
+        """
+        # ``SELL`` closes an existing long: ``amount`` is the number of shares
+        # to sell (see docstring). ``BUY_YES`` / ``BUY_NO`` both map to a CLOB
+        # ``BUY`` (``amount`` is USDC to spend).
+        if side not in {"BUY_YES", "BUY_NO", "SELL"}:
+            raise OrderValidationError(
+                f"side must be BUY_YES, BUY_NO, or SELL, got {side}"
+            )
+        if amount <= 0:
+            raise OrderValidationError(f"amount must be > 0, got {amount}")
+        if not token_id or not isinstance(token_id, str):
+            raise OrderValidationError("token_id must be a non-empty string")
+
+        clob_side = BUY if side in ("BUY_YES", "BUY_NO") else SELL
+        est_price = price if price is not None else 0.0
+
+        # Fee estimate: BUY amount is USDC, SELL amount is shares.
+        if fee_rate is not None and fee_rate > 0 and est_price > 0:
+            if clob_side == BUY:
+                fee_amount = amount * fee_rate * (1.0 - est_price)
+            else:
+                fee_amount = compute_taker_fee(amount, est_price, fee_rate)
+        else:
+            fee_amount = 0.0
+
+        if self._dry_run:
+            logger.info(
+                "[DRY RUN] Would place %s market order: token_id=%s... amount=%.2f type=%s fee=%.4f",
+                side,
+                token_id[:8],
+                amount,
+                order_type,
+                fee_amount,
+            )
+            return OrderResult(
+                order_id="",
+                status="dry_run",
+                filled_amount=0.0,
+                price=est_price,
+                size=amount,
+                fee_rate=fee_rate,
+                fee_amount=fee_amount,
+            )
+
+        logger.info(
+            "Placing %s market order: token_id=%s... amount=%.2f type=%s fee=%.4f",
+            side,
+            token_id[:8],
+            amount,
+            order_type,
+            fee_amount,
+        )
+
+        assert self._client is not None
+        try:
+            mkt_args = MarketOrderArgs(
+                token_id=token_id,
+                amount=amount,
+                side=clob_side,
+                price=0,  # auto-calculate market price
+                order_type=OrderType(order_type),
+            )
+            signed = self._client.create_market_order(mkt_args)
+            # After create_market_order, mkt_args.price holds the auto-calculated
+            # market price (worst-case limit for slippage protection).
+            resp = self._client.post_order(signed, orderType=OrderType(order_type))
+        except Exception as exc:
+            logger.error("Market order placement failed: %s", exc)
+            return OrderResult(
+                order_id="",
+                status=f"failed: {exc!s}",
+                filled_amount=0.0,
+                price=est_price,
+                size=amount,
+                fee_rate=fee_rate,
+                fee_amount=0.0,
+            )
+
+        order_id = resp.get("orderID", "") if isinstance(resp, dict) else ""
+        status = resp.get("status", "unknown") if isinstance(resp, dict) else "unknown"
+        filled = float(resp.get("takingAmount", 0.0)) if isinstance(resp, dict) else 0.0
+
+        # Extract fill price from response amounts if available.
+        # BUY:  makerAmount = USDC, takerAmount = shares  → price = maker/taker
+        # SELL: makerAmount = shares, takerAmount = USDC → price = taker/maker
+        exec_price = 0.0
+        if isinstance(resp, dict):
+            maker_str = resp.get("makingAmount")
+            taker_str = resp.get("takingAmount")
+            if maker_str and taker_str:
+                try:
+                    m = float(maker_str)
+                    t = float(taker_str)
+                    if m > 0 and t > 0:
+                        exec_price = m / t if clob_side == BUY else t / m
+                except (ValueError, ZeroDivisionError):
+                    pass
+        if exec_price <= 0:
+            exec_price = float(mkt_args.price)
+        if exec_price <= 0:
+            exec_price = est_price
+
+        logger.info(
+            "Market order placed: order_id=%s status=%s filled=%.2f price=%.4f",
+            order_id[:16] if order_id else "n/a",
+            status,
+            filled,
+            exec_price,
+        )
+        return OrderResult(
+            order_id=order_id,
+            status=status,
+            filled_amount=filled,
+            price=exec_price,
+            size=amount,
+            fee_rate=fee_rate,
+            fee_amount=fee_amount,
         )
 
     def place_order_from_signal(self, signal: TradeSignal) -> OrderResult:
@@ -305,12 +532,12 @@ class ClobClientWrapper:
         Returns:
             ``OrderResult`` from the placement attempt.
         """
-        return self.place_limit_order(
+        return self.place_market_order(
             token_id=signal.token_id,
-            price=signal.price,
-            size=signal.size,
+            amount=signal.size,
             side=signal.side,
-            order_type=self._settings.orders.default_type,
+            order_type=self._config.default_type,
+            price=signal.price,
         )
 
     # ------------------------------------------------------------------
@@ -351,7 +578,7 @@ class ClobClientWrapper:
         if side not in {"BUY_YES", "BUY_NO"}:
             errors.append(f"side must be BUY_YES or BUY_NO, got {side}")
 
-        allowed_types = self._settings.orders.types_allowed or ["GTC", "GTD", "FOK", "IOC"]
+        allowed_types = self._config.types_allowed or ["GTC", "GTD", "FOK", "IOC"]
         if order_type not in allowed_types:
             errors.append(f"order_type must be one of {allowed_types}, got {order_type}")
 

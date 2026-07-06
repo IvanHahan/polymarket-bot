@@ -16,7 +16,7 @@ This document defines what we're building, why we're building it, what success l
 
 Build an automated trading system that detects mispriced weather prediction markets on Polymarket by comparing ensemble weather forecasts (Open-Meteo) against live market prices. The core edge is information asymmetry: weather models update every 6 hours on a fixed schedule, while market prices adjust slowly.
 
-The system fetches multi-model forecasts, applies bias correction against historical NOAA station data, converts forecasts to bucket probabilities, compares them to market-implied probabilities, and executes limit orders when edge exceeds a configurable threshold.
+The system fetches multi-model forecasts, applies bias correction against historical NOAA station data, converts forecasts to bucket probabilities, compares them to market-implied probabilities, and executes market orders (FOK) when edge exceeds a configurable threshold.
 
 ---
 
@@ -74,7 +74,7 @@ The system fetches multi-model forecasts, applies bias correction against histor
 - Non-weather Polymarket markets (politics, sports, crypto)
 - Mobile app or web dashboard for monitoring (CLI/logs only)
 - Multi-user or fund-management features (single operator)
-- Advanced order types beyond limit orders (no stop-loss, trailing stops)
+- Advanced order types beyond market/limit orders (no stop-loss, trailing stops)
 - Cross-exchange hedging or portfolio-level risk management
 - On-chain smart contract development (uses Polymarket's existing CLOB)
 

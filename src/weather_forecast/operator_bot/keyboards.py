@@ -7,9 +7,15 @@ here are kept in one place so the layout is easy to tweak and the
 ``callback_data`` size stays under Telegram's 64-byte limit.
 
 Layout policy (matches the menu flow in the plan):
-    - Main menu: one button (Positions).
+    - Main menu: three stacked buttons — Positions, Statistics, Status.
     - Positions list: one row per position ("Close #N"), then a
-      bottom row with "Close all", "Close profitable", "Refresh".
+      "Refresh" row, then a bottom row with "Close all" and "Close
+      profitable". The batch row is conditional: "Close all" only
+      appears when at least one position is open, and "Close
+      profitable" only appears when at least one position meets the
+      profitability threshold. If neither batch button qualifies the
+      row is omitted entirely.
+    - Statistics: Refresh + back to the main menu.
     - Confirmation: two buttons ("Yes, do it" / "Cancel").
 """
 
@@ -17,23 +23,25 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from weather_forecast.jobs import JobSnapshot
 from weather_forecast.operator.models import PositionView
 from weather_forecast.operator_bot.callbacks import (
     ConfirmCallback,
     PositionsCallback,
     SchedulerJobCallback,
+    StatisticsCallback,
     StatusCallback,
 )
-from weather_forecast.scheduler import JobSnapshot
+from weather_forecast.services.service import ServiceSnapshot
 
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
-    """Top-level menu: "Positions" and "Status" buttons.
+    """Top-level menu: "Positions", "Statistics", and "Status" buttons.
 
     Returns:
-        An :class:`InlineKeyboardMarkup` with two stacked buttons: one
-        that fires the "list positions" action and one that opens the
-        Status submenu.
+        An :class:`InlineKeyboardMarkup` with three stacked buttons: one
+        that fires the "list positions" action, one that opens the
+        Statistics view, and one that opens the Status submenu.
     """
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -41,6 +49,12 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="📋 Positions",
                     callback_data=PositionsCallback(action="list").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📈 Statistics",
+                    callback_data=StatisticsCallback(action="view").pack(),
                 )
             ],
             [
@@ -53,17 +67,33 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
+def positions_keyboard(
+    positions: list[PositionView],
+    *,
+    profitable_threshold: float,
+) -> InlineKeyboardMarkup:
     """Build the per-position close keyboard.
 
     Layout:
         - one row per position (button: "Close #N <short label>")
         - one row: "🔁 Refresh"  (re-runs the listing)
-        - one row: "❌ Close all", "💰 Close profitable"
+        - one row with the qualified batch buttons: "❌ Close all"
+          and/or "💰 Close profitable". Each button is shown only
+          when its precondition holds — "Close all" requires at
+          least one open position, and "Close profitable" requires
+          at least one position to be profitable per
+          :meth:`PositionView.is_profitable` with
+          ``profitable_threshold``. If neither qualifies the row is
+          omitted (Refresh becomes the last row).
 
     Args:
         positions: The positions to render buttons for. The order
             matches the message (most-recent first).
+        profitable_threshold: Minimum price improvement required to
+            count a position as profitable. Should match
+            ``OperatorService.price_target_delta`` so the visible
+            "close profitable" affordance agrees with the action it
+            triggers.
 
     Returns:
         An :class:`InlineKeyboardMarkup` ready to attach to the
@@ -72,13 +102,12 @@ def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
 
     # Per-position close button. The id is the integer position row id.
+    # T-059: ``market_question`` is no longer on the position (it lived
+    # on the join with ``markets``). We use the first leg's
+    # ``condition_id`` prefix as the label.
     for p in positions:
-        # Shorten the label to keep the button readable.
-        if p.market_question:
-            label = p.market_question.split("?")[0][:24]
-            button_text = f"Close #{p.id} {label}"
-        else:
-            button_text = f"Close #{p.id} {p.condition_id[:8]}"
+        first_leg_cond = p.legs[0].condition_id if p.legs else ""
+        button_text = f"Close #{p.id} {first_leg_cond[:8]}"
         # Telegram caps button text at 64 visible chars; trim if needed.
         if len(button_text) > 64:
             button_text = button_text[:61] + "..."
@@ -100,30 +129,57 @@ def positions_keyboard(positions: list[PositionView]) -> InlineKeyboardMarkup:
             )
         ]
     )
-    # Batch actions row.
-    rows.append(
-        [
+    # Batch actions row — buttons are conditional on data.
+    batch_buttons: list[InlineKeyboardButton] = []
+    if positions:
+        batch_buttons.append(
             InlineKeyboardButton(
                 text="❌ Close all",
                 callback_data=PositionsCallback(action="close_all").pack(),
-            ),
+            )
+        )
+    if any(
+        any(p.is_leg_profitable(leg, profitable_threshold) for leg in p.open_legs)
+        for p in positions
+    ):
+        batch_buttons.append(
             InlineKeyboardButton(
                 text="💰 Close profitable",
                 callback_data=PositionsCallback(action="close_profitable").pack(),
-            ),
-        ]
-    )
+            )
+        )
+    if batch_buttons:
+        rows.append(batch_buttons)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def status_menu_keyboard() -> InlineKeyboardMarkup:
-    """Status submenu: "Scheduler" + back to the main menu."""
+    """Status submenu: "Jobs" + "Services" + back to the main menu.
+
+    The two stacked buttons each open a read-only status view:
+
+    - "Jobs" — registered :class:`Job` snapshots from the
+      :class:`GlobalScheduler` (one per cron schedule, with
+      pause/resume/run-now controls).
+    - "Services" — registered :class:`Service` snapshots from the
+      :class:`ServiceRegistry` (one per long-lived service the
+      process owns: trading, bot, monitor, watcher, etc.).
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` with three stacked rows.
+    """
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="🤖 Scheduler",
+                    text="🤖 Jobs",
                     callback_data=StatusCallback(action="scheduler").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🛎 Services",
+                    callback_data=StatusCallback(action="services").pack(),
                 )
             ],
             [
@@ -191,6 +247,46 @@ def scheduler_keyboard(jobs: list[JobSnapshot]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def services_keyboard(services: list[ServiceSnapshot]) -> InlineKeyboardMarkup:
+    """Build the services status keyboard.
+
+    The services view is **read-only** — there are no per-service
+    pause/resume/run controls (services are managed by the lifecycle
+    supervisor, not the operator). The keyboard therefore carries only
+    navigation:
+
+    - one row: "🔁 Refresh"  (re-renders the view)
+    - one row: "↩️ Status menu"  (back to the Status submenu)
+
+    Args:
+        services: Service snapshots (from
+            ``ServiceRegistry.get_status()``). The snapshots are
+            accepted (rather than ignored) for symmetry with
+            :func:`scheduler_keyboard` — the caller can pass an empty
+            list and the navigation rows still render.
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` with two rows.
+    """
+    del services  # read-only view; the parameter is for API symmetry
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔁 Refresh",
+                    callback_data=StatusCallback(action="services").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="↩️ Status menu",
+                    callback_data=StatusCallback(action="menu").pack(),
+                )
+            ],
+        ]
+    )
+
+
 def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     """Confirmation keyboard for destructive batch actions.
 
@@ -218,10 +314,41 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     )
 
 
+def statistics_keyboard() -> InlineKeyboardMarkup:
+    """Build the Statistics view keyboard.
+
+    The statistics view is read-only — Refresh re-fetches the latest
+    marks / exit prices, and the second row returns to the main menu
+    via the shared ``StatusCallback(action="main")`` navigation
+    callback (handled by ``on_status_main`` in the scheduler router).
+
+    Returns:
+        A two-row :class:`InlineKeyboardMarkup` (Refresh + Main menu).
+    """
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔁 Refresh",
+                    callback_data=StatisticsCallback(action="view").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="↩️ Main menu",
+                    callback_data=StatusCallback(action="main").pack(),
+                )
+            ],
+        ]
+    )
+
+
 __all__ = [
     "confirm_keyboard",
     "main_menu_keyboard",
     "positions_keyboard",
     "scheduler_keyboard",
+    "services_keyboard",
+    "statistics_keyboard",
     "status_menu_keyboard",
 ]

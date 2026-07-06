@@ -1,0 +1,335 @@
+"""Unit tests for the in-process event bus (T-050)."""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
+
+from weather_forecast.events import EventBus
+
+
+def _noop(_payload: Any) -> None:
+    """No-op event handler. Used as a placeholder subscriber."""
+
+
+# ---------------------------------------------------------------------------
+# Construction
+# ---------------------------------------------------------------------------
+
+
+class TestConstruction:
+    def test_initial_failed_emits_is_zero(self) -> None:
+        assert EventBus().failed_emits == 0
+
+    def test_no_subscribers_by_default(self) -> None:
+        bus = EventBus()
+        assert bus.subscribers("anything") == []
+
+    def test_event_type_not_in_bus_by_default(self) -> None:
+        bus = EventBus()
+        assert "price_tick" not in bus
+
+
+# ---------------------------------------------------------------------------
+# on / off
+# ---------------------------------------------------------------------------
+
+
+class TestOnOff:
+    def test_on_adds_subscriber(self) -> None:
+        bus = EventBus()
+        handler = _noop
+        bus.on("price_tick", handler)
+        assert bus.subscribers("price_tick") == [handler]
+
+    def test_off_removes_subscriber(self) -> None:
+        bus = EventBus()
+        handler = _noop
+        bus.on("price_tick", handler)
+        bus.off("price_tick", handler)
+        assert bus.subscribers("price_tick") == []
+
+    def test_on_is_idempotent(self) -> None:
+        """Subscribing the same handler twice is a no-op."""
+        bus = EventBus()
+        handler = _noop
+        bus.on("price_tick", handler)
+        bus.on("price_tick", handler)
+        assert bus.subscribers("price_tick") == [handler]
+
+    def test_off_is_idempotent_for_unknown_event_type(self) -> None:
+        bus = EventBus()
+        bus.off("never_subscribed", _noop)  # should not raise
+
+    def test_off_is_idempotent_for_unknown_handler(self) -> None:
+        bus = EventBus()
+        bus.on("price_tick", _noop)
+        bus.off("price_tick", lambda _p: None)  # different handler; no-op
+        assert len(bus.subscribers("price_tick")) == 1
+
+    def test_multiple_handlers_for_same_event(self) -> None:
+        bus = EventBus()
+
+        def a(_p: Any) -> None: ...
+        def b(_p: Any) -> None: ...
+
+        bus.on("price_tick", a)
+        bus.on("price_tick", b)
+        assert bus.subscribers("price_tick") == [a, b]
+
+    def test_off_only_removes_matching_handler(self) -> None:
+        bus = EventBus()
+
+        def a(_p: Any) -> None: ...
+        def b(_p: Any) -> None: ...
+
+        bus.on("price_tick", a)
+        bus.on("price_tick", b)
+        bus.off("price_tick", a)
+        assert bus.subscribers("price_tick") == [b]
+
+    def test_subscribers_returns_copy(self) -> None:
+        """Mutating the returned list does not affect the bus."""
+        bus = EventBus()
+        handler = _noop
+        bus.on("price_tick", handler)
+        snapshot = bus.subscribers("price_tick")
+        snapshot.clear()
+        assert bus.subscribers("price_tick") == [handler]
+
+
+# ---------------------------------------------------------------------------
+# emit
+# ---------------------------------------------------------------------------
+
+
+class TestEmit:
+    def test_calls_handler_with_payload(self) -> None:
+        bus = EventBus()
+        received: list[Any] = []
+
+        def collect(p: Any) -> None:
+            received.append(p)
+
+        bus.on("price_tick", collect)
+        bus.emit("price_tick", {"price": 0.5})
+        assert received == [{"price": 0.5}]
+
+    def test_calls_handlers_in_subscription_order(self) -> None:
+        bus = EventBus()
+        order: list[str] = []
+        bus.on("price_tick", lambda _p: order.append("first"))
+        bus.on("price_tick", lambda _p: order.append("second"))
+        bus.on("price_tick", lambda _p: order.append("third"))
+        bus.emit("price_tick", None)
+        assert order == ["first", "second", "third"]
+
+    def test_emit_with_no_subscribers_is_noop(self) -> None:
+        bus = EventBus()
+        bus.emit("never_subscribed", {"x": 1})  # should not raise
+
+    def test_payload_passed_unchanged(self) -> None:
+        bus = EventBus()
+        captured: list[Any] = []
+
+        def collect(p: Any) -> None:
+            captured.append(p)
+
+        payload = {"nested": {"key": [1, 2, 3]}}
+        bus.on("price_tick", _noop)
+        bus.on("price_tick", collect)
+        bus.emit("price_tick", payload)
+        assert captured == [payload]
+
+    def test_different_event_types_isolated(self) -> None:
+        bus = EventBus()
+        a: list[Any] = []
+        b: list[Any] = []
+        bus.on("a", lambda p: a.append(p))
+        bus.on("b", lambda p: b.append(p))
+        bus.emit("a", 1)
+        assert a == [1]
+        assert b == []
+
+    def test_only_matching_event_type_called(self) -> None:
+        bus = EventBus()
+        a: list[Any] = []
+        b: list[Any] = []
+        bus.on("a", lambda p: a.append(p))
+        bus.on("b", lambda p: b.append(p))
+        bus.emit("a", 1)
+        bus.emit("b", 2)
+        assert a == [1]
+        assert b == [2]
+
+    def test_unsubscribed_handler_not_called(self) -> None:
+        bus = EventBus()
+        received: list[Any] = []
+
+        def handler(p: Any) -> None:
+            received.append(p)
+
+        bus.on("price_tick", handler)
+        bus.off("price_tick", handler)
+        bus.emit("price_tick", 1)
+        assert received == []
+
+
+# ---------------------------------------------------------------------------
+# Exception isolation
+# ---------------------------------------------------------------------------
+
+
+class TestExceptionIsolation:
+    def test_handler_exception_does_not_abort_emit(self) -> None:
+        bus = EventBus()
+        a: list[Any] = []
+        bus.on("price_tick", lambda _p: a.append(1))
+        bus.on("price_tick", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        bus.on("price_tick", lambda _p: a.append(3))
+        # Should not raise, and the third handler should still be called.
+        bus.emit("price_tick", None)
+        assert a == [1, 3]
+
+    def test_failed_emits_counter_increments(self) -> None:
+        bus = EventBus()
+        bus.on("price_tick", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        bus.on("price_tick", lambda _p: (_ for _ in ()).throw(ValueError("boom2")))
+        bus.emit("price_tick", None)
+        assert bus.failed_emits == 2
+
+    def test_failed_emits_persists_across_emits(self) -> None:
+        bus = EventBus()
+        bus.on("price_tick", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        bus.emit("price_tick", None)
+        bus.emit("price_tick", None)
+        assert bus.failed_emits == 2
+
+    def test_successful_handlers_do_not_increment_counter(self) -> None:
+        bus = EventBus()
+        bus.on("price_tick", lambda _p: None)
+        bus.emit("price_tick", None)
+        bus.emit("price_tick", None)
+        assert bus.failed_emits == 0
+
+    def test_handler_exception_does_not_propagate(self) -> None:
+        bus = EventBus()
+        bus.on("price_tick", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        # Should not raise even though the handler raises.
+        bus.emit("price_tick", None)
+
+
+# ---------------------------------------------------------------------------
+# Re-entrancy
+# ---------------------------------------------------------------------------
+
+
+class TestReentrancy:
+    def test_handler_can_subscribe_during_emit(self) -> None:
+        """A handler that subscribes during emit does not receive the
+        current emit (it was added after the snapshot was taken)."""
+        bus = EventBus()
+        order: list[str] = []
+        late: list[Any] = []
+
+        def first(_p: Any) -> None:
+            order.append("first")
+            bus.on("price_tick", late.append)
+
+        bus.on("price_tick", first)
+        bus.emit("price_tick", None)
+        assert order == ["first"]
+        # The late subscriber was added during the emit, so it was not
+        # called for this one. It will be called for the next emit.
+        assert late == []
+
+        bus.emit("price_tick", None)
+        assert late == [None]
+
+    def test_handler_can_unsubscribe_during_emit(self) -> None:
+        """A handler that unsubscribes another handler during emit does
+        not affect the current iteration (the snapshot is taken before
+        dispatch), but the unsubscribe takes effect for subsequent
+        emits.
+        """
+        bus = EventBus()
+        order: list[str] = []
+
+        def a(_p: Any) -> None:
+            order.append("a")
+            bus.off("price_tick", b)
+
+        def b(_p: Any) -> None:
+            order.append("b")
+
+        bus.on("price_tick", a)
+        bus.on("price_tick", b)
+        bus.emit("price_tick", 1)
+        # Both called for the current emit (snapshot was taken first).
+        assert order == ["a", "b"]
+        # b was unsubscribed by a, so the next emit skips it.
+        bus.emit("price_tick", 2)
+        assert order == ["a", "b", "a"]
+
+
+# ---------------------------------------------------------------------------
+# clear
+# ---------------------------------------------------------------------------
+
+
+class TestClear:
+    def test_clear_removes_all_subscribers(self) -> None:
+        bus = EventBus()
+        bus.on("a", lambda _p: None)
+        bus.on("b", lambda _p: None)
+        bus.clear()
+        assert bus.subscribers("a") == []
+        assert bus.subscribers("b") == []
+        assert "a" not in bus
+        assert "b" not in bus
+
+    def test_clear_does_not_reset_failed_emits(self) -> None:
+        """``clear`` only touches subscribers; the diagnostic counter
+        is preserved across clears."""
+        bus = EventBus()
+        bus.on("a", lambda _p: (_ for _ in ()).throw(RuntimeError("boom")))
+        bus.emit("a", None)
+        assert bus.failed_emits == 1
+        bus.clear()
+        assert bus.failed_emits == 1
+
+    def test_can_resubscribe_after_clear(self) -> None:
+        bus = EventBus()
+        handler = lambda p: None  # noqa: E731
+        bus.on("a", handler)
+        bus.clear()
+        bus.on("a", handler)
+        assert bus.subscribers("a") == [handler]
+
+
+# ---------------------------------------------------------------------------
+# __contains__
+# ---------------------------------------------------------------------------
+
+
+class TestContains:
+    def test_event_type_present_after_subscribe(self) -> None:
+        bus = EventBus()
+        bus.on("price_tick", lambda _p: None)
+        assert "price_tick" in bus
+
+    def test_event_type_present_after_last_unsubscribe(self) -> None:
+        """The event type is still in the bus even if all subscribers
+        have unsubscribed — the bus tracks the type, not the count."""
+        bus = EventBus()
+        handler = lambda _p: None  # noqa: E731
+        bus.on("price_tick", handler)
+        bus.off("price_tick", handler)
+        assert "price_tick" in bus
+        assert bus.subscribers("price_tick") == []
+
+    def test_event_type_absent_before_subscribe(self) -> None:
+        bus = EventBus()
+        assert "never_subscribed" not in bus

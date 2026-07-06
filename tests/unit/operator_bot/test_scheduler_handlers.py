@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
+from weather_forecast.jobs import GlobalScheduler, JobSnapshot  # noqa: E402
 from weather_forecast.operator_bot.callbacks import SchedulerJobCallback  # noqa: E402
-from weather_forecast.scheduler import GlobalScheduler, JobSnapshot  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -54,7 +54,7 @@ def _make_callback(*, message: Any = _UNSET) -> Any:
 
 def _snapshot(
     *,
-    job_id: str = "trading_pipeline",
+    job_id: str = "weather_strategy",
     name: str = "Trading Pipeline",
     is_paused: bool = False,
 ) -> JobSnapshot:
@@ -193,22 +193,22 @@ class TestPauseResume:
 
         scheduler = _make_scheduler(jobs=[_snapshot(is_paused=False)])
         callback = _make_callback()
-        callback_data = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        callback_data = SchedulerJobCallback(action="pause", job_id="weather_strategy")
         await on_pause_job(callback, callback_data, scheduler=scheduler)
-        scheduler.pause_job.assert_called_once_with("trading_pipeline")
+        scheduler.pause_job.assert_called_once_with("weather_strategy")
         callback.message.edit_text.assert_awaited_once()
         callback.answer.assert_awaited_once()
         # The toast mentions the job.
-        assert "trading_pipeline" in callback.answer.await_args.args[0]
+        assert "weather_strategy" in callback.answer.await_args.args[0]
 
     async def test_resume_calls_resume_job_and_rerenders(self) -> None:
         from weather_forecast.operator_bot.handlers.scheduler import on_resume_job
 
         scheduler = _make_scheduler(jobs=[_snapshot(is_paused=True)])
         callback = _make_callback()
-        callback_data = SchedulerJobCallback(action="resume", job_id="trading_pipeline")
+        callback_data = SchedulerJobCallback(action="resume", job_id="weather_strategy")
         await on_resume_job(callback, callback_data, scheduler=scheduler)
-        scheduler.resume_job.assert_called_once_with("trading_pipeline")
+        scheduler.resume_job.assert_called_once_with("weather_strategy")
         callback.message.edit_text.assert_awaited_once()
         callback.answer.assert_awaited_once()
 
@@ -241,7 +241,7 @@ class TestPauseResume:
 
         scheduler = _make_scheduler()
         callback = _make_callback(message=None)
-        callback_data = SchedulerJobCallback(action="pause", job_id="trading_pipeline")
+        callback_data = SchedulerJobCallback(action="pause", job_id="weather_strategy")
         await on_pause_job(callback, callback_data, scheduler=scheduler)
         scheduler.pause_job.assert_not_called()
 
@@ -259,15 +259,15 @@ class TestRunNow:
 
         scheduler = _make_scheduler(jobs=[_snapshot()])
         callback = _make_callback()
-        callback_data = SchedulerJobCallback(action="run", job_id="trading_pipeline")
+        callback_data = SchedulerJobCallback(action="run", job_id="weather_strategy")
         await on_run_job_now(callback, callback_data, scheduler=scheduler)
-        scheduler.run_job_now.assert_called_once_with("trading_pipeline")
+        scheduler.run_job_now.assert_called_once_with("weather_strategy")
         callback.message.edit_text.assert_awaited_once()
         # Two answers: the immediate "running" toast and... actually only the
         # toast is answered; the re-render edits the message. Assert the toast.
         callback.answer.assert_awaited()
         toast = callback.answer.await_args.args[0]
-        assert "trading_pipeline" in toast
+        assert "weather_strategy" in toast
 
     async def test_run_failure_shows_alert(self) -> None:
         from weather_forecast.operator_bot.handlers.scheduler import on_run_job_now
@@ -275,7 +275,7 @@ class TestRunNow:
         scheduler = _make_scheduler()
         scheduler.run_job_now = MagicMock(side_effect=RuntimeError("boom"))
         callback = _make_callback()
-        callback_data = SchedulerJobCallback(action="run", job_id="trading_pipeline")
+        callback_data = SchedulerJobCallback(action="run", job_id="weather_strategy")
         await on_run_job_now(callback, callback_data, scheduler=scheduler)
         # The final answer is an alert (run failed).
         kwargs = callback.answer.await_args.kwargs
@@ -286,6 +286,6 @@ class TestRunNow:
 
         scheduler = _make_scheduler()
         callback = _make_callback(message=None)
-        callback_data = SchedulerJobCallback(action="run", job_id="trading_pipeline")
+        callback_data = SchedulerJobCallback(action="run", job_id="weather_strategy")
         await on_run_job_now(callback, callback_data, scheduler=scheduler)
         scheduler.run_job_now.assert_not_called()

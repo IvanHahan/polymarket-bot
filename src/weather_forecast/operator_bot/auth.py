@@ -20,10 +20,6 @@ from aiogram import BaseMiddleware
 from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
 
-from weather_forecast.config import (
-    Settings,  # noqa: TC001  (used at runtime in build_auth_middleware)
-)
-
 logger = logging.getLogger(__name__)
 
 
@@ -85,17 +81,17 @@ class AuthMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-def build_auth_middleware(settings: Settings) -> AuthMiddleware:
-    """Construct an :class:`AuthMiddleware` from settings.
+def build_auth_middleware(allowed_chat_id: int | None) -> AuthMiddleware:
+    """Construct an :class:`AuthMiddleware` from the allowed chat id.
 
     Args:
-        settings: Validated application settings; reads
-            ``settings.operator.telegram_chat_id``.
+        allowed_chat_id: The single Telegram chat id permitted to
+            interact with the bot.
 
     Returns:
         A configured :class:`AuthMiddleware`.
     """
-    return AuthMiddleware(allowed_chat_id=settings.operator.telegram_chat_id)
+    return AuthMiddleware(allowed_chat_id=allowed_chat_id)
 
 
 __all__ = ["AuthMiddleware", "build_auth_middleware"]

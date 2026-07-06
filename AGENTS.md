@@ -7,7 +7,7 @@
 ---
 
 ## Stack
-Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`scipy` · `py-clob-client` · `apscheduler` · `websocket-client` · `sqlite3` (stdlib) · `pyyaml` · `ruff` · `mypy` · `pytest`
+Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`scipy` · `py-clob-client` · `apscheduler` · `websockets` (async) · `sqlite3` (stdlib) · `pyyaml` · `ruff` · `mypy` · `pytest`
 
 ## Commands
 - test:   `pytest`                            # or `pytest --cov=src` for coverage
@@ -18,7 +18,7 @@ Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`sci
 - install (editable, dev): `pip install -e ".[dev]"`
 
 ## Repo layout
-- `src/weather_forecast/` — package source; subpackages `fetcher/` (Open-Meteo, NOAA, Gamma), `engine/` (bias, ensemble, probabilities, edge), `trader/` (clob, monitor, sizing), `db/`, `models/` (Pydantic).
+- `src/weather_forecast/` — package source; subpackages `fetcher/` (Open-Meteo, NOAA, Gamma), `engine/` (bias, ensemble, probabilities, edge), `trader/` (clob, sizing), `services/` (Service base, registry, trading_service, price_monitor/position_monitor, position_watcher, telegrambot), `jobs/` (Job base, scheduler, trading_pipeline), `operator/` (operator service), `operator_bot/` (Telegram bot), `db/`, `models/` (Pydantic).
 - `scripts/` — operator-facing CLIs (paper trade, backtest, health, metrics). `scripts/health.py` and `src/weather_forecast/health.py` are **two different files** (CLI shim vs. library) — do not conflate.
 - `migrations/` — versioned SQL (currently `001_initial.sql`).
 - `config/` — `default.yaml` (thresholds) and `cities.yaml` (city/station mappings); `.env` overrides YAML.
@@ -32,7 +32,7 @@ Python 3.12 · `httpx` (async) · `pydantic`/`pydantic-settings` · `numpy`/`sci
 - Full process:  `~/.config/opencode/skills/methodology/SKILL.md`
 
 ## Project context
-Automated trading bot for **weather prediction markets on Polymarket**. Single operator, runs locally or on a VPS. Pipeline (every 6h, APScheduler at 00:15/06:15/12:15/18:15 UTC): Open-Meteo multi-model forecasts → NOAA-station bias correction → probability buckets → edge vs CLOB market price → Kelly-sized limit orders. **`DRY_RUN=true` is the default** and must remain so until operator explicitly enables live trading (no Polymarket testnet exists). See `docs/scope.md` for goals/SLOs/milestones and `docs/design.md` for architecture and ADRs.
+Automated trading bot for **weather prediction markets on Polymarket**. Single operator, runs locally or on a VPS. Pipeline (every 6h, APScheduler at 00:15/06:15/12:15/18:15 UTC): Open-Meteo multi-model forecasts → NOAA-station bias correction → probability buckets → edge vs CLOB market price → Kelly-sized FOK market orders. **`DRY_RUN=true` is the default** and must remain so until operator explicitly enables live trading (no Polymarket testnet exists). See `docs/scope.md` for goals/SLOs/milestones and `docs/design.md` for architecture and ADRs.
 
 ## Docs
 - Tasks:         `docs/tracker.md`
@@ -45,7 +45,7 @@ Automated trading bot for **weather prediction markets on Polymarket**. Single o
 
 ## Conventions
 - **Dry-run first**: any order placement must be gated by `DRY_RUN` (env) / `settings.dry_run`; never default to live. See `src/weather_forecast/trader/clob.py`.
-- **No hardcoded thresholds**: `min_edge`, `kelly_fraction`, `max_position_size`, and all other magic numbers live in `config/default.yaml` + `.env` and are read via `get_settings()`.
+- **No hardcoded thresholds**: `min_edge`, `kelly_fraction`, `position_budget`, and all other magic numbers live in `config/default.yaml` + `.env` and are read via `get_settings()`.
 - **Pydantic everywhere on the wire**: API request/response shapes are Pydantic models in `src/weather_forecast/models/`; raw `dict` is not allowed at module boundaries.
 - **No ORM**: raw SQL via `sqlite3` stdlib; schema lives in `migrations/*.sql` and is version-pinned.
 - **One-city failure ≠ pipeline failure**: `pipeline.py` processes cities independently and continues on per-city errors.

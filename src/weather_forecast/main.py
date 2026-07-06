@@ -17,8 +17,8 @@ import signal
 from typing import TYPE_CHECKING
 
 from weather_forecast.config import get_settings
-from weather_forecast.scheduler.scheduler import start_scheduler
-from weather_forecast.service import ServiceRegistry
+from weather_forecast.jobs.scheduler import start_scheduler
+from weather_forecast.services import ServiceRegistry
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -29,33 +29,64 @@ logger = logging.getLogger(__name__)
 def _build_services(settings: Settings) -> ServiceRegistry:
     """Build the :class:`ServiceRegistry` for the current run.
 
-    Registers every long-lived service the process should own. Today
-    that's just the Telegram operator bot (when enabled); the WebSocket
-    price monitor lands in T-049. Order matters for ``start_all`` /
-    ``stop_all`` — first registered starts first, last registered
-    stops first.
+    Registers every long-lived service the process should own:
+
+    - The ``GlobalScheduler`` — runs the trading pipeline on a cron
+      schedule via APScheduler.
+    - The ``TradingService`` — event-driven trade executor. Subscribes
+      to ``position_open_request``, ``position_exit``, and
+      ``position_close_request`` on the bus, and emits
+      ``position_opened`` / ``position_closed`` after each DB commit.
+    - The Telegram operator bot (always enabled when configured).
+    - The ``PositionMonitorService`` — always-on WebSocket price monitor.
+      ``_run`` refreshes the watch list from the DB on startup and blocks;
+      the WS runs as a sub-task only while there are positions to watch.
+    - The ``PositionWatcher`` — always-on event-bus subscriber that calls
+      ``PositionMonitorService.refresh()`` on ``position_opened`` /
+      ``position_closed`` events. Registered after the monitor so the
+      monitor has refreshed before events start flowing.
+
+    Order matters for ``start_all`` / ``stop_all`` — first registered
+    starts first, last registered stops first. The scheduler is
+    registered first so it starts before dependent services. The
+    watcher is registered after the monitor so the monitor's WS sub-task
+    stops first on shutdown.
     """
-    from weather_forecast.operator_bot import OperatorBotService
+    from weather_forecast.services.position_monitor import PositionMonitorService
+    from weather_forecast.services.position_watcher import PositionWatcher
+    from weather_forecast.services.telegrambot import OperatorBotService
+    from weather_forecast.services.trading_service import TradingService
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
-    if settings.operator.enabled:
-        clob = ClobClientWrapper(settings)
-        services.register(OperatorBotService(settings, clob))
+    scheduler = start_scheduler()
+    services.register(scheduler)
+    clob = ClobClientWrapper(settings.clob)
+    services.register(
+        TradingService(
+            settings.trading,
+            clob,
+        )
+    )
+    services.register(OperatorBotService(settings.operator_bot, clob, services))
+    monitor = PositionMonitorService(settings.position_monitor)
+    services.register(monitor)
+    services.register(PositionWatcher(monitor))
     return services
 
 
 async def amain() -> None:
     """Async main: drive the event loop, supervise services.
 
-    Sets up the scheduler, builds the service registry, starts all
+    Builds the service registry (which creates and registers the
+    scheduler alongside every other long-lived service), starts all
     services (each service.start() returns once its task is
     scheduled — it does not block for the service's lifetime), then
     blocks on a shutdown event until SIGTERM/SIGINT. The finally block
-    stops all services and shuts down the scheduler.
+    stops all services — the scheduler is stopped by the registry
+    along with every other service.
     """
     settings = get_settings()
-    scheduler = start_scheduler()
     services = _build_services(settings)
 
     loop = asyncio.get_running_loop()
@@ -73,13 +104,10 @@ async def amain() -> None:
         logger.info("All services started; awaiting shutdown signal")
         await shutdown_event.wait()
     finally:
-        # Best-effort: stop all services regardless of how we got here
-        # (signal, cancellation, or an exception escaping start_all).
         try:
             await services.stop_all()
         except Exception:  # noqa: BLE001
             logger.exception("Error during service shutdown")
-        scheduler.shutdown(wait=True)
 
 
 def main() -> None:
@@ -90,7 +118,7 @@ def main() -> None:
     loop, drives ``amain`` to completion, and closes the loop on exit.
     The signal handlers installed in ``amain`` set a shutdown event
     that ``amain`` awaits; on signal, ``amain`` enters its ``finally``
-    block to stop services and shut down the scheduler.
+    block to stop all services.
     """
     logging.basicConfig(
         level=logging.INFO,

@@ -30,6 +30,7 @@ from weather_forecast.operator.models import (  # noqa: E402
     PositionView,
 )
 from weather_forecast.operator_bot.bot import build_dispatcher  # noqa: E402
+from weather_forecast.services.registry import ServiceRegistry  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -52,9 +53,8 @@ def settings() -> Settings:
     s = get_settings()
     return s.model_copy(
         update={
-            "operator": s.operator.model_copy(
+            "operator_bot": s.operator_bot.model_copy(
                 update={
-                    "enabled": True,
                     "telegram_bot_token": "test-token",
                     "telegram_chat_id": 111,
                 }
@@ -70,29 +70,46 @@ def mock_service() -> MagicMock:
     service = MagicMock(spec=OperatorService)
 
     async def _list_open_positions() -> list[PositionView]:
+        from weather_forecast.models.position import PositionLeg
+
+        leg1 = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c1",
+            token_id="tok1",
+            direction="YES",
+            entry_price=0.50,
+            current_price=0.55,
+            cost_usdc=10.0,
+            shares=20.0,
+            opened_at="2026-07-03 12:00:00",
+            order_id="order-1",
+        )
+        leg2 = PositionLeg(
+            id=2,
+            position_id=2,
+            condition_id="c2",
+            token_id="tok2",
+            direction="NO",
+            entry_price=0.40,
+            current_price=0.45,
+            cost_usdc=20.0,
+            shares=50.0,
+            opened_at="2026-07-03 11:00:00",
+            order_id="order-1",
+        )
         return [
             PositionView(
                 id=1,
-                trade_id="t1",
-                condition_id="c1",
-                token_id="tok1",
-                side="BUY",
-                entry_price=0.50,
-                current_price=0.55,
-                size=1.0,
+                run_id="r1",
                 opened_at="2026-07-03 12:00:00",
-                market_question="Will it rain tomorrow?",
+                legs=[leg1],
             ),
             PositionView(
                 id=2,
-                trade_id="t2",
-                condition_id="c2",
-                token_id="tok2",
-                side="SELL",
-                entry_price=0.40,
-                current_price=0.45,
-                size=2.0,
+                run_id="r2",
                 opened_at="2026-07-03 11:00:00",
+                legs=[leg2],
             ),
         ]
 
@@ -119,6 +136,22 @@ def mock_service() -> MagicMock:
     service.close_position_manual = AsyncMock(side_effect=_close_position_manual)
     service.close_all_positions = AsyncMock(side_effect=_close_all_positions)
     service.close_profitable_positions = AsyncMock(side_effect=_close_profitable_positions)
+    # The positions keyboard reads the threshold via this property.
+    service.price_target_delta = 0.20
+
+    async def _compute_statistics() -> Any:
+        from weather_forecast.operator.models import StatisticsView
+
+        return StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=0.0,
+            realized_loss=0.0,
+            open_count=0,
+            closed_count=0,
+        )
+
+    service.compute_statistics = AsyncMock(side_effect=_compute_statistics)
     return service
 
 
@@ -129,7 +162,7 @@ def mock_scheduler() -> MagicMock:
     ``get_status()`` returns an empty job list by default; per-job action
     methods are no-ops. Handler tests pass this directly to handlers.
     """
-    from weather_forecast.scheduler import GlobalScheduler
+    from weather_forecast.jobs import GlobalScheduler
 
     scheduler = MagicMock(spec=GlobalScheduler)
     scheduler.get_status.return_value = []
@@ -141,9 +174,31 @@ def mock_scheduler() -> MagicMock:
 
 
 @pytest.fixture
-def dispatcher(settings: Settings, mock_service: MagicMock, mock_scheduler: MagicMock) -> Any:
+def mock_registry() -> MagicMock:
+    """MagicMock standing in for the ServiceRegistry.
+
+    ``get_status()`` returns an empty service list by default. Handler
+    tests pass this directly to handlers.
+    """
+    registry = MagicMock(spec=ServiceRegistry)
+    registry.get_status.return_value = []
+    return registry
+
+
+@pytest.fixture
+def dispatcher(
+    settings: Settings,
+    mock_service: MagicMock,
+    mock_scheduler: MagicMock,
+    mock_registry: MagicMock,
+) -> Any:
     """Function-scoped dispatcher (one per test) to avoid router double-attach."""
-    return build_dispatcher(settings, mock_service, mock_scheduler)
+    return build_dispatcher(
+        allowed_chat_id=settings.operator_bot.telegram_chat_id,
+        service=mock_service,
+        scheduler=mock_scheduler,
+        registry=mock_registry,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -154,17 +209,21 @@ def dispatcher(settings: Settings, mock_service: MagicMock, mock_scheduler: Magi
 class TestBuildDispatcher:
     """The dispatcher has the right middleware + routers wired in."""
 
-    def test_dispatcher_has_four_routers(self, dispatcher: Any) -> None:
-        """start, positions, scheduler, close routers are included in that order."""
+    def test_dispatcher_has_six_routers(self, dispatcher: Any) -> None:
+        """start, positions, statistics, scheduler, services, close routers in that order."""
         names = [r.name for r in dispatcher.sub_routers]
         assert "operator.start" in names
         assert "operator.positions" in names
+        assert "operator.statistics" in names
         assert "operator.scheduler" in names
+        assert "operator.services" in names
         assert "operator.close" in names
-        # start < positions < scheduler < close.
+        # start < positions < statistics < scheduler < services < close.
         assert names.index("operator.start") < names.index("operator.positions")
-        assert names.index("operator.positions") < names.index("operator.scheduler")
-        assert names.index("operator.scheduler") < names.index("operator.close")
+        assert names.index("operator.positions") < names.index("operator.statistics")
+        assert names.index("operator.statistics") < names.index("operator.scheduler")
+        assert names.index("operator.scheduler") < names.index("operator.services")
+        assert names.index("operator.services") < names.index("operator.close")
 
     def test_service_is_in_workflow_data(self, dispatcher: Any, mock_service: MagicMock) -> None:
         """The service is injected so handlers can receive it via param injection."""
@@ -175,6 +234,10 @@ class TestBuildDispatcher:
     ) -> None:
         """The scheduler singleton is injected for the status handlers."""
         assert dispatcher.workflow_data.get("scheduler") is mock_scheduler
+
+    def test_registry_is_in_workflow_data(self, dispatcher: Any, mock_registry: MagicMock) -> None:
+        """The service registry is injected for the services status handler."""
+        assert dispatcher.workflow_data.get("registry") is mock_registry
 
     def test_message_middleware_registered(self, dispatcher: Any) -> None:
         """The message observer has middlewares (auth + error)."""

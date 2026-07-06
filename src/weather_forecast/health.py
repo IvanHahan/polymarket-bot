@@ -225,8 +225,8 @@ def check_wallet_key() -> CheckResult:
         from weather_forecast.config import get_settings
 
         settings = get_settings()
-        key = settings.polymarket_private_key
-        dry_run = settings.dry_run
+        key = settings.clob.polymarket_private_key
+        dry_run = settings.clob.dry_run
     except Exception as exc:  # noqa: BLE001
         return CheckResult(
             name="wallet_key",

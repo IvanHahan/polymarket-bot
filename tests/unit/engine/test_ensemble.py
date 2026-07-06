@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from weather_forecast.engine.ensemble import EnsembleResult, compute_ensemble
@@ -13,14 +11,6 @@ from weather_forecast.models.forecast import EnsembleForecast, Forecast
 
 # Prevent config.py from validating on import during tests.
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
-
-
-def _mock_settings(weights: dict[str, float] | None = None, max_std: float = 2.0):
-    """Return a minimal mock settings object for testing."""
-    return SimpleNamespace(
-        models=SimpleNamespace(weights=weights or {}),
-        ensemble=SimpleNamespace(max_std=max_std),
-    )
 
 
 def _forecast(model_name: str, temps: list[float], dates: list[str]) -> Forecast:
@@ -60,7 +50,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, target_date="2026-06-01", settings=_mock_settings())
+        result = compute_ensemble(ensemble, target_date="2026-06-01")
 
         assert result.mean == pytest.approx(22.0, abs=0.001)
         assert result.std == pytest.approx(1.633, abs=0.001)
@@ -78,7 +68,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, target_date="2026-06-01", settings=_mock_settings())
+        result = compute_ensemble(ensemble, target_date="2026-06-01")
 
         # With default equal weights, mean is 25.0.
         assert result.mean == pytest.approx(25.0, abs=0.001)
@@ -94,7 +84,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, target_date="2026-06-01", settings=_mock_settings())
+        result = compute_ensemble(ensemble, target_date="2026-06-01")
 
         assert result.confidence == "high"
         assert result.std <= 2.0
@@ -110,7 +100,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, target_date="2026-06-01", settings=_mock_settings())
+        result = compute_ensemble(ensemble, target_date="2026-06-01")
 
         assert result.confidence == "low"
         assert result.std > 2.0
@@ -126,7 +116,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, target_date="2026-06-01", settings=_mock_settings())
+        result = compute_ensemble(ensemble, target_date="2026-06-01")
 
         assert result.model_count == 1
         assert result.model_names == ["ecmwf"]
@@ -143,7 +133,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, target_date="2026-06-01", settings=_mock_settings())
+        result = compute_ensemble(ensemble, target_date="2026-06-01")
 
         assert result.mean == pytest.approx(20.0, abs=0.001)
         assert result.std == 0.0
@@ -160,7 +150,7 @@ class TestComputeEnsemble:
         }
         ensemble = _ensemble(forecasts)
 
-        result = compute_ensemble(ensemble, settings=_mock_settings())
+        result = compute_ensemble(ensemble)
 
         # Should use 2026-06-05 (first date)
         assert result.mean == pytest.approx(21.0, abs=0.001)
@@ -170,6 +160,7 @@ class TestComputeEnsemble:
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
 
         from pydantic import ValidationError
+
         with pytest.raises(ValidationError, match="at least one model"):
             EnsembleForecast(
                 city="London",
@@ -189,7 +180,7 @@ class TestComputeEnsemble:
         ensemble = _ensemble(forecasts)
 
         with pytest.raises(ValueError, match="not found"):
-            compute_ensemble(ensemble, target_date="2026-06-99", settings=_mock_settings())
+            compute_ensemble(ensemble, target_date="2026-06-99")
 
     def test_ensemble_result_model(self):
         """EnsembleResult validates confidence field."""
@@ -210,3 +201,32 @@ class TestComputeEnsemble:
                 model_names=["a", "b"],
                 confidence="medium",
             )
+
+    def test_custom_model_weights(self):
+        """Explicit model_weights shift the weighted mean."""
+        dates = ["2026-06-01"]
+        forecasts = {
+            "ecmwf": _forecast("ecmwf", [20.0], dates),
+            "gfs": _forecast("gfs", [30.0], dates),
+        }
+        ensemble = _ensemble(forecasts)
+        # Strongly favour ECMWF — normalised weight 0.75 vs 0.25
+        result = compute_ensemble(
+            ensemble, target_date="2026-06-01", model_weights={"ecmwf": 3.0, "gfs": 1.0}
+        )
+        # 20 * 0.75 + 30 * 0.25 = 15 + 7.5 = 22.5
+        assert result.mean == pytest.approx(22.5, abs=0.001)
+
+    def test_custom_max_std(self):
+        """Lowering max_std flips a borderline ensemble to low confidence."""
+        dates = ["2026-06-01"]
+        forecasts = {
+            "ecmwf": _forecast("ecmwf", [20.0], dates),
+            "gfs": _forecast("gfs", [22.0], dates),
+        }
+        ensemble = _ensemble(forecasts)
+        # With default max_std=2.0, this is high. With max_std=0.5, low.
+        assert compute_ensemble(ensemble, target_date="2026-06-01").confidence == "high"
+        assert (
+            compute_ensemble(ensemble, target_date="2026-06-01", max_std=0.5).confidence == "low"
+        )

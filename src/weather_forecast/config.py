@@ -7,8 +7,13 @@ from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from weather_forecast.services.operator_bot_config import OperatorBotConfig
+from weather_forecast.services.position_monitor import PriceMonitorConfig
+from weather_forecast.services.trading_service import TradingServiceConfig
+from weather_forecast.trader.clob import ClobClientConfig
 
 # Load .env file if present (lowest priority among env sources)
 load_dotenv()
@@ -21,7 +26,6 @@ load_dotenv()
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _CONFIG_DIR = _PROJECT_ROOT / "config"
 _DEFAULT_YAML_PATH = _CONFIG_DIR / "default.yaml"
-_CITIES_YAML_PATH = _CONFIG_DIR / "cities.yaml"
 
 
 # ---------------------------------------------------------------------------
@@ -51,120 +55,31 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-class StationConfig(BaseModel):
-    """NOAA station metadata for a city."""
-
-    icao: str = Field(min_length=1)
-    name: str = Field(min_length=1)
-    id: str = Field(min_length=1)
-
-
-class CityConfig(BaseModel):
-    """Configuration for a single city."""
-
-    name: str = Field(min_length=1)
-    lat: float = Field(ge=-90.0, le=90.0)
-    lon: float = Field(ge=-180.0, le=180.0)
-    station: StationConfig
-    active: bool
-
-
-class TradingConfig(BaseModel):
-    """Trading parameter sub-config."""
-
-    min_edge: float = Field(ge=0.0, le=1.0, default=0.08)
-    kelly_fraction: float = Field(ge=0.0, le=1.0, default=0.25)
-    max_position_size: float = Field(gt=0.0, default=5.0)
-    max_daily_exposure: float = Field(gt=0.0, default=50.0)
-    min_liquidity: float = Field(gt=0.0, default=500.0)
-
-
 class ScheduleConfig(BaseModel):
     """Schedule parameter sub-config."""
 
-    model_update_hours: list[int] = Field(default_factory=lambda: [0, 6, 12, 18])
+    frequency_hours: int = Field(ge=1, le=24, default=1)
     pipeline_delay_minutes: int = Field(ge=0, default=15)
-
-    @field_validator("model_update_hours", mode="after")
-    @classmethod
-    def _validate_hours(cls, v: list[int]) -> list[int]:
-        for h in v:
-            if not 0 <= h <= 23:
-                raise ValueError(f"Hour {h} is out of range 0-23")
-        return v
-
-
-class ModelsConfig(BaseModel):
-    """Forecast model weights sub-config."""
-
-    weights: dict[str, float] = Field(default_factory=dict)
-
-    @field_validator("weights", mode="after")
-    @classmethod
-    def _validate_weights(cls, v: dict[str, float]) -> dict[str, float]:
-        if not v:
-            return v
-        total = sum(v.values())
-        if not (0.99 <= total <= 1.01):
-            raise ValueError(f"Model weights must sum to ~1.0, got {total}")
-        for w in v.values():
-            if w < 0:
-                raise ValueError("Model weights must be non-negative")
-        return v
-
-
-class EnsembleConfig(BaseModel):
-    """Ensemble parameter sub-config."""
-
-    max_std: float = Field(gt=0.0, default=2.0)
-
-
-class OrdersConfig(BaseModel):
-    """Order configuration sub-config."""
-
-    default_type: str = Field(min_length=1, default="GTC")
-    types_allowed: list[str] = Field(default_factory=list)
-
-
-class MicroBetsConfig(BaseModel):
-    """Micro-bet rules sub-config."""
-
-    enabled: bool = False
-    buy_yes_max_price: float = Field(ge=0.0, le=1.0, default=0.15)
-    buy_no_min_price: float = Field(ge=0.0, le=1.0, default=0.45)
-    max_size: float = Field(gt=0.0, default=3.0)
-
-
-class ExitConfig(BaseModel):
-    """Exit rules sub-config."""
-
-    price_target_delta: float = Field(ge=0.0, le=1.0, default=0.20)
-    hold_to_resolution: bool = True
 
 
 class OperatorConfig(BaseModel):
     """Operator interface configuration (Telegram bot, T-043).
 
-    The bot is off by default. To enable it, set ``OPERATOR__ENABLED=true``
-    in the environment (or ``.env``) **and** provide both the bot token
-    and at least one allowed chat id — the entry-point script raises a
-    clear error if any of these is missing when ``enabled`` is true.
+    The bot is always enabled when the process is running; to disable
+    it, simply don't deploy the process.
 
     Env vars (highest priority; ``__`` is the pydantic-settings nested
     delimiter and matches the project's existing convention — see
     ``TRADING__MIN_EDGE`` etc.):
 
-        OPERATOR__ENABLED                — "true" to enable the operator-bot
         OPERATOR__TELEGRAM_BOT_TOKEN     — bot token from @BotFather
         OPERATOR__TELEGRAM_CHAT_ID         — single Telegram chat ID permitted
                                             to use the bot (e.g. ``"123"``)
 
-    YAML (``config/default.yaml``) defaults to ``enabled: false``; the
-    bot token and chat ids are never defaulted (they must be set
+    The bot token and chat id are never defaulted (they must be set
     explicitly in the environment or a private YAML override).
     """
 
-    enabled: bool = False
     telegram_bot_token: str | None = None
     telegram_chat_id: int | None = None
 
@@ -191,15 +106,12 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Polymarket
-    polymarket_private_key: str | None = Field(default=None)
-    polygon_rpc_url: str = Field(default="https://polygon-rpc.com")
-
-    # Trading
-    trading: TradingConfig = Field(default_factory=TradingConfig)
-
-    # Mode
-    dry_run: bool = True
+    # CLOB client configuration. The dedicated config for
+    # :class:`ClobClientWrapper`; ``Settings`` does not duplicate
+    # any of its fields. Override via the ``clob:`` section of
+    # ``config/default.yaml`` or via the standard env vars
+    # (POLYMARKET_PRIVATE_KEY, POLYGON_RPC_URL, DRY_RUN, ...).
+    clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
     # Database
     database_url: str = Field(default="sqlite:///data/trades.db")
@@ -211,23 +123,10 @@ class Settings(BaseSettings):
     # Schedule
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
 
-    # Models
-    models: ModelsConfig = Field(default_factory=ModelsConfig)
-
-    # Ensemble
-    ensemble: EnsembleConfig = Field(default_factory=EnsembleConfig)
-
-    # Orders
-    orders: OrdersConfig = Field(default_factory=OrdersConfig)
-
-    # Micro bets
-    micro_bets: MicroBetsConfig = Field(default_factory=MicroBetsConfig)
-
-    # Exit
-    exit_: ExitConfig = Field(default_factory=ExitConfig, alias="exit")
-
     # Operator interface (Telegram bot, T-043; see ADR-006)
-    operator: OperatorConfig = Field(default_factory=OperatorConfig)
+    operator_bot: OperatorBotConfig = Field(default_factory=OperatorBotConfig)
+    trading: TradingServiceConfig = Field(default_factory=TradingServiceConfig)
+    position_monitor: PriceMonitorConfig = Field(default_factory=PriceMonitorConfig)
 
     @classmethod
     def settings_customise_sources(
@@ -271,17 +170,6 @@ class _YamlConfigSource:
 
 
 # ---------------------------------------------------------------------------
-# Cities config
-# ---------------------------------------------------------------------------
-
-
-class CitiesConfig(BaseModel):
-    """Container for all city configurations."""
-
-    cities: dict[str, CityConfig]
-
-
-# ---------------------------------------------------------------------------
 # Singleton accessors
 # ---------------------------------------------------------------------------
 
@@ -302,31 +190,14 @@ def get_settings() -> Settings:
     return Settings()
 
 
-@lru_cache(maxsize=1)
-def get_cities() -> dict[str, CityConfig]:
-    """Return the cached city configurations.
-
-    City configs are loaded from config/cities.yaml once and cached.
-
-    Returns:
-        Mapping of city_key -> CityConfig.
-
-    Raises:
-        FileNotFoundError: If config/cities.yaml does not exist.
-        pydantic.ValidationError: If city data is invalid.
-    """
-    raw = _load_yaml(_CITIES_YAML_PATH)
-    cfg = CitiesConfig.model_validate(raw)
-    return cfg.cities
-
-
 # ---------------------------------------------------------------------------
 # Fail-fast validation on import
 # ---------------------------------------------------------------------------
 
-# Validate settings and cities immediately on module import so that
-# configuration errors surface at startup rather than mid-pipeline.
-# We guard this so tests can patch environment variables before import.
+# Validate settings immediately on module import so that configuration
+# errors surface at startup rather than mid-pipeline. We guard this so
+# tests can patch environment variables before import. City validation
+# lives in :mod:`weather_forecast.jobs.bias_recalculation` (the city
+# registry) and runs lazily on first lookup.
 if os.environ.get("_WEATHER_BOT_SKIP_IMPORT_VALIDATION") != "1":
     _settings = get_settings()
-    _cities = get_cities()

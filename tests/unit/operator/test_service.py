@@ -23,12 +23,13 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.config import Settings, get_settings
 from weather_forecast.db import async_connection
 from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
+from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.models.trade import OrderResult
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
-    PositionView,
+    StatisticsView,
 )
 
 # ---------------------------------------------------------------------------
@@ -48,7 +49,7 @@ def mock_clob() -> MagicMock:
     """MagicMock standing in for ClobClientWrapper."""
     clob = MagicMock()
     clob.get_midpoint_price.return_value = 0.50
-    clob.place_limit_order.return_value = OrderResult(
+    clob.place_market_order.return_value = OrderResult(
         order_id="",
         status="dry_run",
         filled_amount=0.0,
@@ -73,142 +74,230 @@ async def _seed_open_position(
     conn: Any,
     *,
     position_id: int = 1,
-    trade_id: str = "t1",
+    leg_id: int | None = None,
     run_id: str | None = None,
     condition_id: str = "c1",
     token_id: str = "tok1",
-    side: str = "BUY",
+    direction: str = "YES",
     entry_price: float = 0.50,
     current_price: float | None = None,
-    size: float = 1.0,
-    market_question: str | None = None,
+    exit_price: float | None = None,
+    cost_usdc: float = 1.0,
+    shares: float = 1.0,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
 ) -> None:
-    """Insert a run + trade + position (and optional market) for testing.
+    """Insert a position + leg for testing.
 
-    ``run_id`` defaults to ``"r{position_id}"`` so multiple seeds in the
-    same DB don't collide on the runs primary key.
+    T-059: the trade concept is gone; the position row is the
+    aggregate, the leg row is the atomic exposure.
+
+    T-060a: no ``runs`` or ``markets`` table to seed. ``run_id`` is a
+    free-form string; default ``"r{position_id}"`` keeps multiple
+    seeds in the same DB unique.
     """
+    if leg_id is None:
+        leg_id = position_id  # default: vary by position to avoid UNIQUE conflicts
     if run_id is None:
         run_id = f"r{position_id}"
     await (
-        await conn.execute("INSERT INTO runs (id, status) VALUES (?, 'completed')", (run_id,))
-    ).close()
-    await (
         await conn.execute(
             """
-        INSERT INTO trades
-            (id, run_id, condition_id, token_id, side, price, size, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'filled')
-        """,
-            (trade_id, run_id, condition_id, token_id, side, entry_price, size),
+            INSERT INTO positions
+                (id, run_id, status, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'open', 0.20, 0.20)
+            """,
+            (position_id, run_id),
         )
     ).close()
     if current_price is None:
         await (
             await conn.execute(
                 """
-            INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, 'open')
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, cost_usdc, shares, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
             """,
-                (position_id, trade_id, condition_id, token_id, entry_price, size),
+                (
+                    leg_id,
+                    position_id,
+                    condition_id,
+                    token_id,
+                    direction,
+                    entry_price,
+                    cost_usdc,
+                    shares,
+                    fee_rate,
+                    fees_paid,
+                ),
             )
         ).close()
     else:
         await (
             await conn.execute(
                 """
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, current_price, cost_usdc, shares, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
+            """,
+                (
+                    leg_id,
+                    position_id,
+                    condition_id,
+                    token_id,
+                    direction,
+                    entry_price,
+                    current_price,
+                    cost_usdc,
+                    shares,
+                    fee_rate,
+                    fees_paid,
+                ),
+            )
+        ).close()
+
+
+async def _seed_closed_position(
+    conn: Any,
+    *,
+    position_id: int = 1,
+    leg_id: int = 1,
+    run_id: str | None = None,
+    condition_id: str = "c1",
+    token_id: str = "tok1",
+    direction: str = "YES",
+    entry_price: float = 0.50,
+    exit_price: float = 0.55,
+    cost_usdc: float = 1.0,
+    shares: float = 1.0,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
+) -> None:
+    """Insert a closed position + closed leg (T-059 / T-060a).
+
+    T-060a: no ``runs`` table to seed. ``run_id`` is a free-form string.
+    """
+    if run_id is None:
+        run_id = f"r{position_id}"
+    await (
+        await conn.execute(
+            """
             INSERT INTO positions
-                (id, trade_id, condition_id, token_id, entry_price, current_price, size, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'open')
+                (id, run_id, status, opened_at, closed_at, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'closed', '2026-07-03 00:00:00', '2026-07-03 12:00:00', 0.20, 0.20)
             """,
-                (position_id, trade_id, condition_id, token_id, entry_price, current_price, size),
-            )
-        ).close()
-    if market_question is not None:
-        await (
-            await conn.execute(
-                """
-            INSERT INTO markets (condition_id, question, city, bucket_temp, token_ids_json)
-            VALUES (?, ?, 'London', 22.0, '[]')
+            (position_id, run_id),
+        )
+    ).close()
+    await (
+        await conn.execute(
+            """
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, exit_price, cost_usdc, shares, status, fee_rate, fees_paid,
+                 opened_at, closed_at, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
+                    '2026-07-03 00:00:00', '2026-07-03 12:00:00', 'order-1')
             """,
-                (condition_id, market_question),
-            )
-        ).close()
+            (
+                leg_id,
+                position_id,
+                condition_id,
+                token_id,
+                direction,
+                entry_price,
+                exit_price,
+                cost_usdc,
+                shares,
+                fee_rate,
+                fees_paid,
+            ),
+        )
+    ).close()
 
 
 # ---------------------------------------------------------------------------
-# PositionView.is_profitable
+# Position.is_leg_profitable
 # ---------------------------------------------------------------------------
 
 
-class TestIsProfitable:
-    """PositionView.is_profitable is the threshold-driven filter."""
+class TestIsLegProfitable:
+    """Position.is_leg_profitable is the threshold-driven filter (per leg)."""
 
-    def test_buy_profitable_when_current_above_entry_plus_threshold(self) -> None:
-        v = PositionView(
+    def test_yes_leg_profitable_when_current_above_entry_plus_threshold(self) -> None:
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.60,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
-        assert v.is_profitable(0.05) is True
-        assert v.is_profitable(0.10) is True
-        assert v.is_profitable(0.20) is False  # 0.60 < 0.50 + 0.20
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg, 0.05) is True
+        assert p.is_leg_profitable(leg, 0.10) is True
+        assert p.is_leg_profitable(leg, 0.20) is False  # 0.60 < 0.50 + 0.20
 
-    def test_sell_profitable_when_current_below_entry_minus_threshold(self) -> None:
-        v = PositionView(
+    def test_no_leg_profitable_when_current_below_entry_minus_threshold(self) -> None:
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
             current_price=0.40,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
-        assert v.is_profitable(0.05) is True
-        assert v.is_profitable(0.10) is True
-        assert v.is_profitable(0.20) is False  # 0.40 > 0.50 - 0.20
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg, 0.05) is True
+        assert p.is_leg_profitable(leg, 0.10) is True
+        assert p.is_leg_profitable(leg, 0.20) is False  # 0.40 > 0.50 - 0.20
 
     def test_no_current_price_never_profitable(self) -> None:
-        v = PositionView(
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=None,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
-        assert v.is_profitable(0.0) is False
-        assert v.is_profitable(0.50) is False
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg, 0.0) is False
+        assert p.is_leg_profitable(leg, 0.50) is False
 
     def test_exact_threshold_does_count(self) -> None:
         """``>=`` boundary: current == entry + threshold IS profitable."""
-        v = PositionView(
+        leg = PositionLeg(
             id=1,
-            trade_id="t",
+            position_id=1,
             condition_id="c",
             token_id="tok",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.55,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
         # current 0.55, entry 0.50, threshold 0.05 -> 0.55 >= 0.55 -> True
-        assert v.is_profitable(0.05) is True
+        assert p.is_leg_profitable(leg, 0.05) is True
         # current 0.55, entry 0.50, threshold 0.06 -> 0.55 < 0.56 -> False
-        assert v.is_profitable(0.06) is False
+        assert p.is_leg_profitable(leg, 0.06) is False
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +336,47 @@ class TestCloseResults:
         assert results.all_succeeded is False  # explicitly False for empty
 
 
+class TestStatisticsView:
+    """StatisticsView sign convention and additive checks."""
+
+    def test_realized_pnl_sums_profit_and_loss(self) -> None:
+        v = StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=10.0,
+            realized_loss=-3.0,
+            open_count=0,
+            closed_count=2,
+        )
+        assert v.realized_pnl == pytest.approx(7.0)
+
+    def test_realized_pnl_zero_when_empty(self) -> None:
+        v = StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=0.0,
+            realized_loss=0.0,
+            open_count=0,
+            closed_count=0,
+        )
+        assert v.realized_pnl == 0.0
+
+    def test_frozen(self) -> None:
+        """Pydantic model is frozen; mutation is rejected."""
+        from pydantic import ValidationError
+
+        v = StatisticsView(
+            pnl=0.0,
+            unrealized_pnl=0.0,
+            realized_profit=0.0,
+            realized_loss=0.0,
+            open_count=0,
+            closed_count=0,
+        )
+        with pytest.raises(ValidationError):
+            v.pnl = 1.0  # type: ignore[misc]
+
+
 # ---------------------------------------------------------------------------
 # Service-level "not found" / "no write" paths
 # ---------------------------------------------------------------------------
@@ -255,23 +385,17 @@ class TestCloseResults:
 class TestServiceNotFoundPaths:
     """Early-return paths: no DB row means no CLOB call, no DB write."""
 
-    async def test_close_unknown_position_returns_failure(
-        self, settings: Settings, mock_clob: MagicMock
-    ) -> None:
+    async def test_close_unknown_position_returns_failure(self, mock_clob: MagicMock) -> None:
         """A non-existent position id returns a failure result (not an exception)."""
-        s = settings.model_copy(update={"database_url": "sqlite:///:memory:"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         result = await service.close_position_manual(9999)
         assert result.success is False
         assert "not found" in (result.error_message or "").lower()
         # CLOB must NOT be called when the position doesn't exist.
-        assert mock_clob.place_limit_order.call_count == 0
+        assert mock_clob.place_market_order.call_count == 0
 
-    async def test_list_open_on_empty_db_returns_empty(
-        self, settings: Settings, mock_clob: MagicMock
-    ) -> None:
-        s = settings.model_copy(update={"database_url": "sqlite:///:memory:"})
-        service = OperatorService(settings=s, clob=mock_clob)
+    async def test_list_open_on_empty_db_returns_empty(self, mock_clob: MagicMock) -> None:
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         assert await service.list_open_positions() == []
 
 
@@ -309,7 +433,6 @@ class TestCloseWithSharedDb:
 
     async def test_dry_run_close_marks_position_closed(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -326,8 +449,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         result = await service.close_position_manual(1)
         assert result.success is True
@@ -336,35 +458,38 @@ class TestCloseWithSharedDb:
 
         verify = await async_connection.get_async_connection(temp_db)
         try:
-            rows = await (
-                await verify.execute("SELECT status, current_price FROM positions WHERE id = 1")
+            pos_rows = await (
+                await verify.execute("SELECT status FROM positions WHERE id = 1")
             ).fetchall()
-            assert rows[0]["status"] == "closed"
-            assert rows[0]["current_price"] == 0.50
+            assert pos_rows[0]["status"] == "closed"
+            leg_rows = await (
+                await verify.execute("SELECT exit_price FROM position_legs WHERE position_id = 1")
+            ).fetchall()
+            assert leg_rows[0]["exit_price"] == 0.50
         finally:
             await verify.close()
 
-        call = mock_clob.place_limit_order.call_args
-        # Service calls place_limit_order positionally: (token_id, price, size, side).
+        call = mock_clob.place_market_order.call_args
+        # Service calls place_market_order as (token_id, amount, side, *, price=...)
         assert call.args[0] == "tok1"
-        assert call.args[1] == 0.50
-        assert call.args[2] == 1.0
-        assert call.args[3] == "BUY_NO"
+        assert call.args[1] == 1.0  # amount = leg.size (shares)
+        assert call.args[2] == "SELL"  # close = sell held shares
+        assert call.kwargs["price"] == 0.50
 
     async def test_order_failure_leaves_position_open(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
     ) -> None:
         """If the CLOB order fails, the position stays open."""
-        mock_clob.place_limit_order.return_value = OrderResult(
+        mock_clob.place_market_order.return_value = OrderResult(
             order_id="ord-123",
             status="failed",
             filled_amount=0.0,
             price=0.50,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
         )
         seed = await async_connection.get_async_connection(temp_db)
         await _seed_open_position(seed, position_id=2, current_price=0.50)
@@ -377,8 +502,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         result = await service.close_position_manual(2)
         assert result.success is False
@@ -396,7 +520,6 @@ class TestCloseWithSharedDb:
 
     async def test_midpoint_out_of_bounds_uses_cached_price(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -414,18 +537,17 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         result = await service.close_position_manual(3)
         assert result.success is True
-        call = mock_clob.place_limit_order.call_args
-        # (token_id, price, size, side) — price should be the cached 0.65.
-        assert call.args[1] == 0.65
+        call = mock_clob.place_market_order.call_args
+        # (token_id, amount, side, *, price=...) — price should be the cached 0.65.
+        assert call.args[1] == 1.0  # amount = leg.size
+        assert call.kwargs["price"] == 0.65
 
     async def test_close_all_continues_on_failure(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
@@ -436,16 +558,14 @@ class TestCloseWithSharedDb:
         await _seed_open_position(
             seed,
             position_id=11,
-            trade_id="t11",
             token_id="tok11",
-            current_price=0.50,
+            exit_price=0.50,
         )
         await _seed_open_position(
             seed,
             position_id=12,
-            trade_id="t12",
             token_id="tok12",
-            current_price=0.50,
+            exit_price=0.50,
         )
         await seed.close()
 
@@ -457,22 +577,21 @@ class TestCloseWithSharedDb:
             _make_patched_get_async_connection(temp_db, ac),
         )
 
-        def _side_effect(*args: Any, **kwargs: Any) -> OrderResult:
-            # place_limit_order is called positionally: (token_id, price, size, side)
-            if args and args[0] == "tok11":
+        def _side_effect(token_id: str, amount: float, side: str, **kwargs: Any) -> OrderResult:
+            # place_market_order is called as (token_id, amount, side, *, price=...)
+            if token_id == "tok11":
                 raise ConnectionError("CLOB temporary failure")
             return OrderResult(
                 order_id="",
                 status="dry_run",
                 filled_amount=0.0,
-                price=(args[1] if len(args) > 1 else 0.50),
-                size=(args[2] if len(args) > 2 else 1.0),
+                price=kwargs.get("price", 0.50),
+                size=amount,
             )
 
-        mock_clob.place_limit_order.side_effect = _side_effect
+        mock_clob.place_market_order.side_effect = _side_effect
 
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         batch = await service.close_all_positions()
         assert batch.total == 3
@@ -491,33 +610,34 @@ class TestCloseWithSharedDb:
 
     async def test_close_profitable_filters_by_threshold(
         self,
-        settings: Settings,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
     ) -> None:
         """close_profitable only closes positions meeting the threshold."""
         seed = await async_connection.get_async_connection(temp_db)
+        # position 20: YES, current 0.80 (above threshold +0.20) -> profitable
         await _seed_open_position(
             seed,
             position_id=20,
             current_price=0.80,
             entry_price=0.50,
         )
+        # position 21: YES, current 0.55 (below threshold) -> not profitable
         await _seed_open_position(
             seed,
             position_id=21,
-            trade_id="t21",
             token_id="tok21",
             current_price=0.55,
             entry_price=0.50,
         )
+        # position 22: NO, current 0.29 (below threshold of 0.30) -> profitable
         await _seed_open_position(
             seed,
             position_id=22,
-            trade_id="t22",
             token_id="tok22",
-            current_price=0.71,
+            direction="NO",
+            current_price=0.29,
             entry_price=0.50,
         )
         await seed.close()
@@ -529,8 +649,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        s = settings.model_copy(update={"database_url": f"sqlite:///{temp_db}"})
-        service = OperatorService(settings=s, clob=mock_clob)
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
 
         batch = await service.close_profitable_positions()
         # Only 20 and 22 are profitable (default threshold 0.20).
@@ -547,3 +666,522 @@ class TestCloseWithSharedDb:
                 assert rows[0]["status"] == expected, f"position {pid} expected {expected}"
         finally:
             await verify.close()
+
+
+# ---------------------------------------------------------------------------
+# compute_statistics
+# ---------------------------------------------------------------------------
+
+
+async def _seed_closed_position(
+    conn: Any,
+    *,
+    position_id: int,
+    leg_id: int | None = None,
+    run_id: str | None = None,
+    condition_id: str = "c1",
+    token_id: str = "tok1",
+    direction: str = "YES",
+    entry_price: float,
+    exit_price: float,
+    cost_usdc: float = 1.0,
+    shares: float = 1.0,
+    fee_rate: float | None = None,
+    fees_paid: float = 0.0,
+) -> None:
+    """Seed a closed position + closed leg (T-059 / T-060a).
+
+    T-060a: no ``runs`` table to seed; ``run_id`` is a free-form string.
+    """
+    if leg_id is None:
+        leg_id = position_id
+    if run_id is None:
+        run_id = f"r{position_id}"
+    await (
+        await conn.execute(
+            """
+            INSERT INTO positions
+                (id, run_id, status, opened_at, closed_at, target_delta, stop_loss_delta)
+            VALUES (?, ?, 'closed',
+                    '2026-07-01 12:00:00', '2026-07-02 12:00:00',
+                    0.20, 0.20)
+            """,
+            (position_id, run_id),
+        )
+    ).close()
+    await (
+        await conn.execute(
+            """
+            INSERT INTO position_legs
+                (id, position_id, condition_id, token_id, direction,
+                 entry_price, exit_price, cost_usdc, shares, status, fee_rate, fees_paid,
+                 opened_at, closed_at, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
+                    '2026-07-01 12:00:00', '2026-07-02 12:00:00', 'order-1')
+            """,
+            (
+                leg_id,
+                position_id,
+                condition_id,
+                token_id,
+                direction,
+                entry_price,
+                exit_price,
+                cost_usdc,
+                shares,
+                fee_rate,
+                fees_paid,
+            ),
+        )
+    ).close()
+
+
+class TestComputeStatistics:
+    """OperatorService.compute_statistics aggregates P&L across open + closed positions."""
+
+    async def test_empty_db_returns_zero_view(self, mock_clob: MagicMock) -> None:
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.pnl == 0.0
+        assert view.unrealized_pnl == 0.0
+        assert view.realized_profit == 0.0
+        assert view.realized_loss == 0.0
+        assert view.open_count == 0
+        assert view.closed_count == 0
+
+    async def test_open_buy_in_profit_adds_to_unrealized(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # YES cost 2.0, entry 0.50, current 0.70 -> profit = 2.0 * (0.70/0.50 - 1) = 0.80
+        await _seed_open_position(
+            seed, position_id=1, current_price=0.70, entry_price=0.50, cost_usdc=2.0
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == pytest.approx(0.80)
+        assert view.pnl == pytest.approx(0.80)
+        assert view.open_count == 1
+        assert view.closed_count == 0
+
+    async def test_open_sell_in_profit_adds_to_unrealized(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # NO cost 1.0, entry 0.50, current 0.30 -> profit = 1.0 * (1 - 0.30/0.50) = 0.40
+        await _seed_open_position(
+            seed,
+            position_id=2,
+            token_id="tok2",
+            direction="NO",
+            current_price=0.30,
+            entry_price=0.50,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == pytest.approx(0.40)
+        assert view.pnl == pytest.approx(0.40)
+
+    async def test_open_position_without_current_price_excluded(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """A position with exit_price=NULL doesn't contribute to unrealized P&L."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        await _seed_open_position(seed, position_id=3, current_price=None, entry_price=0.50)
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == 0.0
+        assert view.open_count == 1  # still counted
+
+    async def test_closed_buy_profit_goes_to_realized_profit(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # BUY cost 2.0, entry 0.50, exit 0.80 -> profit = 2.0 * (0.80/0.50 - 1) = 1.20
+        await _seed_closed_position(
+            seed,
+            position_id=10,
+            run_id="r10",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.80,
+            cost_usdc=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_profit == pytest.approx(1.20)
+        assert view.realized_loss == 0.0
+        assert view.pnl == pytest.approx(1.20)
+        assert view.closed_count == 1
+
+    async def test_closed_buy_loss_goes_to_realized_loss_negative(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # BUY cost 2.0, entry 0.50, exit 0.30 -> loss = 2.0 * (0.30/0.50 - 1) = -0.80
+        await _seed_closed_position(
+            seed,
+            position_id=11,
+            run_id="r11",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.30,
+            cost_usdc=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_profit == 0.0
+        assert view.realized_loss == pytest.approx(-0.80)
+        assert view.pnl == pytest.approx(-0.80)
+
+    async def test_closed_sell_profit_uses_inverse_formula(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # SELL cost 1.0, entry 0.50, exit 0.20 -> profit = 1.0 * (1 - 0.20/0.50) = 0.60
+        await _seed_closed_position(
+            seed,
+            position_id=12,
+            run_id="r12",
+            direction="NO",
+            entry_price=0.50,
+            exit_price=0.20,
+            cost_usdc=1.0,
+            shares=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_profit == pytest.approx(0.60)
+        assert view.realized_loss == 0.0
+
+    async def test_pnl_equals_sum_of_components(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """The headline PnL is unrealized + realized_profit + realized_loss."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # One open winner, one closed winner, one closed loser.
+        await _seed_open_position(seed, position_id=1, current_price=0.80, entry_price=0.50)
+        await _seed_closed_position(
+            seed,
+            position_id=2,
+            run_id="r2",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.70,
+            cost_usdc=2.0,
+        )
+        await _seed_closed_position(
+            seed,
+            position_id=3,
+            run_id="r3",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.40,
+            cost_usdc=1.0,
+            shares=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        # unrealized = 1.0 * (0.80/0.50 - 1) = 0.60
+        # realized_profit = 2.0 * (0.70/0.50 - 1) = 0.80
+        # realized_loss = 1.0 * (0.40/0.50 - 1) = -0.20
+        assert view.unrealized_pnl == pytest.approx(0.60)
+        assert view.realized_profit == pytest.approx(0.80)
+        assert view.realized_loss == pytest.approx(-0.20)
+        assert view.pnl == pytest.approx(1.20)
+        assert view.pnl == pytest.approx(
+            view.unrealized_pnl + view.realized_profit + view.realized_loss
+        )
+
+    async def test_realized_pnl_property_sums_profit_and_loss(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        await _seed_closed_position(
+            seed,
+            position_id=1,
+            run_id="r1",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.70,
+            cost_usdc=1.0,
+            shares=2.0,
+        )
+        await _seed_closed_position(
+            seed,
+            position_id=2,
+            run_id="r2",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.30,
+            cost_usdc=1.0,
+            shares=2.0,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.realized_pnl == pytest.approx(0.0)
+        assert view.realized_pnl == pytest.approx(view.realized_profit + view.realized_loss)
+
+
+# ---------------------------------------------------------------------------
+# compute_statistics with fees
+# ---------------------------------------------------------------------------
+
+
+class TestComputeStatisticsFees:
+    """Fees are stored on the position row and subtracted from per-position PnL."""
+
+    async def test_open_position_fees_subtract_from_unrealized(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """An open position's open-leg fee lives on ``positions.fees_paid`` and
+        is subtracted from the per-position mark-to-market PnL in
+        :meth:`_row_pnl`. The headline PnL is therefore net of fees.
+        """
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # unrealized (gross) = 2.0 * (0.60/0.50 - 1) = 0.40
+        # open fee = 2 * 0.05 * 0.5 * 0.5 = 0.025
+        # unrealized (net) = 0.40 - 0.025 = 0.375
+        await _seed_open_position(
+            seed,
+            position_id=1,
+            current_price=0.60,
+            entry_price=0.50,
+            cost_usdc=2.0,
+            fee_rate=0.05,
+            fees_paid=0.025,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.unrealized_pnl == pytest.approx(0.375)
+        assert view.fees_paid == pytest.approx(0.025)
+        assert view.pnl == pytest.approx(0.375)
+
+    async def test_closed_position_fees_are_cumulative(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """A closed position's ``fees_paid`` is the cumulative open-leg + close-leg."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # realized (gross) = 1.0 * (0.80/0.50 - 1) = 0.60
+        # total fee = 0.0125 + 0.008 = 0.0205
+        # realized (net) = 0.60 - 0.0205 = 0.5795
+        await _seed_closed_position(
+            seed,
+            position_id=1,
+            run_id="r1",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.80,
+            cost_usdc=1.0,
+            shares=2.0,
+            fee_rate=0.05,
+            fees_paid=0.0205,
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.fees_paid == pytest.approx(0.0205)
+        assert view.realized_profit == pytest.approx(0.5795)
+        assert view.pnl == pytest.approx(0.5795)
+
+    async def test_pre_fee_trading_contributes_zero_to_fees_paid(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """A position with no fee data (default ``fees_paid=0``) is treated as gross."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        await _seed_closed_position(
+            seed,
+            position_id=1,
+            run_id="r1",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.70,
+            cost_usdc=1.0,
+            shares=2.0,
+            # fee_rate / fees_paid default to None / 0
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.fees_paid == 0.0
+        # PnL is gross (no fees recorded pre-fee-tracking)
+        assert view.realized_profit == pytest.approx(0.40)
+
+    async def test_additive_check_with_fees(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        """``pnl`` = sum of per-position net P&L components (already net of fees)."""
+        temp_db = str(tmp_path / "stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        # Open: BUY 0.50 -> 0.80, cost 1.0, fees 0.0125 -> net 0.60-0.0125 = 0.5875
+        await _seed_open_position(
+            seed,
+            position_id=1,
+            current_price=0.80,
+            entry_price=0.50,
+            cost_usdc=1.0,
+            shares=2.0,
+            fee_rate=0.05,
+            fees_paid=0.0125,
+        )
+        # Closed winner: BUY 0.50 -> 0.70, cost 2.0, total fees 0.046 -> net 0.80-0.046 = 0.754
+        await _seed_closed_position(
+            seed,
+            position_id=2,
+            run_id="r2",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.70,
+            cost_usdc=2.0,
+            fee_rate=0.05,
+            fees_paid=0.046,  # 0.025 open + 0.021 close
+        )
+        # Closed loser: BUY 0.50 -> 0.30, cost 1.0, total fees 0.023 -> net -0.40-0.023 = -0.423
+        await _seed_closed_position(
+            seed,
+            position_id=3,
+            run_id="r3",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.30,
+            cost_usdc=1.0,
+            shares=2.0,
+            fee_rate=0.05,
+            fees_paid=0.023,  # 0.0125 open + 0.0105 close
+        )
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        # Per-position P&L (already net of fees via _row_pnl)
+        assert view.unrealized_pnl == pytest.approx(0.5875)
+        assert view.realized_profit == pytest.approx(0.754)
+        assert view.realized_loss == pytest.approx(-0.423)
+        # Total fees across the three positions
+        assert view.fees_paid == pytest.approx(0.0125 + 0.046 + 0.023)
+        # PnL is the sum of the (already net) components — no
+        # double-counting of fees.
+        assert view.pnl == pytest.approx(
+            view.unrealized_pnl + view.realized_profit + view.realized_loss
+        )
+
+    async def test_zero_fees_paid_field_default(self, mock_clob: MagicMock) -> None:
+        """An empty DB returns ``fees_paid=0.0`` (the field default)."""
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        view = await service.compute_statistics()
+        assert view.fees_paid == 0.0

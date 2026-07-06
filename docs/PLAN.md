@@ -290,25 +290,27 @@ api_creds = client.create_or_derive_api_creds()
 ### 3.5 Placing Orders
 
 ```python
+from py_clob_client.clob_types import MarketOrderArgs, OrderType
 from py_clob_client.order_builder.constants import BUY
 
-def place_limit_order(client, token_id: str, price: float, size: float):
+def place_market_order(client, token_id: str, amount: float, side: str):
     """
-    All Polymarket orders are limit orders.
-    For market-like execution: set price slightly above best ask.
+    Uses FOK (Fill-Or-Kill) market orders — fill immediately or cancel.
+    amount: USDC for BUY, shares for SELL.
     """
-    order = client.create_order(
+    mkt = MarketOrderArgs(
         token_id=token_id,
-        price=price,       # e.g. 0.18 for 18 cents
-        size=size,         # number of shares
-        side=BUY,
-        order_type="GTC"   # Good Till Cancelled
+        amount=amount,
+        side=side,
+        price=0,  # auto-calculate from order book
+        order_type=OrderType.FOK,
     )
-    resp = client.post_order(order)
+    signed = client.create_market_order(mkt)
+    resp = client.post_order(signed, orderType=OrderType.FOK)
     return resp
 ```
 
-Available order types: `GTC` (Good Till Cancelled), `GTD` (Good Till Date), `FOK` (Fill Or Kill), `IOC` (Immediate Or Cancel).
+Available order types: `FOK` (Fill Or Kill — default), `FAK` (Fill And Kill), `GTC` (Good Till Cancelled), `GTD` (Good Till Date), `IOC` (Immediate Or Cancel).
 
 ---
 
@@ -388,7 +390,7 @@ Every 6h after model update:
   5. Calculate edge per bucket
   6. Filter: edge > 8%, liquidity > $500 in order book
   7. Size position (Kelly)
-  8. Submit limit order via CLOB API
+   8. Submit market order (FOK) via CLOB API
   9. Log trade to database
   10. Monitor open positions via WebSocket
   11. Exit if price target hit (don't always hold to resolution)

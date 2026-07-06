@@ -1,40 +1,73 @@
 # handoff.md
 
-> Methodology §4 — exactly 6 sections, in order, no additions. Status lives in
+> Methodology §4 — exactly 8 sections, in order, no additions. Status lives in
 > `docs/tracker.md`; decisions live in ADRs / `docs/design.md` / module docstrings.
 
 ## Context Snapshot
-- Direction this session: ship the **Service abstraction** (T-047) as a peer of the `Job`/`GlobalScheduler` package, then wire the **Telegram operator bot** through it (T-048) so `main.py` uses a single supervisor pattern for both jobs and services.
-- Branch `feature/global-scheduler`. **T-047 ✅ + T-048 ✅ complete and uncommitted**, pending operator sign-off. **Both tasks were revised mid-session** to a fully-async shape (see "Changes Since Last Session" below): the base class owns the `asyncio.Task`, the registry's lifecycle methods are `async`, and `main.py` waits on a shutdown event instead of gathering loop-owner coroutines.
-- ADR-008 authored (`Service` ABC + `ServiceRegistry` as a peer of `Job` + `GlobalScheduler`, in a new `src/weather_forecast/service/` package — not inside `scheduler/`). The ADR was **revised the same day** to document the async-everything choice (revision note at the top of the file). The unified-`Job`-with-`mode`-flag alternative was considered and rejected (recorded in ADR-008 §Alternatives).
-- The operator bot now runs via `OperatorBotService` (a thin `Service` adapter) registered into the registry; the base class's `start()` schedules `OperatorBotService._run()` as an `asyncio.Task`, and `main.py` awaits the shutdown event until SIGTERM/SIGINT. No DB table; pause/resume is in-memory; no auto-restart (Docker handles process-level recovery).
-- 706 unit tests pass (was 632 baseline pre-T-047; +74 across T-047 + T-048). Pipeline, async DB layer, and the existing `OperatorBot` class are untouched.
+- This session closed the **multi-leg refactor (T-059)**: positions hold multiple legs (one per CLOB token/condition), the `position_legs` table stores per-token detail, `run_id` is a free-form correlation string, and the `markets` / `runs` / `forecasts` tables are gone.
+- **Schema cleanup (T-060a)**: dropped 3 write-only tables (`runs`, `forecasts`, `markets`) — only `bias_factors`, `positions`, `position_legs` remain. Every remaining table has at least one real consumer outside `scripts/metrics.py`.
+- **Daily bias recalculation job (T-060)**: a new `BiasRecalculationJob` runs at 03:00 UTC, fetches 60 days of NOAA station data + Open-Meteo archive forecasts per city, and persists per-model bias factors. The bias correction loop is now fully closed — no manual triggers needed.
+- The Open-Meteo archive API (`fetch_historical_ensemble`) was added as a first-class fetcher alongside the existing forecast endpoint.
 
 ## Active Task(s)
-- *(none open)* — T-047 + T-048 are complete and uncommitted, pending operator sign-off. Open the next task in `docs/tracker.md` (likely T-049: `PriceMonitor` as a `Service` with lazy trigger from the pipeline / trader, plus a small in-process `EventBus`).
+- **T-060 (this session) — daily bias recalculation job.** Done and committed on `feature/bias-recalculation-job`. Acceptance: `BiasRecalculationJob(Job)` runs daily at 03:00 UTC, per-city isolation, `fetch_historical_ensemble` hits `archive-api.open-meteo.com`, 856 unit tests pass, mypy clean on new code, 0 regressions.
+- **T-060a (this session) — schema cleanup.** Done and committed on `feature/multi-leg-positions`. Acceptance: `runs`/`forecasts`/`markets` tables dropped, `positions.run_id` is free-form TEXT, all associated query functions removed, `scripts/metrics.py` rewritten to query `positions.opened_at` directly.
+- **T-059 (this session) — multi-leg refactor.** Done and committed on `feature/multi-leg-positions`. Acceptance: `positions` table with `position_legs` child table, `trades`→`position_legs` migration, 851 unit tests pass originally.
+
+## Decisions Made
+- **T-060a-D1 — Drop `markets` table.** `get_market_question` was defined in `queries_async.py` but never called from production code. The bot renders only `condition_id[:8]` for display. The table was populated every 6h with no downstream consumer.
+- **T-060a-D2 — Drop `runs` / `forecasts` tables.** Pure logging with no consumer outside `scripts/metrics.py`. The `positions.opened_at` timestamp replaces `runs.started_at` for date filtering. Forecasts are purely in-memory during a strategy run.
+- **T-060a-D3 — `positions.run_id` becomes free-form TEXT.** Strategy still generates a UUID per invocation for correlation; there is no FK constraint to a `runs` table.
+- **T-060-D4 — BiasRecalculationJob runs daily at 03:00 UTC.** The 30-day rolling average barely moves intraday; 6-hourly recompute would waste HTTP calls. Daily is sufficient.
+- **T-060-D5 — Archive API hit once per city, not once per model.** `fetch_historical_ensemble` makes a single HTTP call with `models=best_match,ecmwf,gfs_seamless` and parses per-model arrays from the response. Cache keyed on `(lat, lon, start, end)` — archive data never changes.
+- **T-060-D6 — `recalculate_bias_for_city` is sync.** NOAA station data is fetched asynchronously, but `compute_bias` + `store_bias_factor` are synchronous DB operations. The job calls `recalculate_bias_for_city` (sync) after the async fetches complete.
 
 ## Changes Since Last Session
-- **T-047 (Service abstraction library, revised to async-everything)** — new `src/weather_forecast/service/` package (`__init__.py` re-exports; `service.py` ~330 LoC with `Service` ABC, `ServiceStatus` StrEnum with `stopped`/`starting`/`running`/`paused`/`failed`, `ServiceSnapshot` dataclass; `registry.py` ~250 LoC with `ServiceRegistry`). The base class **owns the `asyncio.Task`**: subclasses implement `async _run()` as the long-running coroutine body; the default `start()` schedules it as a task and the default `stop()` cancels + awaits it. Subclasses with non-asyncio backends (e.g. thread-based workers) override `start()`/`stop()` directly. `pause()`/`resume()` are async (default: `stop`/`start` + manage paused state). All registry lifecycle methods are `async` — service tasks run in the background on the active event loop; no awaitable collection. New `tests/unit/service/test_service_abc.py` (29 tests — task ownership, clean return, cancellation, restart, stale-callback guard) + `tests/unit/service/test_registry.py` (33 tests) for 62 total. Authored `docs/adrs/adr-008-service-abstraction.md` (with a same-day revision note). Updated `docs/design.md` §3.1 + §8.8.
-- **T-048 (operator bot as a Service)** — new `src/weather_forecast/operator_bot/service.py` (~110 LoC, `OperatorBotService` adapter). Implements `async _run()` (constructs the bot lazily via `_ensure_bot()`, marks `RUNNING`, awaits `bot.start()` — the long-blocking aiogram polling call). `stop()` is overridden to call `await bot.stop()` **first** (closes the aiogram session, stops the dispatcher — causes `bot.start()` in `_run()` to return naturally), then `super().stop()` as a fallback to cancel + await the task. `operator_bot/__init__.py` re-exports `OperatorBotService`.
-- **T-048 `main.py` refactor** — `_build_services(settings)` constructs the registry. `amain()` is async: `await services.start_all()` (schedules the bot's task in the background), then `await shutdown_event.wait()` (an `asyncio.Event` set by `loop.add_signal_handler(SIGTERM|SIGINT, _on_signal, sig)`). The `finally` block calls `await services.stop_all()` and `scheduler.shutdown(wait=True)`. Sync `main()` calls `asyncio.run(amain())` **once** (no nested `asyncio.run`). The whole `start_all` + `await shutdown_event.wait()` is inside a single `try/finally` so `stop_all` runs even if `start_all` raises. 7 new tests in `tests/unit/test_main.py` (replaces the 5 sync-flow tests from the previous iteration).
+- **MODIFIED: `scripts/metrics.py`** — full rewrite. Removed `pipeline_runs`/`forecasts_recorded` fields (runs/forecasts tables gone). Replaced `runs.started_at` date filter with `positions.opened_at`. All SQL joins now go through `positions` instead of `runs`. New fields: `strategy_runs`, `positions_opened`, `positions_closed`, `positions_open`.
+- **MODIFIED: `src/weather_forecast/db/schema.sql`** — 3 tables only (`bias_factors`, `positions`, `position_legs`). Removed `CREATE TABLE runs`, `forecasts`, `markets` and their 6 indexes.
+- **MODIFIED: `src/weather_forecast/db/queries.py`** — dropped `insert_run`, `update_run_status`, `insert_forecast`, `get_recent_forecasts`, `insert_market`. Cleaned imports.
+- **MODIFIED: `src/weather_forecast/db/queries_async.py`** — dropped `get_market_question` + removed from `__all__`.
+- **MODIFIED: `src/weather_forecast/db/__init__.py`** — cleaned re-exports.
+- **MODIFIED: `src/weather_forecast/strategies/weather_strategy.py`** — dropped all `queries.insert_run` / `update_run_status` / `insert_forecast` / `insert_market` calls. Dropped `market_question` from bus payload. Dropped `clob_wrapper` from `_find_markets`.
+- **MODIFIED: `src/weather_forecast/services/trading_service.py`** — dropped `market_question: str | None = None` from `OpenRequest`.
+- **MODIFIED: `src/weather_forecast/fetcher/open_meteo.py`** — added `logger`, `ARCHIVE_MODEL_MAP`, `_archive_cache_key`, `_archive_cache_path`, `_parse_archive_response`, `fetch_historical_ensemble`. Added `BASE_URL_ARCHIVE` constant.
+- **NEW: `src/weather_forecast/jobs/bias_recalculation.py`** — `BiasRecalculationJob(Job)` with `execute()` method iterating active cities, fetching NOAA + archive data, calling `recalculate_bias_for_city`.
+- **MODIFIED: `src/weather_forecast/jobs/scheduler.py`** — `start_scheduler()` now registers both `WeatherStrategy` and `BiasRecalculationJob`.
+- **MODIFIED TESTS:**
+  - `tests/unit/db/test_queries.py` — rewritten (13 pass, down from 27; dropped runs/forecasts/markets tests).
+  - `tests/unit/db/test_queries_async.py` — removed `_seed_run` + `TestGetMarketQuestion` class.
+  - `tests/unit/operator/test_service.py` — removed `INSERT INTO runs` + `INSERT INTO markets` from seed fixtures.
+  - `tests/unit/services/test_trading_service.py` — removed `_seed_run` function + callers.
+  - `tests/unit/strategies/test_weather_strategy.py` — removed patches for `insert_run`/`update_run_status`.
+  - `tests/unit/fetcher/test_open_meteo.py` — added 12 tests: archive cache key, parse response, fetch historical ensemble.
+  - `tests/unit/jobs/test_bias_recalculation.py` — NEW (9 tests): construction defaults, execute with success, station failure isolation, multi-city partial failure.
+  - `tests/unit/jobs/test_scheduler.py` — added `test_registers_both_jobs`.
 
 ## Validation & Evidence
-- `pytest --ignore=tests/integration` → **706 passed** in ~22s (was 632; +62 from T-047, +12 net from T-048 including 7 new task-ownership tests in test_service_abc.py). No regressions.
-- `ruff check` / `ruff format --check` / `mypy src/weather_forecast/main.py src/weather_forecast/service/ src/weather_forecast/operator_bot/service.py` → clean.
-- Coverage on the new code: `service/__init__.py` 100%, `service/registry.py` 96%, `service/service.py` 95% (the two abstract methods' `...` / `raise NotImplementedError` bodies are not exercised; the done-callback's stale-task guard and the `STARTING` branch are tested).
-- `main.py` coverage is not measurable by pytest-cov (the module's `if __name__ == "__main__"` path is signal/asyncio-blocking); same precedent as T-043 / T-045 (smoke-covered at live deploy). 7 tests in `test_main.py` cover `_build_services` (both branches), `amain()` shutdown flow (3 new async tests: blocks on shutdown event, registers SIGTERM/SIGINT handlers via `loop.add_signal_handler`, runs `stop_all` even if `start_all` raises), and the `OperatorBotService` start/stop contract (clean return → STOPPED, stop with bot cleanup + task cancel, stop-before-start noop).
-- Architecture confirmed: `Service` / `Job` split is in `Service` / `ServiceRegistry` (new `service/` package, peer of `scheduler/`) — NOT inside `scheduler/`, NOT as a `mode` flag on `Job` (per the operator's two corrections mid-session). Service is **fully async** (the operator's third mid-session correction; revision note in ADR-008 documents the change).
+- `pytest` → **856 passed**, 1 pre-existing `RuntimeWarning` (unrelated). Delta: 835 → 856 (+21 new tests, −15 deleted for dropped tables).
+- `ruff check` on `src/weather_forecast/` → 0 new errors (45 pre-existing from test files are unchanged).
+- `ruff format .` → 4 files reformatted (auto-format), 116 left unchanged.
+- `mypy src` → 0 new errors (14 pre-existing in `health.py`, `noaa.py`, `open_meteo.py` lines 136/186/476, `bias.py` are unchanged). New code (`bias_recalculation.py` + new `open_meteo.py` functions) is mypy-clean.
+- Branch: `feature/bias-recalculation-job` (based on `feature/multi-leg-positions` which holds T-059 + T-060a).
+- Commits: `4df7041` (T-059), `459d9d6` (T-060a), `5f2783e` (T-060).
+- Git log: `5f2783e` ← `459d9d6` ← `4df7041` ← `50b2a0c` (T-058) ← prior.
 
 ## Risks & Unknowns
-- **R1. Service task ownership + CancelledError semantics.** The base class's done-callback maps `cancelled` → `STOPPED` (clean shutdown), `exception` → `FAILED` (crash), clean return → `STOPPED`. `OperatorBotService.stop()` calls `bot.stop()` first so `bot.start()` in `_run()` returns naturally; the done-callback then marks `STOPPED`. The `task is not self._task` guard in the done-callback prevents stale callbacks from a replaced task stomping new state (covered by `test_done_callback_skips_stale_task`). The signal-driven path uses `loop.add_signal_handler(SIGTERM|SIGINT, ...)` (Unix-only; `NotImplementedError` on Windows — Docker is Linux so this is fine; documented in code). Owner: operator. Review: at first live deploy with `OPERATOR__ENABLED=true`.
-- **R2. ~~Two `asyncio.run` calls in `main.py`.~~** Resolved. `main.py` has one `asyncio.run(amain())`; everything else is in the same event loop.
-- **R3. T-047 + T-048 are uncommitted.** Working tree on `feature/global-scheduler` has both tasks. Awaiting operator sign-off. Suggested commits: (a) `feat(scheduler): add Service abstraction + ServiceRegistry (T-047, ADR-008)`; (b) `refactor(operator-bot): run via ServiceRegistry (T-048)`. The ADR-008 revision note makes the second commit a slightly different shape than the original draft — review the diff before committing.
-- **R4. `main.py` is harder to unit-test than the rest.** Signal handling, `asyncio.run`, and the live signal-driven shutdown are not pytest-friendly (Unix-only `loop.add_signal_handler`; the test verifies the registration via introspection of the test loop's `_signal_handlers`). The 7 tests in `test_main.py` cover the wiring with mocks; the live round-trip is operator-driven. Owner: operator. Review: at first live deploy.
-- **R5. Status screen still shows Jobs only.** The Telegram status screen (T-046) renders jobs from the scheduler; a "Services" section is a natural follow-up but not in T-047/T-048 scope. Tracking informally — a small follow-up task (~1 hr) when the operator wants it.
-- **R6. T-049 is the next task but needs design discussion first.** The `PriceMonitor` is a thread-based worker (it owns a daemon thread), so it overrides `start()` / `stop()` directly. It also needs to start lazily (only when the first position opens) and stop when the last position closes — the trigger source is the in-process `EventBus` (TBD) that the pipeline / trader emits to. Two sub-decisions: (a) where the `EventBus` lives (likely `src/weather_forecast/events.py`, sync `on` / `off` / `emit`); (b) the `PriceMonitorService` subscribes in `__init__` and lazy-starts via `self.start()` on `position_opened`. Owner: operator. Review: at the T-049 design-discussion step before code lands.
+- **R1. The bias job needs archive data latency consideration.** Open-Meteo archive data may lag 5–10 days behind real time. The 60-day fetch window provides a 30-day overlap buffer after accounting for this, but if archive data is particularly stale, the bias may be computed over an older period than the current forecast. Monitor `sample_size` in the `bias_factors` table — if it's consistently < 30, the fallback zero-bias path activates.
+- **R2. `gfs_seamless` model name mapping.** The archive API uses `gfs_seamless` as the model identifier, but the forecast API uses `gfs`. The `ARCHIVE_MODEL_MAP` handles this. If Open-Meteo changes the archive model naming, the bias factor for `gfs` will stop updating (best_match and ecmwf are unaffected).
+- **R3. tests/unit/db/test_metrics.py was deleted in T-060a** (references `runs` table). `scripts/metrics.py` is now integration-tested only (manual run against a real DB). No unit-test coverage for the CLI output format.
+- **R4. No integration test for the bias job end-to-end.** The unit tests mock both NOAA and Open-Meteo fetchers. A full round-trip (real archive API → `recalculate_bias_for_city` → verify `bias_factors` table updated) is a future integration test when a dedicated test DB exists.
 
 ## Next Steps
-1. **Commit T-047 + T-048** on `feature/global-scheduler` (operator sign-off needed). Suggested commit messages above (R3). The revision note in ADR-008 is part of the diff — read it before committing.
-2. **Live in-process smoke**: set `OPERATOR__ENABLED=true` + token + chat id, `docker compose up -d bot`, tap `📊 Status` → `🤖 Scheduler` on the phone. Verify the bot still works end-to-end through the new registry path (R1 review).
-3. **Design discussion for T-049** (R6): the `EventBus` shape, the trigger source, the `PriceMonitorService` lazy-start logic. Once agreed, the task is straightforward — the `Service` base class + `ServiceRegistry` already handle the registry / task / status pieces.
-4. **Optional follow-up**: a "Services" section in the Telegram status screen (R5).
+1. **Merge chain**: `feature/bias-recalculation-job` → `feature/multi-leg-positions` → `main`. The branch is linear (no diverged sub-branches); a simple fast-forward merge works. Confirm with operator before merging.
+2. **T-020 (live micro-trading)**: enable `DRY_RUN=false` after paper-trading validation. Not yet on the critical path — the bias job is a pre-requisite for accuracy.
+3. **Integration test for bias job**: when a test DB strategy is settled, add a test that calls the real archive API once and verifies the DB update.
+4. **Deferred cleanup**: ruff debt (39 errors from test files, mostly `SIM115`, `N806`, `PT011`, `B017`) — a dedicated sweep after the feature branches land.
+5. **Docs sync**: update tracker.md and todo.md to reflect T-059 / T-060a / T-060 completion.
+
+## Status Summary
+- **T-059 multi-leg refactor** — ✅ committed `4df7041` on `feature/multi-leg-positions`.
+- **T-060a schema cleanup** — ✅ committed `459d9d6` on `feature/multi-leg-positions`.
+- **T-060 bias recalculation job** — ✅ committed `5f2783e` on `feature/bias-recalculation-job`.
+- Total: 856 unit tests pass (no regressions from the 835 baseline).
+- The schema is now minimal (3 tables), the bias correction pipeline is fully automated, and the Open-Meteo archive fetcher is a reusable component.

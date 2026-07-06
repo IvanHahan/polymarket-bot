@@ -15,8 +15,6 @@ import httpx
 import pytest
 
 from weather_forecast.health import (
-    CRITICAL_CHECKS,
-    CLOB_API_URL,
     OPEN_METEO_URL,
     CheckResult,
     HealthReport,
@@ -26,7 +24,6 @@ from weather_forecast.health import (
     check_wallet_key,
     run_all_checks,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -250,8 +247,8 @@ class TestCheckWalletKey:
     def test_ok_dry_run_no_key(self) -> None:
         """Dry-run with no key is OK (key is not required)."""
         mock_settings = MagicMock()
-        mock_settings.polymarket_private_key = None
-        mock_settings.dry_run = True
+        mock_settings.clob.polymarket_private_key = None
+        mock_settings.clob.dry_run = True
         with patch("weather_forecast.config.get_settings", return_value=mock_settings):
             result = check_wallet_key()
         assert result.name == "wallet_key"
@@ -262,8 +259,8 @@ class TestCheckWalletKey:
     def test_ok_dry_run_with_key(self) -> None:
         """Dry-run with a key is OK (no harm)."""
         mock_settings = MagicMock()
-        mock_settings.polymarket_private_key = "0x" + "ab" * 32
-        mock_settings.dry_run = True
+        mock_settings.clob.polymarket_private_key = "0x" + "ab" * 32
+        mock_settings.clob.dry_run = True
         with patch("weather_forecast.config.get_settings", return_value=mock_settings):
             result = check_wallet_key()
         assert result.status == "ok"
@@ -272,8 +269,8 @@ class TestCheckWalletKey:
     def test_ok_live_with_key(self) -> None:
         """Live mode with a key is OK."""
         mock_settings = MagicMock()
-        mock_settings.polymarket_private_key = "0x" + "ab" * 32
-        mock_settings.dry_run = False
+        mock_settings.clob.polymarket_private_key = "0x" + "ab" * 32
+        mock_settings.clob.dry_run = False
         with patch("weather_forecast.config.get_settings", return_value=mock_settings):
             result = check_wallet_key()
         assert result.status == "ok"
@@ -282,8 +279,8 @@ class TestCheckWalletKey:
     def test_fail_live_no_key(self) -> None:
         """Live mode without a key fails with a clear message."""
         mock_settings = MagicMock()
-        mock_settings.polymarket_private_key = None
-        mock_settings.dry_run = False
+        mock_settings.clob.polymarket_private_key = None
+        mock_settings.clob.dry_run = False
         with patch("weather_forecast.config.get_settings", return_value=mock_settings):
             result = check_wallet_key()
         assert result.status == "fail"

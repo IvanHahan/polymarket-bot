@@ -18,24 +18,22 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
 sys.path.insert(0, "src")
 
-from weather_forecast.config import get_cities, get_settings
-from weather_forecast.db.connection import get_connection
-from weather_forecast.engine.bias import compute_bias
+from weather_forecast.city_registry import get_city_registry
+from weather_forecast.config import get_settings
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
 from weather_forecast.fetcher.noaa import fetch_station_data
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
-from weather_forecast.trader.sizing import size_position
+from weather_forecast.trader.sizing import compute_kelly_fraction
 
 
 @dataclass
@@ -88,7 +86,7 @@ def _fetch_historical_station_actuals(
     Returns:
         Mapping from ISO date string to actual temperature.
     """
-    cities = get_cities()
+    cities = get_city_registry()
     cfg = cities.get(city.lower())
     if cfg is None:
         raise ValueError(f"City '{city}' not found in configuration")
@@ -127,8 +125,10 @@ def _build_historical_ensemble(
     Returns:
         A synthetic EnsembleForecast with three model predictions.
     """
-    cities = get_cities()
-    cfg = cities[city.lower()]
+    cities = get_city_registry()
+    cfg = cities.get(city.lower())
+    if cfg is None:
+        raise KeyError(city.lower())
     date_str = target_date.isoformat()
 
     # Synthetic model predictions: actual ± small noise
@@ -141,19 +141,25 @@ def _build_historical_ensemble(
         lon=cfg.lon,
         model_forecasts={
             "best_match": Forecast(
-                city=cfg.name, lat=cfg.lat, lon=cfg.lon,
+                city=cfg.name,
+                lat=cfg.lat,
+                lon=cfg.lon,
                 model_name="best_match",
                 temperatures=[actual_temp + noise[0]],
                 dates=[date_str],
             ),
             "ecmwf": Forecast(
-                city=cfg.name, lat=cfg.lat, lon=cfg.lon,
+                city=cfg.name,
+                lat=cfg.lat,
+                lon=cfg.lon,
                 model_name="ecmwf",
                 temperatures=[actual_temp + noise[1]],
                 dates=[date_str],
             ),
             "gfs": Forecast(
-                city=cfg.name, lat=cfg.lat, lon=cfg.lon,
+                city=cfg.name,
+                lat=cfg.lat,
+                lon=cfg.lon,
                 model_name="gfs",
                 temperatures=[actual_temp + noise[2]],
                 dates=[date_str],
@@ -195,7 +201,12 @@ def _simulate_trade(
     date_str = target_date.isoformat()
 
     try:
-        result = compute_ensemble(ensemble, target_date=date_str)
+        result = compute_ensemble(
+            ensemble,
+            target_date=date_str,
+            model_weights={},
+            max_std=2.0,
+        )
     except ValueError:
         return None
 
@@ -224,11 +235,19 @@ def _simulate_trade(
     if signal is None:
         return None
 
-    pos = size_position(
-        forecast_prob, market_price, bankroll=1000, fraction=kelly_fraction
-    )
+    f_kelly = compute_kelly_fraction(forecast_prob, market_price, fraction=kelly_fraction)
 
-    if pos.size <= 0:
+    if f_kelly <= 0:
+        return None
+
+    # Use the same per-position cap the live pipeline applies in
+    # TradingService._handle_open: ``cost_usdc = ratio * position_budget``.
+    # The backtest reads position_budget from settings (defaults to $50
+    # via TradingServiceConfig), matching production sizing.
+    settings = get_settings()
+    size_usdc = f_kelly * settings.trading.position_budget
+
+    if size_usdc <= 0:
         return None
 
     # Determine outcome: did the actual temp fall in the bucket?
@@ -238,10 +257,10 @@ def _simulate_trade(
 
     if signal.value == "BUY_YES":
         outcome = 1.0 if in_bucket else 0.0
-        pnl = pos.size * (1.0 - market_price) if in_bucket else -pos.size * market_price
+        pnl = size_usdc * (1.0 - market_price) if in_bucket else -size_usdc * market_price
     else:  # BUY_NO
         outcome = 1.0 if not in_bucket else 0.0
-        pnl = pos.size * (1.0 - market_price) if not in_bucket else -pos.size * market_price
+        pnl = size_usdc * (1.0 - market_price) if not in_bucket else -size_usdc * market_price
 
     return BacktestTrade(
         date=date_str,
@@ -250,7 +269,7 @@ def _simulate_trade(
         forecast_prob=forecast_prob,
         market_price=market_price,
         signal=signal.value,
-        size=pos.size,
+        size=size_usdc,
         outcome=outcome,
         pnl=pnl,
     )
@@ -296,8 +315,14 @@ def _run_backtest_for_params(
             market_price = 0.20 + (hash(f"{date_str}-{bucket_temp}") % 60) / 100.0
 
             trade = _simulate_trade(
-                target, city, bucket_temp, market_price,
-                ensemble, min_edge, kelly_fraction, actual_temp,
+                target,
+                city,
+                bucket_temp,
+                market_price,
+                ensemble,
+                min_edge,
+                kelly_fraction,
+                actual_temp,
             )
             if trade is not None:
                 trades.append(trade)
@@ -389,7 +414,7 @@ def _parameter_sweep(
 def _print_results(result: BacktestResult) -> None:
     """Print a single backtest result to stdout."""
     print(f"\n{'=' * 50}")
-    print(f"Backtest Results")
+    print("Backtest Results")
     print(f"{'=' * 50}")
     print(f"Parameters: min_edge={result.min_edge}, kelly_fraction={result.kelly_fraction}")
     print(f"Total trades:   {result.total_trades}")
@@ -432,9 +457,7 @@ def _export_json_report(
 
 def main() -> int:
     """CLI entry-point for the backtest script."""
-    parser = argparse.ArgumentParser(
-        description="Backtest the weather forecast trading strategy"
-    )
+    parser = argparse.ArgumentParser(description="Backtest the weather forecast trading strategy")
     parser.add_argument(
         "--city",
         type=str,
@@ -496,7 +519,11 @@ def main() -> int:
         _print_results(best)
     else:
         result = _run_backtest_for_params(
-            args.city, start, end, args.min_edge, args.kelly_fraction,
+            args.city,
+            start,
+            end,
+            args.min_edge,
+            args.kelly_fraction,
             store_trades=args.trades,
         )
         _print_results(result)

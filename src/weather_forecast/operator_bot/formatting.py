@@ -12,12 +12,14 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from weather_forecast.jobs import JobSnapshot
+from weather_forecast.models.position import Position
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
-    PositionView,
+    StatisticsView,
 )
-from weather_forecast.scheduler import JobSnapshot
+from weather_forecast.services.service import ServiceSnapshot
 
 #: MarkdownV2 reserved characters (per Telegram Bot API docs).
 _RESERVED = set(r"_*[]()~`>#+-=|{}.!")
@@ -52,8 +54,13 @@ def escape_md2(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def format_positions(positions: list[PositionView]) -> str:
+def format_positions(positions: list[Position]) -> str:
     """Render the open-positions list as a MarkdownV2 message.
+
+    A position with one or more legs renders one line per leg (the
+    leg is the atomic unit of exposure; the position is the
+    aggregate). For a single-leg position (today's case) this is
+    one line per position.
 
     Args:
         positions: Positions to render (most-recently-opened first).
@@ -70,18 +77,22 @@ def format_positions(positions: list[PositionView]) -> str:
         )
 
     lines: list[str] = ["*Open positions*", ""]
-    for idx, p in enumerate(positions, start=1):
-        # Numeric index for human reference (1-based; matches the
-        # "Close #N" button label).
-        side_marker = "🟢" if p.side == "BUY" else "🔴"
-        current = f"@ `{p.current_price:.4f}`" if p.current_price is not None else "@ _unknown_"
-        question = p.market_question or f"condition `{p.condition_id[:8]}`"
-        lines.append(
-            f"{idx}\\. {side_marker} *#{escape_md2(str(p.id))}* "
-            f"\\| entry `{p.entry_price:.4f}` {current} "
-            f"\\| size `{p.size:g}`"
-        )
-        lines.append(f"   {escape_md2(question)}")
+    idx = 0
+    for p in positions:
+        for leg in p.open_legs:
+            idx += 1
+            side_marker = "🟢" if leg.direction == "YES" else "🔴"
+            current = (
+                f"@ `{leg.current_price:.4f}`" if leg.current_price is not None else "@ _unknown_"
+            )
+            condition = f"condition `{leg.condition_id[:8]}`"
+            lines.append(
+                f"{idx}\\. {side_marker} *#{escape_md2(str(p.id))}* "
+                f"\\({escape_md2(leg.direction)}\\) "
+                f"\\| entry `{leg.entry_price:.4f}` {current} "
+                f"\\| cost `{leg.cost_usdc:g}`"
+            )
+            lines.append(f"   {escape_md2(condition)}")
     lines.append("")
     lines.append(f"_Total:_ {len(positions)} open position{'s' if len(positions) != 1 else ''}")
     return "\n".join(lines)
@@ -172,10 +183,137 @@ def format_scheduler(jobs: list[JobSnapshot]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Services status
+# ---------------------------------------------------------------------------
+
+
+def format_services(services: list[ServiceSnapshot]) -> str:
+    """Render the service registry status as a MarkdownV2 message.
+
+    Each registered service is shown with an icon that reflects its
+    effective state (paused / running / starting / stopped / failed), its
+    name and status word, the start time (if it ever reached ``RUNNING``),
+    and — if the service is ``FAILED`` — a short error excerpt.
+
+    Args:
+        services: Service snapshots (from ``ServiceRegistry.get_status()``).
+            Order matches registration order.
+
+    Returns:
+        A MarkdownV2-safe string. An empty list yields a "no services"
+        stub so the keyboard still renders.
+    """
+    if not services:
+        return "*Services*\n\n_No registered services\\._"
+
+    lines: list[str] = ["*Services*", ""]
+    for s in services:
+        # Effective status word: a paused service reports "paused" regardless
+        # of its underlying execution status.
+        effective = "paused" if s.is_paused else s.status.value
+        if s.is_paused:
+            icon = "⏸️"
+        elif s.status.value == "running":
+            icon = "🟢"
+        elif s.status.value == "starting":
+            icon = "🔄"
+        elif s.status.value == "failed":
+            icon = "❌"
+        else:
+            icon = "⚪"  # stopped
+        lines.append(f"{icon} *{escape_md2(s.name)}* \\({escape_md2(effective)}\\)")
+        lines.append(f"   id: `{escape_md2(s.service_id)}`")
+        if s.started_at is not None:
+            lines.append(f"   started: {_fmt_dt(s.started_at)}")
+        if s.last_error:
+            lines.append(f"   error: {escape_md2(s.last_error[:80])}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Statistics
+# ---------------------------------------------------------------------------
+
+
+def _fmt_money(value: float) -> str:
+    """Format a signed dollar amount with two decimals and an explicit sign.
+
+    Used for P&L lines so positive values are prefixed with ``+`` and
+    negative values with ``-`` (zero is unsigned). The currency symbol
+    is omitted to keep the MarkdownV2 message compact; the renderer
+    uses backticks around the figure to set it off.
+    """
+    if value > 0:
+        return f"+${value:.2f}"
+    if value < 0:
+        return f"-${abs(value):.2f}"
+    return "$0.00"
+
+
+def _fmt_money_abs(value: float) -> str:
+    """Format a non-negative dollar amount with two decimals (no sign).
+
+    Used for the ``Fees paid`` line — the value is always non-negative
+    by construction (it is a sum of fees), so the ``+/-`` sign that
+    :func:`_fmt_money` adds would be misleading. Tiny rounding noise
+    below zero is clamped to ``$0.00``.
+    """
+    return f"${max(0.0, value):.2f}"
+
+
+def format_statistics(view: StatisticsView) -> str:
+    """Render the P&L statistics as a MarkdownV2 message.
+
+    Layout (top to bottom):
+
+        *Statistics*
+        PnL: $X.XX
+        Unrealized: $X.XX
+        Realized profit: $X.XX
+        Realized loss: -$X.XX
+        Fees paid: $X.XX
+        N open / M closed
+
+    Sign convention: profit figures carry a ``+`` prefix, losses a
+    ``-`` prefix, zero is unsigned. ``Fees paid`` is always
+    non-negative and rendered without a sign (it is a cost, not a
+    gain/loss). The headline PnL is already net of fees; the fees
+    line is shown for transparency so the operator can see how much
+    of the realized P&L went to Polymarket commissions.
+
+    The numbers are derived from :class:`StatisticsView`; the
+    renderer does no arithmetic.
+
+    Args:
+        view: The statistics snapshot (from
+            :meth:`OperatorService.compute_statistics`).
+
+    Returns:
+        A MarkdownV2-safe string.
+    """
+    lines: list[str] = ["*Statistics*", ""]
+    lines.append(f"PnL: `{_fmt_money(view.pnl)}`")
+    lines.append(f"Unrealized: `{_fmt_money(view.unrealized_pnl)}`")
+    lines.append(f"Realized profit: `{_fmt_money(view.realized_profit)}`")
+    lines.append(f"Realized loss: `{_fmt_money(view.realized_loss)}`")
+    lines.append(f"Fees paid: `{_fmt_money_abs(view.fees_paid)}`")
+    lines.append("")
+    plural_open = "s" if view.open_count != 1 else ""
+    plural_closed = "s" if view.closed_count != 1 else ""
+    lines.append(
+        f"_Coverage:_ {view.open_count} open position{plural_open} / "
+        f"{view.closed_count} closed position{plural_closed}"
+    )
+    return "\n".join(lines)
+
+
 __all__ = [
     "escape_md2",
     "format_close_result",
     "format_close_results",
     "format_positions",
     "format_scheduler",
+    "format_services",
+    "format_statistics",
 ]

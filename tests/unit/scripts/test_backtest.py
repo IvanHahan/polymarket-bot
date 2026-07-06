@@ -11,11 +11,10 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 import pytest
 
 sys.path.insert(0, "src")
-from scripts.backtest import BacktestResult, BacktestTrade, _simulate_trade
-from weather_forecast.models.forecast import EnsembleForecast, Forecast
-
-
 from types import SimpleNamespace
+
+from scripts.backtest import BacktestResult, _simulate_trade
+from weather_forecast.models.forecast import EnsembleForecast, Forecast
 
 
 def _mock_settings():
@@ -26,8 +25,7 @@ def _mock_settings():
         trading=SimpleNamespace(
             min_edge=0.08,
             kelly_fraction=0.25,
-            max_position_size=100.0,
-            max_daily_exposure=50.0,
+            position_budget=50.0,
         ),
     )
 
@@ -40,7 +38,9 @@ def _make_ensemble(mean_temp: float = 22.0) -> EnsembleForecast:
         lon=-0.1,
         model_forecasts={
             "best_match": Forecast(
-                city="Test City", lat=51.5, lon=-0.1,
+                city="Test City",
+                lat=51.5,
+                lon=-0.1,
                 model_name="best_match",
                 temperatures=[mean_temp],
                 dates=["2026-06-15"],
@@ -57,19 +57,11 @@ def patch_settings(monkeypatch):
         "weather_forecast.config.get_settings",
         lambda: mock,
     )
-    # Each module imports get_settings into its own namespace
-    monkeypatch.setattr(
-        "weather_forecast.engine.ensemble.get_settings",
-        lambda: mock,
-    )
-    monkeypatch.setattr(
-        "weather_forecast.engine.edge.get_settings",
-        lambda: mock,
-    )
-    monkeypatch.setattr(
-        "weather_forecast.trader.sizing.get_settings",
-        lambda: mock,
-    )
+    # _simulate_trade always passes ``fraction`` explicitly to
+    # compute_kelly_fraction, so the lazy ``from weather_forecast.config
+    # import get_settings`` inside that function is never reached in this
+    # test path. Patching ``weather_forecast.trader.sizing.get_settings``
+    # would target an attribute that doesn't exist at module level.
 
 
 class TestSimulateTrade:
@@ -162,13 +154,19 @@ class TestSimulateTrade:
             lon=-0.1,
             model_forecasts={
                 "a": Forecast(
-                    city="Test City", lat=51.5, lon=-0.1,
-                    model_name="a", temperatures=[15.0],
+                    city="Test City",
+                    lat=51.5,
+                    lon=-0.1,
+                    model_name="a",
+                    temperatures=[15.0],
                     dates=["2026-06-15"],
                 ),
                 "b": Forecast(
-                    city="Test City", lat=51.5, lon=-0.1,
-                    model_name="b", temperatures=[30.0],
+                    city="Test City",
+                    lat=51.5,
+                    lon=-0.1,
+                    model_name="b",
+                    temperatures=[30.0],
                     dates=["2026-06-15"],
                 ),
             },

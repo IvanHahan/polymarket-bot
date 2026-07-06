@@ -33,11 +33,12 @@ class StatusCallback(CallbackData, prefix="status"):
 
     Variants:
         ``status:main``       — return to the top-level menu
-        ``status:menu``       — open the Status submenu (Scheduler …)
-        ``status:scheduler``  — open the Scheduler view (job list)
+        ``status:menu``       — open the Status submenu (Jobs / Services …)
+        ``status:scheduler``  — open the Jobs view (job list)
+        ``status:services``   — open the Services view (ServiceRegistry snapshot)
     """
 
-    action: str  # "main" | "menu" | "scheduler"
+    action: str  # "main" | "menu" | "scheduler" | "services"
 
 
 class SchedulerJobCallback(CallbackData, prefix="sched"):
@@ -65,9 +66,20 @@ class ConfirmCallback(CallbackData, prefix="confirm"):
     yes: bool = True
 
 
+class StatisticsCallback(CallbackData, prefix="stats"):
+    """Callback data for the Statistics view.
+
+    Variants:
+        ``stats:view`` — open (or refresh) the P&L statistics view
+    """
+
+    action: str  # "view"
+
+
 __all__ = [
     "ConfirmCallback",
     "PositionsCallback",
     "SchedulerJobCallback",
+    "StatisticsCallback",
     "StatusCallback",
 ]

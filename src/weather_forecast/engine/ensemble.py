@@ -2,53 +2,48 @@
 
 Computes weighted mean and standard deviation from multiple weather model
 forecasts, producing an EnsembleResult with confidence classification.
+
+The module is config-agnostic: callers pass model weights and the
+max-std threshold as direct arguments. There is no ``EnsembleConfig``
+or ``ModelsConfig`` sub-model — those concerns belong to whichever
+service/job invokes the function.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Literal
+
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from weather_forecast.config import get_settings
 from weather_forecast.models.forecast import EnsembleForecast
-
-
-class EnsembleResult(BaseModel):
-    """Result of ensemble computation across multiple weather models.
-
-    Attributes:
-        mean: Weighted mean temperature (Celsius).
-        std: Weighted standard deviation of temperatures (Celsius).
-        model_count: Number of models included in the ensemble.
-        model_names: Sorted list of model names included.
-        confidence: "high" if std <= max_std threshold, else "low".
-    """
-
-    mean: float
-    std: float
-    model_count: int = Field(ge=0)
-    model_names: list[str]
-    confidence: str = Field(pattern=r"^(high|low)$")
 
 
 def compute_ensemble(
     ensemble_forecast: EnsembleForecast,
     target_date: str | None = None,
-    settings = None,
+    *,
+    model_weights: Mapping[str, float] | None = None,
+    max_std: float = 2.0,
 ) -> EnsembleResult:
     """Compute weighted ensemble statistics from multiple model forecasts.
 
     Extracts temperatures for each model for the same target date, then
-    computes a weighted mean and standard deviation using model weights
-    from configuration. Weights default to equal if not specified for a
-    model.
+    computes a weighted mean and standard deviation using the provided
+    model weights. Weights default to equal if a model is missing from
+    the mapping.
 
     Args:
         ensemble_forecast: Ensemble of forecasts from multiple models.
         target_date: ISO date string (YYYY-MM-DD) to compute ensemble for.
             If None, uses the first date present in the first model's
             forecast (all models are expected to share the same dates).
-        settings: Optional Settings instance. If None, loads from config.
+        model_weights: Per-model weight overrides. Missing models
+            default to weight 1.0. If ``None`` or empty, all models
+            get equal weight.
+        max_std: Standard-deviation threshold above which the result
+            is classified as ``confidence="low"``.
 
     Returns:
         EnsembleResult with mean, std, model count, names, and confidence.
@@ -80,16 +75,8 @@ def compute_ensemble(
     if not temps:
         raise ValueError(f"date {target_date!r} not found in any model forecast")
 
-    if settings is None:
-        settings = get_settings()
-    weights_config = settings.models.weights
-
-    weights = np.array(
-        [
-            weights_config.get(name, 1.0)
-            for name in model_names
-        ]
-    )
+    weights_map = model_weights or {}
+    weights = np.array([weights_map.get(name, 1.0) for name in model_names])
     weights = weights / weights.sum()
 
     temps_array = np.array(temps)
@@ -101,8 +88,7 @@ def compute_ensemble(
     else:
         std = 0.0
 
-    max_std = settings.ensemble.max_std
-    confidence = "high" if std <= max_std else "low"
+    confidence: Literal["high", "low"] = "high" if std <= max_std else "low"
 
     return EnsembleResult(
         mean=mean,
@@ -111,3 +97,27 @@ def compute_ensemble(
         model_names=model_names,
         confidence=confidence,
     )
+
+
+class EnsembleResult(BaseModel):
+    """Result of ensemble computation across multiple weather models.
+
+    Attributes:
+        mean: Weighted mean temperature (Celsius).
+        std: Weighted standard deviation of temperatures (Celsius).
+        model_count: Number of models included in the ensemble.
+        model_names: Names of the models that contributed.
+        confidence: ``"high"`` if ``std <= max_std``; ``"low"`` otherwise.
+    """
+
+    mean: float
+    std: float
+    model_count: int
+    model_names: list[str]
+    confidence: Literal["high", "low"]
+
+
+__all__ = [
+    "EnsembleResult",
+    "compute_ensemble",
+]

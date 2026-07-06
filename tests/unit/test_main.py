@@ -15,9 +15,31 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.main import _build_services, amain  # noqa: E402
 
 
-def _settings(*, operator_enabled: bool = False) -> SimpleNamespace:
-    """A minimal settings stand-in (only ``operator.enabled`` is read here)."""
-    return SimpleNamespace(operator=SimpleNamespace(enabled=operator_enabled))
+def _settings(
+    *,
+    price_target_delta: float = 0.20,
+    stop_loss_delta: float = 0.20,
+) -> SimpleNamespace:
+    """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
+    from weather_forecast.services.operator_bot_config import OperatorBotConfig
+    from weather_forecast.trader.clob import ClobClientConfig
+
+    return SimpleNamespace(
+        clob=ClobClientConfig(dry_run=True),
+        trading=SimpleNamespace(
+            position_budget=50.0,
+            max_open_positions=5,
+        ),
+        operator_bot=OperatorBotConfig(
+            telegram_bot_token="test-token",
+            telegram_chat_id=111,
+            price_target_delta=price_target_delta,
+        ),
+        position_monitor=SimpleNamespace(
+            price_target_delta=price_target_delta,
+            stop_loss_delta=stop_loss_delta,
+        ),
+    )
 
 
 # ----------------------------------------------------------------------
@@ -28,23 +50,81 @@ def _settings(*, operator_enabled: bool = False) -> SimpleNamespace:
 class TestBuildServices:
     """Tests for the service registry builder."""
 
-    def test_operator_disabled_returns_empty_registry(self) -> None:
-        """When ``settings.operator.enabled`` is False, no services are registered."""
-        registry = _build_services(_settings(operator_enabled=False))
-        assert len(registry) == 0
-
-    def test_operator_enabled_registers_operator_bot_service(self) -> None:
-        """When ``settings.operator.enabled`` is True, the operator bot is registered."""
+    def test_registers_all_five_services(self) -> None:
+        """All five services (scheduler, trading, bot, monitor, watcher) are registered."""
         with (
-            patch("weather_forecast.operator_bot.OperatorBotService") as mock_svc_cls,
+            patch("weather_forecast.main.start_scheduler") as mock_start,
+            patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+            patch(
+                "weather_forecast.services.position_monitor.PositionMonitorService"
+            ) as mock_mon_cls,
+            patch("weather_forecast.services.position_watcher.PositionWatcher") as mock_watcher_cls,
+            patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
+        ):
+            mock_scheduler = MagicMock()
+            mock_scheduler.service_id = "scheduler"
+            mock_start.return_value = mock_scheduler
+            mock_trade = MagicMock()
+            mock_trade.service_id = "trading"
+            mock_trade_cls.return_value = mock_trade
+            mock_bot = MagicMock()
+            mock_bot.service_id = "operator_bot"
+            mock_bot_cls.return_value = mock_bot
+            mock_mon = MagicMock()
+            mock_mon.service_id = "price_monitor"
+            mock_mon_cls.return_value = mock_mon
+            mock_watcher = MagicMock()
+            mock_watcher.service_id = "position_watcher"
+            mock_watcher_cls.return_value = mock_watcher
+            registry = _build_services(_settings())
+        assert "scheduler" in registry
+        assert "trading" in registry
+        assert "operator_bot" in registry
+        assert "price_monitor" in registry
+        assert "position_watcher" in registry
+        assert len(registry) == 5
+
+    def test_price_monitor_uses_exit_price_target_delta(self) -> None:
+        """``settings.position_monitor.price_target_delta`` is passed in the config."""
+        with (
+            patch("weather_forecast.main.start_scheduler"),
+            patch(
+                "weather_forecast.services.position_monitor.PositionMonitorService"
+            ) as mock_svc_cls,
+            patch("weather_forecast.services.position_watcher.PositionWatcher"),
+            patch("weather_forecast.services.trading_service.TradingService"),
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             mock_svc = MagicMock()
-            mock_svc.service_id = "operator_bot"
+            mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc
-            registry = _build_services(_settings(operator_enabled=True))
-        assert "operator_bot" in registry
-        assert registry.get("operator_bot") is mock_svc
+            _build_services(_settings(price_target_delta=0.42))
+        args, _ = mock_svc_cls.call_args
+        config = args[0]
+        assert config.price_target_delta == 0.42
+
+    def test_watcher_receives_monitor_instance(self) -> None:
+        """The watcher is constructed with the monitor instance."""
+        with (
+            patch("weather_forecast.main.start_scheduler"),
+            patch(
+                "weather_forecast.services.position_monitor.PositionMonitorService"
+            ) as mock_mon_cls,
+            patch("weather_forecast.services.position_watcher.PositionWatcher") as mock_watcher_cls,
+            patch("weather_forecast.services.telegrambot.OperatorBotService"),
+            patch("weather_forecast.services.trading_service.TradingService"),
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+        ):
+            mock_mon = MagicMock()
+            mock_mon.service_id = "price_monitor"
+            mock_mon_cls.return_value = mock_mon
+            mock_watcher = MagicMock()
+            mock_watcher.service_id = "position_watcher"
+            mock_watcher_cls.return_value = mock_watcher
+            _build_services(_settings())
+        args, _ = mock_watcher_cls.call_args
+        assert args[0] is mock_mon
 
 
 # ----------------------------------------------------------------------
@@ -84,7 +164,9 @@ class TestAmainAsyncFlow:
                 await task
 
             mock_registry.stop_all.assert_awaited_once()
-            mock_scheduler.shutdown.assert_called_once_with(wait=True)
+            # Scheduler shutdown is handled by the registry (service lifecycle),
+            # so shutdown() is NOT called directly by amain anymore.
+            mock_scheduler.shutdown.assert_not_called()
 
     async def test_registers_signal_handlers_for_sigterm_and_sigint(self) -> None:
         """``amain`` registers SIGTERM and SIGINT handlers on the running loop."""
@@ -135,7 +217,9 @@ class TestAmainAsyncFlow:
                 await amain()
 
             mock_registry.stop_all.assert_awaited_once()
-            mock_scheduler.shutdown.assert_called_once_with(wait=True)
+            # Scheduler shutdown is handled by the registry (service lifecycle),
+            # so shutdown() is NOT called directly by amain anymore.
+            mock_scheduler.shutdown.assert_not_called()
 
 
 # ----------------------------------------------------------------------
@@ -147,7 +231,7 @@ class TestOperatorBotServiceContract:
     """Smoke: the OperatorBotService adapter calls the bot's start/stop.
 
     Patches the ``OperatorBot`` symbol at the location it's imported
-    (``weather_forecast.operator_bot.service``), since patching
+    (``weather_forecast.services.telegrambot``), since patching
     ``weather_forecast.operator_bot.OperatorBot`` does not affect the
     service module's local binding.
     """
@@ -155,16 +239,16 @@ class TestOperatorBotServiceContract:
     async def test_start_runs_bot_and_marks_stopped_on_clean_return(self) -> None:
         """``start()`` schedules ``_run``; when ``bot.start()`` returns, the service is STOPPED."""
         with (
-            patch("weather_forecast.operator_bot.service.OperatorBot") as mock_bot_cls,
+            patch("weather_forecast.services.telegrambot.OperatorBot") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            from weather_forecast.operator_bot import OperatorBotService
-            from weather_forecast.service import ServiceStatus
+            from weather_forecast.services import ServiceStatus
+            from weather_forecast.services.telegrambot import OperatorBotService
 
-            svc = OperatorBotService(MagicMock(), MagicMock())
+            svc = OperatorBotService(MagicMock(), MagicMock(), MagicMock())
             await svc.start()
             # Yield so the task enters _run, then returns (bot.start resolved)
             await asyncio.sleep(0)
@@ -177,16 +261,16 @@ class TestOperatorBotServiceContract:
     async def test_stop_closes_bot_session_then_cancels_task(self) -> None:
         """``stop()`` calls ``bot.stop()`` first, then ``super().stop()`` cancels the task."""
         with (
-            patch("weather_forecast.operator_bot.service.OperatorBot") as mock_bot_cls,
+            patch("weather_forecast.services.telegrambot.OperatorBot") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
             bot = mock_bot_cls.return_value
             bot.start = AsyncMock()
             bot.stop = AsyncMock()
-            from weather_forecast.operator_bot import OperatorBotService
-            from weather_forecast.service import ServiceStatus
+            from weather_forecast.services import ServiceStatus
+            from weather_forecast.services.telegrambot import OperatorBotService
 
-            svc = OperatorBotService(MagicMock(), MagicMock())
+            svc = OperatorBotService(MagicMock(), MagicMock(), MagicMock())
             await svc.start()
             await asyncio.sleep(0)  # let _run enter bot.start()
             assert svc.status == ServiceStatus.RUNNING
@@ -197,9 +281,9 @@ class TestOperatorBotServiceContract:
 
     async def test_stop_before_start_is_noop(self) -> None:
         """``stop()`` before ``start()`` is a no-op (no task, no bot)."""
-        from weather_forecast.operator_bot import OperatorBotService
-        from weather_forecast.service import ServiceStatus
+        from weather_forecast.services import ServiceStatus
+        from weather_forecast.services.telegrambot import OperatorBotService
 
-        svc = OperatorBotService(MagicMock(), MagicMock())
+        svc = OperatorBotService(MagicMock(), MagicMock(), MagicMock())
         await svc.stop()
         assert svc.status == ServiceStatus.STOPPED

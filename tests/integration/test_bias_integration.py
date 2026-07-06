@@ -39,9 +39,7 @@ def db_conn() -> sqlite3.Connection:
 
 
 @pytest.fixture(autouse=True)
-def patch_bias_get_connection(
-    monkeypatch: pytest.MonkeyPatch, db_conn: sqlite3.Connection
-) -> None:
+def patch_bias_get_connection(monkeypatch: pytest.MonkeyPatch, db_conn: sqlite3.Connection) -> None:
     """Redirect all bias module DB calls to the shared connection."""
     monkeypatch.setattr(
         "weather_forecast.engine.bias.get_connection",
@@ -111,8 +109,7 @@ def test_full_bias_pipeline(db_conn: sqlite3.Connection) -> None:
 
     # Verify DB row exists directly
     row = db_conn.execute(
-        "SELECT bias, sample_size, std FROM bias_factors "
-        "WHERE city = ? AND model_name = ?",
+        "SELECT bias, sample_size, std FROM bias_factors WHERE city = ? AND model_name = ?",
         ("Integration City", "ecmwf"),
     ).fetchone()
     assert row is not None

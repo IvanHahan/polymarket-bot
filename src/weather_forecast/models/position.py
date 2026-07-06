@@ -1,0 +1,282 @@
+"""Pydantic models for the trading bot's persisted state.
+
+The bot persists two concepts:
+
+- :class:`Position` — the risk-management unit opened by one strategy
+  signal. Carries the aggregate exit config (target_delta,
+  stop_loss_delta) and the run that opened it. Holds one or more
+  :class:`PositionLeg` rows.
+- :class:`PositionLeg` — one token we hold. A single (token_id,
+  direction) with its own entry, size, fees, and CLOB order_id. The
+  leg's P&L is computed from the leg's current_price; the position's
+  P&L is the sum of its legs' P&Ls minus aggregate fees.
+
+Today every position has exactly one leg, but the data model
+supports a single position opening multiple token orders (e.g. a
+YES+NO lock, a cross-bucket weather bet) without a schema change.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+PositionStatus = Literal["open", "closed"]
+LegDirection = Literal["YES", "NO"]
+
+
+class PositionLeg(BaseModel):
+    """One token we hold — a single (token_id, direction) exposure.
+
+    The leg is recorded in **money terms**: ``cost_usdc`` is what we spent
+    to open it and ``entry_price`` is the per-share fill price. The number
+    of tokens ("shares") is only ever needed at close time to size the
+    SELL order, where it is derived as ``cost_usdc / entry_price`` — it is
+    not persisted.
+
+    Attributes:
+        id: Position leg row id.
+        position_id: Foreign key to the aggregate :class:`Position`.
+        condition_id: Polymarket condition id (the market this leg is on).
+        token_id: Polymarket token id (the YES or NO token of the market).
+        direction: ``"YES"`` if this leg holds the YES token, ``"NO"`` if
+            it holds the NO token. Determines the P&L sign.
+        entry_price: Fill price at open (per share).
+        current_price: Latest CLOB midpoint, or ``None`` if not yet fetched.
+            Set to ``exit_price`` on close.
+        exit_price: Fill price at close, or ``None`` while the leg is open.
+        cost_usdc: USDC spent to open this leg. P&L is derived from this
+            and the entry/mark prices (no persisted share count).
+        fee_rate: Polymarket taker fee rate at open time (denormalized
+            from the order so the close path can compute the close-leg
+            fee). ``None`` for pre-fee-tracking legs.
+        fees_paid: Cumulative USDC fees on this leg — open leg at insert
+            time, close leg added at close time. ``0.0`` for pre-fee-tracking.
+        order_id: CLOB-assigned order id from the open, or ``None`` for
+            paper trades / not yet submitted.
+        status: ``"open"`` or ``"closed"``. A position with multiple
+            legs can have some open and some closed (partial close).
+        opened_at: ISO-formatted timestamp string from the DB.
+        closed_at: ISO-formatted timestamp string, or ``None`` while open.
+    """
+
+    id: int
+    position_id: int
+    condition_id: str
+    token_id: str
+    direction: LegDirection
+    entry_price: float
+    current_price: float | None = None
+    exit_price: float | None = None
+    cost_usdc: float
+    # Number of tokens held (the SELL amount). Set from the open fill
+    # (``OrderResult.filled_amount``) when the exchange reports it;
+    # otherwise estimated as ``cost_usdc / entry_price`` in dry-run.
+    shares: float
+    fee_rate: float | None = None
+    fees_paid: float = 0.0
+    order_id: str | None = None
+    status: PositionStatus = "open"
+    opened_at: str
+    closed_at: str | None = None
+
+    model_config = {"frozen": True}
+
+    @property
+    def mark_price(self) -> float | None:
+        """The price to use for P&L: current_price for open, exit_price for closed."""
+        if self.status == "closed":
+            return self.exit_price
+        return self.current_price
+
+    @property
+    def gross_pnl(self) -> float | None:
+        """The mark-to-market P&L for this leg (signed by direction).
+
+        Computed purely from money and prices — no persisted share count.
+        For a YES leg (bought at ``entry``, now worth ``mark``)::
+
+            gross = cost_usdc * (mark / entry - 1)
+
+        For a NO leg (profit when the price falls)::
+
+            gross = cost_usdc * (1 - mark / entry)
+
+        Returns ``None`` if there is no mark price or the entry price is
+        non-positive. Sign convention: positive = profit, negative = loss.
+        """
+        price = self.mark_price
+        if price is None or self.entry_price <= 0:
+            return None
+        if self.direction == "YES":
+            return self.cost_usdc * (price / self.entry_price - 1.0)
+        return self.cost_usdc * (1.0 - price / self.entry_price)
+
+    @property
+    def net_pnl(self) -> float | None:
+        """The P&L net of accumulated fees.
+
+        Returns ``None`` if there is no mark price (matches the
+        ``gross_pnl`` skip rule). The leg's fees_paid is the cumulative
+        open + close fee for this leg.
+        """
+        gross = self.gross_pnl
+        if gross is None:
+            return None
+        return gross - self.fees_paid
+
+
+class Position(BaseModel):
+    """The risk-management unit opened by one strategy signal.
+
+    A position contains one or more :class:`PositionLeg` rows. The
+    position's exit config (``target_delta``, ``stop_loss_delta``)
+    applies to the aggregate (sum of leg P&Ls).
+
+    Attributes:
+        id: Position row id.
+        run_id: UUID of the pipeline run that opened this position
+            (every position is opened by exactly one strategy signal).
+        status: ``"open"`` if any leg is open, ``"closed"`` if all legs
+            are closed. The aggregate is updated by
+            :func:`maybe_close_position` after each leg close.
+        opened_at: ISO-formatted timestamp string from the DB.
+        closed_at: ISO-formatted timestamp string, or ``None`` while open.
+        target_delta: Price improvement required (per leg) to trigger
+            a take-profit exit signal from the position monitor.
+        stop_loss_delta: Adverse price move (per leg) that triggers
+            a stop-loss exit signal. Stop-loss is price-only.
+        legs: The position's legs, ordered by creation (id ASC). The
+            list is empty only for a position whose legs have been
+            physically removed — every persisted position has at least
+            one leg in normal operation.
+    """
+
+    id: int
+    run_id: str
+    status: PositionStatus = "open"
+    opened_at: str
+    closed_at: str | None = None
+    target_delta: float = 0.20
+    stop_loss_delta: float = 0.20
+    legs: list[PositionLeg] = Field(default_factory=list)
+
+    model_config = {"frozen": False}  # legs list may be replaced on refresh
+
+    @classmethod
+    def from_db_rows(
+        cls,
+        position_row: dict[str, Any],
+        leg_rows: list[dict[str, Any]],
+    ) -> Position:
+        """Build a :class:`Position` from an aggregate row + its leg rows.
+
+        The single entry point for constructing a Position from the DB;
+        the trading service, the operator service, and the position
+        monitor all use this so there is exactly one loader.
+        """
+        legs = [
+            PositionLeg(
+                id=int(lr["id"]),
+                position_id=int(lr["position_id"]),
+                condition_id=str(lr["condition_id"]),
+                token_id=str(lr["token_id"]),
+                direction=lr["direction"],
+                entry_price=float(lr["entry_price"]),
+                current_price=(
+                    float(lr["current_price"]) if lr.get("current_price") is not None else None
+                ),
+                exit_price=(float(lr["exit_price"]) if lr.get("exit_price") is not None else None),
+                cost_usdc=float(lr["cost_usdc"]),
+                shares=float(lr["shares"]),
+                fee_rate=float(lr["fee_rate"]) if lr.get("fee_rate") is not None else None,
+                fees_paid=float(lr.get("fees_paid") or 0.0),
+                order_id=lr.get("order_id"),
+                status=lr.get("status", "open"),
+                opened_at=str(lr["opened_at"]),
+                closed_at=(str(lr["closed_at"]) if lr.get("closed_at") is not None else None),
+            )
+            for lr in leg_rows
+        ]
+        return cls(
+            id=int(position_row["id"]),
+            run_id=str(position_row["run_id"]),
+            status=position_row.get("status", "open"),
+            opened_at=str(position_row["opened_at"]),
+            closed_at=(
+                str(position_row["closed_at"])
+                if position_row.get("closed_at") is not None
+                else None
+            ),
+            target_delta=float(position_row.get("target_delta") or 0.20),
+            stop_loss_delta=float(position_row.get("stop_loss_delta") or 0.20),
+            legs=legs,
+        )
+
+    @property
+    def total_cost(self) -> float:
+        """Total USDC deployed across all legs (sum of ``cost_usdc``)."""
+        return sum(leg.cost_usdc for leg in self.legs)
+
+    @property
+    def total_fees_paid(self) -> float:
+        """Sum of leg fees (USDC) — open + close legs across all legs."""
+        return sum(leg.fees_paid for leg in self.legs)
+
+    @property
+    def open_legs(self) -> list[PositionLeg]:
+        """Legs with status='open'."""
+        return [leg for leg in self.legs if leg.status == "open"]
+
+    @property
+    def gross_pnl(self) -> float | None:
+        """Aggregate gross P&L across all legs.
+
+        Returns ``None`` if any leg is missing a mark price
+        (``current_price`` for open, ``exit_price`` for closed). The
+        skip rule matches the operator service's aggregate: positions
+        with missing marks don't contribute to the headline P&L.
+        """
+        leg_pnls: list[float] = []
+        for leg in self.legs:
+            pnl = leg.gross_pnl
+            if pnl is None:
+                return None
+            leg_pnls.append(pnl)
+        return sum(leg_pnls)
+
+    @property
+    def net_pnl(self) -> float | None:
+        """Aggregate net P&L (gross minus total fees), or None if any leg has no mark."""
+        gross = self.gross_pnl
+        if gross is None:
+            return None
+        return gross - self.total_fees_paid
+
+    def is_leg_profitable(self, leg: PositionLeg, threshold: float) -> bool:
+        """True if a leg is meaningfully in profit per the threshold.
+
+        A YES leg is profitable if its mark price has risen by
+        ``threshold`` from entry; a NO leg is profitable if it has
+        fallen by ``threshold``. Legs without a mark price are never
+        considered profitable.
+
+        The threshold is **price-based**, not P&L-based: the
+        Polymarket taker fee comes off the realised P&L on close, not
+        off the price move that triggers the take-profit.
+        """
+        price = leg.mark_price
+        if price is None:
+            return False
+        if leg.direction == "YES":
+            return price >= leg.entry_price + threshold
+        return price <= leg.entry_price - threshold
+
+
+__all__ = [
+    "LegDirection",
+    "Position",
+    "PositionLeg",
+    "PositionStatus",
+]

@@ -6,7 +6,7 @@ the pre-T-028 in-line implementation:
 - ``row_factory`` set to ``sqlite3.Row`` for dict-like column access
 - ``timeout`` set to 30 seconds
 - ``PRAGMA foreign_keys = ON`` enforced
-- Schema applied from ``migrations/001_initial.sql`` on first connection
+- Schema applied from ``db/schema.sql`` on first connection
 - File permissions set to ``0o600`` on first creation of an on-disk DB
 
 Loaded by ``db/connection.py::get_connection`` when the URL scheme is
@@ -21,18 +21,26 @@ import os
 import sqlite3
 from pathlib import Path
 
-# Path to the initial schema migration relative to this file.
-_MIGRATION_PATH = Path(__file__).parent.parent.parent.parent / "migrations" / "001_initial.sql"
+# Path to the project's single schema file (T-059). Replaces the
+# migrations/ directory and tuple-of-paths loader that the project
+# used pre-T-059. The schema uses ``CREATE TABLE IF NOT EXISTS`` and
+# ``CREATE INDEX IF NOT EXISTS`` so re-running on an already-bootstrapped
+# database is a no-op.
+_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    """Execute the SQLite initial migration SQL against *conn*.
+    """Execute the project schema against *conn*.
 
-    Safe to call repeatedly: every ``CREATE`` statement uses ``IF NOT EXISTS``.
+    Idempotent across re-runs: every ``CREATE`` uses ``IF NOT EXISTS``.
+    Uses :meth:`sqlite3.Connection.executescript` which runs the SQL
+    in a single transaction and is fine for a one-shot schema (no
+    per-statement error handling needed because the schema has no
+    ``ALTER TABLE`` statements that could fail on a re-run).
     """
-    if not _MIGRATION_PATH.exists():
-        raise FileNotFoundError(f"Migration file not found: {_MIGRATION_PATH}")
-    sql = _MIGRATION_PATH.read_text(encoding="utf-8")
+    if not _SCHEMA_PATH.exists():
+        raise FileNotFoundError(f"Schema file not found: {_SCHEMA_PATH}")
+    sql = _SCHEMA_PATH.read_text(encoding="utf-8")
     conn.executescript(sql)
 
 
@@ -52,7 +60,7 @@ def _set_permissions(db_path: str) -> None:
 
 
 def connect(database: str) -> sqlite3.Connection:
-    """Return a configured SQLite connection with the initial schema applied.
+    """Return a configured SQLite connection with the schema applied.
 
     Args:
         database: SQLite database identifier.  Use ``":memory:"`` for tests,

@@ -1,53 +1,76 @@
 # Default configuration for Weather Forecast Trading Bot
 # Override via environment variables (see .env.example) or .env file
 
-# Trading parameters
+# Trading service configuration (T-060+). Owned by TradingService;
+# Settings only exposes the typed wrapper.
 trading:
   min_edge: 0.08
   kelly_fraction: 0.25
-  max_position_size: 5.0
-  max_daily_exposure: 50.0
+  position_budget: 50.0
+  max_open_positions: 5
   min_liquidity: 500
+  target_delta: 0.20
+  stop_loss_delta: 0.20
+  # Polymarket taker-fee schedule (per-category). See engine/fees.py
+  # for the formula. ``conservative_taker: true`` models every filled
+  # share as a taker fill (worst-case PnL; best for honest backtest
+  # numbers). ``apply_to_realized_pnl: true`` subtracts accumulated
+  # fees from the realized PnL line in the operator statistics view.
+  fees:
+    by_category:
+      crypto: 0.07
+      sports: 0.03
+      finance: 0.04
+      politics: 0.04
+      economics: 0.05
+      culture: 0.05
+      weather: 0.05
+      other: 0.05
+      mentions: 0.04
+      tech: 0.04
+      geopolitics: 0.0
+    default: 0.05
+    conservative_taker: true
+    apply_to_realized_pnl: true
 
 # Model update schedule (UTC)
 schedule:
-  model_update_hours: [0, 6, 12, 18]
+  frequency_hours: 1
   pipeline_delay_minutes: 15
 
-# Forecast model weights for ensemble
-# Higher weight = more trust in that model
-models:
-  weights:
+# Weather strategy configuration (T-060+). The strategy owns this
+# config; ``Settings`` does not duplicate its fields. The scheduler
+# reads this section from ``default.yaml`` at startup.
+weather_strategy:
+  min_edge: 0.08
+  kelly_fraction: 0.25
+  min_liquidity: 500.0
+  # Forecast model weights for ensemble. Higher weight = more trust.
+  # These must be models the fetcher actually supports (best_match,
+  # ecmwf, gfs) — see fetcher/open_meteo.py. ``hrrr`` is NOT supported
+  # by the Open-Meteo forecast endpoints and is silently dropped if
+  # listed here.
+  model_weights:
+    best_match: 0.35
     ecmwf: 0.4
-    gfs: 0.35
-    hrrr: 0.25
+    gfs: 0.25
+  # Disagreement filter: skip if ensemble std > this value (Celsius).
+  ensemble_max_std: 2.0
+  # Minimum sigma floor for the fitted distribution (avoids degenerate
+  # spikes on single-model / near-perfect-agreement ensembles).
+  ensemble_min_std: 1.0
 
-# Disagreement filter: skip if ensemble std > this value (Celsius)
-ensemble:
-  max_std: 2.0
-
-# Order configuration
-orders:
-  default_type: "GTC"
-  types_allowed: ["GTC", "GTD", "FOK", "IOC"]
-
-# Micro-bet rules (gopfan2-style simplified)
-micro_bets:
-  enabled: false
-  buy_yes_max_price: 0.15
-  buy_no_min_price: 0.45
-  max_size: 3.0
-
-# Exit rules
-exit:
-  # Exit if price moves this much toward position (lock in profit)
+# Position monitor (T-049) — exit delta and stop-loss defaults. The
+# runtime value is read from settings.position_monitor.
+position_monitor:
   price_target_delta: 0.20
-  # Hold to resolution if price_target not hit
-  hold_to_resolution: true
+  stop_loss_delta: 0.20
 
-# Operator interface (Telegram bot, T-043; see ADR-006)
-# Off by default — must be enabled explicitly in the environment.
-operator:
-  enabled: false
-  # telegram_bot_token: <set in .env as OPERATOR__TELEGRAM_BOT_TOKEN>
-  # telegram_chat_id: <set in .env as OPERATOR__TELEGRAM_CHAT_ID>
+# Operator interface (Telegram bot, T-043; see ADR-006).
+# The bot is always-on when the process is running and the
+# token/chat id are set via env vars:
+#   OPERATOR_BOT__TELEGRAM_BOT_TOKEN
+#   OPERATOR_BOT__TELEGRAM_CHAT_ID
+# (see OperatorBotConfig.env_prefix). The Settings field name is
+# `operator_bot`; no defaults are loaded from YAML — the empty block
+# is omitted so pydantic-settings does not pass `None` to the field.

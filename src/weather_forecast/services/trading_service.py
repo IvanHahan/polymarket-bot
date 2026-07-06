@@ -1,0 +1,620 @@
+"""Trading service — event-driven order executor.
+
+Listens to two event types on the :class:`EventBus` and executes the
+corresponding position operations:
+
+- ``position_open_request`` — open a new position (pipeline signal).
+  The request carries one or more legs with ratios; the service spreads
+  its ``position_budget`` across the ratios and BUYS each leg with USDC.
+- ``position_close`` — close a position. Emitted by the WebSocket price
+  monitor (auto take-profit / stop-loss) and any manual initiator. The
+  service closes **every** open leg of the position.
+
+All order placement goes through :class:`ClobClientWrapper`; all
+persistence goes through the async ``queries`` module.  The service is
+the **single process-level owner** of CLOB write operations — no other
+module calls ``place_market_order``.
+
+Money model
+-----------
+The open path is denominated entirely in USDC: a leg stores
+``cost_usdc`` (what was spent) and ``entry_price`` (per-share fill).
+The token count ("shares") is **never persisted** — it is derived as
+``cost_usdc / entry_price`` only inside the close path, because that is
+the one place the CLOB demands a token quantity (the SELL amount).
+
+Lifecycle
+---------
+The service subclasses :class:`Service` (the process-level async
+abstraction) and overrides :meth:`start` / :meth:`stop` directly: it is
+a pure event subscriber, so ``start`` subscribes to the bus and marks
+``RUNNING``, and ``stop`` unsubscribes and cancels in-flight handler
+tasks — there is no long-running ``_run`` task blocking on a gate.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from weather_forecast.db import queries_async
+from weather_forecast.db.async_connection import get_async_connection
+from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
+from weather_forecast.events import get_bus
+from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
+from weather_forecast.services.service import Service, ServiceStatus
+
+if TYPE_CHECKING:
+    from weather_forecast.db.async_connection import AsyncConnection
+    from weather_forecast.trader.clob import ClobClientWrapper
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Event payload models
+# ---------------------------------------------------------------------------
+
+
+class OpenLeg(BaseModel):
+    """One leg of an open request — a single BUY of one token.
+
+    ``ratio`` is this leg's share of the service's ``position_budget``
+    (e.g. 0.25 means spend 25% of the budget on this leg). The service
+    converts ratios to USDC; no share count crosses this boundary.
+
+    Attributes:
+        condition_id: Polymarket market this leg is on.
+        token_id: The YES or NO token to buy.
+        side: ``BUY_YES`` or ``BUY_NO`` (both are CLOB BUYs denominated in USDC).
+        price: Target / estimated fill price for the leg.
+        ratio: Fraction of ``position_budget`` to spend on this leg (0, 1].
+        forecast_prob: Audit-only model probability for the traded side.
+        market_price: Audit-only side midpoint at signal time.
+    """
+
+    condition_id: str = Field(min_length=1)
+    token_id: str = Field(min_length=1)
+    side: Literal["BUY_YES", "BUY_NO"]
+    price: float = Field(ge=0.01, le=0.99)
+    ratio: float = Field(gt=0.0, le=1.0)
+    forecast_prob: float | None = Field(default=None, ge=0.0, le=1.0)
+    market_price: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class OpenRequest(BaseModel):
+    """Payload for ``position_open_request`` events.
+
+    A position is opened with one or more legs. The service owns
+    ``position_budget``; each leg spends ``ratio * position_budget``
+    USDC. The strategy decides the ratios; the service decides the
+    money.
+    """
+
+    run_id: str = Field(min_length=1)
+    legs: list[OpenLeg] = Field(min_length=1)
+    category: str | None = None
+
+
+class CloseRequest(BaseModel):
+    """Payload for ``position_close`` events.
+
+    Carries only the ``position_id``; the service closes **every** open
+    leg of that position (selling the tokens held on each). Used by both
+    the WebSocket monitor's auto take-profit/stop-loss and any manual
+    close initiator.
+    """
+
+    position_id: int = Field(gt=0)
+
+
+# ---------------------------------------------------------------------------
+# Event type constants
+# ---------------------------------------------------------------------------
+
+_EVENT_OPEN = "position_open_request"
+_EVENT_CLOSE = "position_close"
+_EVENT_OPENED = "position_opened"
+_EVENT_CLOSED = "position_closed"
+
+
+# ---------------------------------------------------------------------------
+# Outbound event payloads
+# ---------------------------------------------------------------------------
+
+
+class PositionOpenedEvent(BaseModel):
+    """Payload for ``position_opened`` events.
+
+    Notifies the position watcher that a position (with one or more
+    legs) is now open and should be watched. The watcher only needs the
+    ``position_id`` (it reloads from the DB); the rest is informational.
+    """
+
+    position_id: int = Field(gt=0)
+
+
+class PositionClosedEvent(BaseModel):
+    """Payload for ``position_closed`` events.
+
+    Emitted when a position's legs have been closed. The bus consumer
+    (the position watcher) uses this to refresh its watch list.
+    """
+
+    position_id: int = Field(gt=0)
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
+class TradingServiceConfig(BaseSettings):
+    """Configuration for the trading service.
+
+    Attributes:
+        min_edge: Minimum edge threshold for placing a trade (forecast
+            probability vs market price). The strategy reads this via
+            ``settings.trading.min_edge`` and passes it to
+            :func:`weather_forecast.engine.edge.detect_edge`.
+        kelly_fraction: Kelly-criterion safety multiplier. The strategy
+            reads this via ``settings.trading.kelly_fraction`` and passes
+            it to :func:`weather_forecast.trader.sizing.compute_kelly_fraction`;
+            the resulting fraction becomes the leg's ``ratio`` on the bus
+            payload, and the TradingService multiplies by ``position_budget``
+            to get the USDC amount.
+        min_liquidity: Minimum order book liquidity (USDC) required to
+            consider a market tradeable. The strategy reads this via
+            ``settings.trading.min_liquidity`` when filtering markets.
+        target_delta: Default take-profit delta for positions opened
+            by this service.
+        stop_loss_delta: Default stop-loss delta for positions opened
+            by this service.
+        position_budget: Bankroll used to size each position (USD).
+        max_open_positions: Maximum number of concurrently open positions.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore", env_prefix="TRADING__")
+
+    min_edge: float = Field(default=0.08, ge=0.0, le=1.0)
+    kelly_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
+    min_liquidity: float = Field(default=500.0, ge=0.0)
+    target_delta: float = Field(default=0.20, ge=0.0, le=1.0)
+    stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
+    position_budget: float = Field(default=50.0, gt=0.0)
+    max_open_positions: int = Field(default=5, gt=0)
+    fees: FeesConfig = Field(default_factory=FeesConfig)
+
+
+# ---------------------------------------------------------------------------
+# Service
+# ---------------------------------------------------------------------------
+
+
+class TradingService(Service):
+    """Event-driven position executor.
+
+    Subscribes to three bus event types in :meth:`start` via the
+    global :class:`EventBus` singleton (:func:`get_bus`), spawns
+    per-event async handlers, and owns the CLOB write path for the
+    entire process.
+
+    Args:
+        config: Service-specific configuration.
+        clob: A configured :class:`ClobClientWrapper` (sync).
+    """
+
+    def __init__(
+        self,
+        config: TradingServiceConfig,
+        clob: ClobClientWrapper,
+    ) -> None:
+        super().__init__("trading", "Trading Service")
+        self._config = config
+        self._bus = get_bus()
+        self._clob = clob
+        # The fee schedule is owned by ``TradingServiceConfig.fees``.
+        # When unset (the default for tests that do not care about fee
+        # accounting) every order is placed without a fee rate and
+        # the leg rows will have NULL fee columns.
+        self._fees = config.fees
+        self._pending_tasks: set[asyncio.Task[None]] = set()
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Subscribe to bus events and mark running."""
+        if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
+            return
+        self._mark_starting()
+        self._bus.set_loop()
+        self._bus.on(_EVENT_OPEN, self._on_open_request)
+        self._bus.on(_EVENT_CLOSE, self._on_close_request)
+        self._mark_running()
+        logger.info("TradingService: subscribed and running")
+
+    async def stop(self) -> None:
+        """Unsubscribe from bus events and cancel in-flight handlers."""
+        if self._status in (ServiceStatus.STOPPED, ServiceStatus.PAUSED):
+            return
+        self._bus.off(_EVENT_OPEN, self._on_open_request)
+        self._bus.off(_EVENT_CLOSE, self._on_close_request)
+        await self._cancel_pending()
+        self._mark_stopped()
+        logger.info("TradingService: stopped")
+
+    async def _run(self) -> None:  # pragma: no cover
+        """Unused — :meth:`start` and :meth:`stop` are overridden directly."""
+        raise NotImplementedError
+
+    # ------------------------------------------------------------------
+    # Async handlers (called by bus; scheduled on the main event loop)
+    # ------------------------------------------------------------------
+
+    async def _on_open_request(self, payload: Any) -> None:
+        self._track_current_task()
+        try:
+            req = OpenRequest(**payload)
+        except Exception as exc:
+            logger.warning("TradingService: invalid open request: %s", exc)
+            return
+        await self._handle_open(req)
+
+    async def _on_close_request(self, payload: Any) -> None:
+        self._track_current_task()
+        try:
+            req = CloseRequest(**payload)
+        except Exception as exc:
+            logger.warning("TradingService: invalid close request: %s", exc)
+            return
+        await self._handle_close(req)
+
+    def _track_current_task(self) -> None:
+        """Register the running task in ``_pending_tasks`` for cleanup."""
+        task = asyncio.current_task()
+        if task is not None:
+            self._pending_tasks.add(task)
+            task.add_done_callback(self._pending_tasks.discard)
+
+    # ------------------------------------------------------------------
+    # Open path
+    # ------------------------------------------------------------------
+
+    async def _handle_open(self, req: OpenRequest) -> None:
+        """Open a new position with one or more legs (USDC in, no shares).
+
+        Each leg spends ``ratio * position_budget`` USDC. The position
+        budget is the only cap — there is no separate per-position limit
+        to scale against.
+        """
+        ratio_sum = sum(leg.ratio for leg in req.legs)
+        if ratio_sum <= 0:
+            logger.info("TradingService: skip open run=%s (all ratios <= 0)", req.run_id[:8])
+            return
+
+        conn = await get_async_connection()
+        try:
+            # ---- Max open positions check ----
+            open_count = await queries_async.count_open_positions_async(conn)
+            if open_count >= self._config.max_open_positions:
+                logger.info(
+                    "TradingService: skip open run=%s (open positions %d >= max %d)",
+                    req.run_id[:8],
+                    open_count,
+                    self._config.max_open_positions,
+                )
+                return
+
+            # ---- Idempotency: drop legs whose token already has an open leg ----
+            new_legs: list[OpenLeg] = []
+            for leg in req.legs:
+                already = await queries_async.has_open_leg_for_token_async(
+                    conn, leg.condition_id, leg.token_id
+                )
+                if already:
+                    logger.info(
+                        "TradingService: drop leg token=%s (already open)",
+                        leg.token_id[:8],
+                    )
+                    continue
+                new_legs.append(leg)
+            if not new_legs:
+                return
+
+            # ---- USDC per leg: ratio * position_budget ----
+            fee_rate = (
+                resolve_fee_rate(req.category, self._fees) if self._fees is not None else None
+            )
+
+            # ---- Place every leg's BUY order first (amounts are USDC) ----
+            # (leg, result, cost_usdc, entry_price, shares)
+            filled: list[tuple[OpenLeg, Any, float, float, float]] = []
+            for leg in new_legs:
+                cost_usdc = leg.ratio * self._config.position_budget
+                if cost_usdc <= 0:
+                    continue
+                result = await self._place_order(
+                    leg.token_id, leg.price, cost_usdc, leg.side, fee_rate=fee_rate
+                )
+                if result is None:
+                    continue
+                entry_price = result.price
+                if entry_price is None or not (0.01 <= entry_price <= 0.99):
+                    entry_price = leg.price
+                # Shares held: from the exchange fill in live mode, or
+                # estimated from USDC / entry_price in dry-run (filled_amount=0).
+                if result.filled_amount and result.filled_amount > 0:
+                    shares = float(result.filled_amount)
+                elif entry_price > 0:
+                    shares = cost_usdc / entry_price
+                else:
+                    shares = 0.0
+                if shares <= 0:
+                    logger.warning(
+                        "TradingService: could not derive shares for token=%s (cost=%.2f, entry=%.4f)",
+                        leg.token_id[:8],
+                        cost_usdc,
+                        entry_price,
+                    )
+                    continue
+                filled.append((leg, result, cost_usdc, entry_price, shares))
+            if not filled:
+                return
+
+            # ---- Insert the position aggregate, then one leg per fill ----
+            try:
+                position_id = await queries_async.insert_position_async(
+                    conn,
+                    {
+                        "run_id": req.run_id,
+                        "status": "open",
+                        "target_delta": self._config.target_delta,
+                        "stop_loss_delta": self._config.stop_loss_delta,
+                    },
+                )
+                for leg, result, cost_usdc, entry_price, shares in filled:
+                    direction: Literal["YES", "NO"] = "YES" if leg.side == "BUY_YES" else "NO"
+                    await queries_async.insert_position_leg_async(
+                        conn,
+                        {
+                            "position_id": position_id,
+                            "condition_id": leg.condition_id,
+                            "token_id": leg.token_id,
+                            "direction": direction,
+                            "entry_price": entry_price,
+                            "current_price": entry_price,
+                            "cost_usdc": cost_usdc,
+                            "shares": shares,
+                            "status": "open",
+                            "fee_rate": result.fee_rate,
+                            "fees_paid": result.fee_amount,
+                            "order_id": result.order_id,
+                        },
+                    )
+            except Exception:
+                logger.exception("TradingService: DB insert failed for open run=%s", req.run_id[:8])
+                return
+
+            logger.info(
+                "TradingService: opened position id=%d run=%s legs=%d",
+                position_id,
+                req.run_id[:8],
+                len(filled),
+            )
+            self._bus.emit(_EVENT_OPENED, {"position_id": position_id})
+        finally:
+            await conn.close()
+
+    # ------------------------------------------------------------------
+    # Close path (auto take-profit / stop-loss + manual)
+    # ------------------------------------------------------------------
+
+    async def _handle_close(self, req: CloseRequest) -> None:
+        """Close every open leg of a position.
+
+        Loads the full :class:`Position` (aggregate + legs) and SELLs
+        each open leg's recorded ``shares`` at the current midpoint.
+        Failures on individual legs are logged but do not abort the
+        others. After all legs are closed the position aggregate is
+        marked closed.
+        """
+        conn = await get_async_connection()
+        try:
+            data = await queries_async.get_position_with_legs_async(conn, req.position_id)
+            if data is None:
+                logger.warning(
+                    "TradingService: position %d does not exist",
+                    req.position_id,
+                )
+                return
+            position = Position.from_db_rows(data["position"], data["legs"])
+            open_legs = [leg for leg in position.legs if leg.status == "open"]
+            if not open_legs:
+                logger.warning(
+                    "TradingService: position %d has no open legs",
+                    req.position_id,
+                )
+                return
+
+            for leg in open_legs:
+                exit_price = await self._resolve_exit_price_for_leg(leg)
+                if exit_price is None:
+                    continue
+                result = await self._place_order(
+                    leg.token_id, exit_price, leg.shares, "SELL", fee_rate=leg.fee_rate
+                )
+                if result is None:
+                    continue
+                close_fee = self._close_fee_for_leg_for_position(leg, exit_price)
+                await self._record_close_leg(
+                    conn,
+                    req.position_id,
+                    leg.id,
+                    exit_price,
+                    leg.token_id,
+                    leg.condition_id,
+                    close_fee,
+                )
+        finally:
+            await conn.close()
+
+    # ------------------------------------------------------------------
+    # Shared helpers
+    # ------------------------------------------------------------------
+
+    async def _place_order(
+        self,
+        token_id: str,
+        price: float,
+        amount: float,
+        side: str,
+        *,
+        fee_rate: float | None = None,
+    ) -> Any | None:
+        """Place a market order via the CLOB wrapper.
+
+        Returns the :class:`OrderResult` on success, or ``None`` if
+        the order failed / was rejected. ``fee_rate`` is forwarded to
+        the CLOB wrapper so the result carries the taker-fee estimate
+        that downstream code persists on the leg row.
+
+        ``amount`` follows market-order semantics:
+            - BUY (BUY_YES / BUY_NO): USDC to spend.
+            - SELL (closes): token count to sell (derived by the caller
+              as ``cost_usdc / entry_price``).
+        """
+        from weather_forecast.models.trade import OrderResult
+
+        try:
+            result: OrderResult = await asyncio.to_thread(
+                self._clob.place_market_order,
+                token_id,
+                amount,
+                side,
+                fee_rate=fee_rate,
+                price=price,
+            )
+        except Exception as exc:
+            logger.exception(
+                "TradingService: place_market_order raised for token=%s: %s",
+                token_id[:8],
+                exc,
+            )
+            return None
+
+        if result.status not in SUCCESS_ORDER_STATUSES:
+            logger.warning(
+                "TradingService: order rejected token=%s status=%s",
+                token_id[:8],
+                result.status,
+            )
+            return None
+
+        return result
+
+    async def _resolve_exit_price_for_leg(self, leg: PositionLeg) -> float | None:
+        """Fetch the current midpoint; fall back to the cached current_price.
+
+        Returns ``None`` if neither source has a valid price.
+        """
+        try:
+            mid = await asyncio.to_thread(self._clob.get_midpoint_price, leg.token_id)
+        except Exception:
+            mid = None
+
+        if mid is not None and 0.01 <= mid <= 0.99:
+            return mid
+        if leg.current_price is not None:
+            return leg.current_price
+        return None
+
+    async def _record_close_leg(
+        self,
+        conn: AsyncConnection,
+        position_id: int,
+        leg_id: int,
+        exit_price: float,
+        token_id: str,
+        condition_id: str,
+        close_fee: float = 0.0,
+    ) -> None:
+        """Mark a leg closed; if all legs closed, close the position aggregate.
+
+        The ``close_fee`` is added to ``position_legs.fees_paid``
+        atomically with the close (open-leg fee was already persisted
+        when the leg was opened). After closing, we ask
+        ``maybe_close_position_async`` to mark the aggregate closed
+        iff every leg is closed.
+        """
+        try:
+            await queries_async.close_leg_async(conn, leg_id, exit_price, additional_fees=close_fee)
+        except Exception as exc:
+            logger.exception(
+                "TradingService: failed to close leg %d (position %d): %s",
+                leg_id,
+                position_id,
+                exc,
+            )
+            return
+
+        try:
+            await queries_async.maybe_close_position_async(conn, position_id)
+        except Exception as exc:
+            logger.exception(
+                "TradingService: maybe_close_position failed for %d: %s",
+                position_id,
+                exc,
+            )
+
+        logger.info(
+            "TradingService: closed leg %d (position %d) at %.4f (close_fee=%.4f)",
+            leg_id,
+            position_id,
+            exit_price,
+            close_fee,
+        )
+        self._bus.emit(
+            _EVENT_CLOSED,
+            {
+                "position_id": position_id,
+                "token_id": token_id,
+                "condition_id": condition_id,
+            },
+        )
+
+    @staticmethod
+    def _close_fee_for_leg_for_position(leg: PositionLeg, exit_price: float) -> float:
+        """Compute the close-leg fee (USDC) for a leg close.
+
+        The fee formula is share-based (``C * rate * p * (1-p)``); the
+        share count is read from the leg (recorded at open).
+        """
+        if leg.fee_rate is None:
+            return 0.0
+        return compute_taker_fee(leg.shares, exit_price, leg.fee_rate)
+
+    async def _cancel_pending(self) -> None:
+        """Cancel all in-flight handler tasks and wait for them to finish."""
+        if not self._pending_tasks:
+            return
+        for t in self._pending_tasks:
+            t.cancel()
+        await asyncio.gather(*self._pending_tasks, return_exceptions=True)
+
+
+__all__ = [
+    "CloseRequest",
+    "OpenLeg",
+    "OpenRequest",
+    "PositionClosedEvent",
+    "PositionOpenedEvent",
+    "TradingService",
+    "TradingServiceConfig",
+]

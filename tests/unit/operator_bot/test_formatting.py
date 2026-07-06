@@ -6,20 +6,27 @@ Two things must hold:
   2. The renderers produce MarkdownV2-safe strings (no raw
      underscores / asterisks / brackets in the output that would
      break the parser).
+
+T-059: ``format_positions`` consumes :class:`Position` (a list of
+:class:`PositionLeg` rows). Single-leg positions work without a
+code change; multi-leg positions render one line per leg.
 """
 
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 
 import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
+from weather_forecast.jobs import JobSnapshot  # noqa: E402
+from weather_forecast.models.position import Position, PositionLeg  # noqa: E402
 from weather_forecast.operator.models import (  # noqa: E402
     CloseResult,
     CloseResults,
-    PositionView,
+    StatisticsView,
 )
 from weather_forecast.operator_bot.formatting import (  # noqa: E402
     escape_md2,
@@ -27,8 +34,13 @@ from weather_forecast.operator_bot.formatting import (  # noqa: E402
     format_close_results,
     format_positions,
     format_scheduler,
+    format_services,
+    format_statistics,
 )
-from weather_forecast.scheduler import JobSnapshot  # noqa: E402
+from weather_forecast.services.service import (  # noqa: E402
+    ServiceSnapshot,
+    ServiceStatus,
+)
 
 # ---------------------------------------------------------------------------
 # escape_md2
@@ -79,60 +91,74 @@ class TestFormatPositions:
         assert "__" not in out.replace("\\\\_", "").replace("__", "")
 
     def test_single_position(self) -> None:
-        p = PositionView(
+        leg = PositionLeg(
             id=1,
-            trade_id="t1",
+            position_id=1,
             condition_id="c1",
             token_id="tok1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.55,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
-            market_question="Will the temperature in London be 22°C?",
+        )
+        p = Position(
+            id=1,
+            run_id="r1",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
         assert "Open positions" in out
         assert "#1" in out
         assert "0.5000" in out
         assert "0.5500" in out
-        assert "Will the temperature" in out
-        # No raw underscores in the question text (would break parser).
-        # The question has none anyway, but this pins the invariant.
+        assert "c1" in out
 
     def test_escapes_market_question_special_chars(self) -> None:
-        """A question with reserved chars is rendered with backslashes."""
-        p = PositionView(
+        """Reserved chars in condition_id are escaped."""
+        leg = PositionLeg(
             id=2,
-            trade_id="t2",
-            condition_id="c2",
+            position_id=2,
+            condition_id="cond (special)_chars",
             token_id="tok2",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
             current_price=0.40,
-            size=2.0,
+            cost_usdc=20.0,
+            shares=50.0,
             opened_at="2026-07-03 12:00:00",
-            market_question="Will it rain (or hail)?",
+        )
+        p = Position(
+            id=2,
+            run_id="r2",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
-        # Parentheses must be escaped.
+        # Parentheses in the (truncated) condition display are escaped.
         assert "\\(" in out
         assert "\\)" in out
-        # But the text content is still there.
-        assert "rain" in out
-        assert "hail" in out
 
     def test_handles_no_current_price(self) -> None:
-        p = PositionView(
+        leg = PositionLeg(
             id=3,
-            trade_id="t3",
+            position_id=3,
             condition_id="c3",
             token_id="tok3",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=None,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
+        )
+        p = Position(
+            id=3,
+            run_id="r3",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
         # The "no current price" marker is present.
@@ -140,52 +166,96 @@ class TestFormatPositions:
 
     def test_uses_short_id_when_no_question(self) -> None:
         """A position without a cached question falls back to condition_id prefix."""
-        p = PositionView(
+        leg = PositionLeg(
             id=4,
-            trade_id="t4",
+            position_id=4,
             condition_id="abc12345xyz",
             token_id="tok4",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.50,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
-            market_question=None,
+        )
+        p = Position(
+            id=4,
+            run_id="r4",
+            opened_at="2026-07-03 12:00:00",
+            legs=[leg],
         )
         out = format_positions([p])
         assert "abc12345" in out
 
     def test_pluralisation(self) -> None:
         """``Total:`` line uses ``position`` / ``positions`` correctly."""
-        one = PositionView(
+        leg1 = PositionLeg(
             id=1,
-            trade_id="t1",
+            position_id=1,
             condition_id="c1",
             token_id="tok1",
-            side="BUY",
+            direction="YES",
             entry_price=0.50,
             current_price=0.50,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
-        out = format_positions([one])
+        p1 = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg1])
+        out = format_positions([p1])
         # Singular: 1 open position (no 's' before the trailing chars).
         assert out.endswith("1 open position")
 
-        two = PositionView(
+        leg2 = PositionLeg(
             id=2,
-            trade_id="t2",
+            position_id=2,
             condition_id="c2",
             token_id="tok2",
-            side="SELL",
+            direction="NO",
             entry_price=0.50,
             current_price=0.50,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
-        out = format_positions([one, two])
+        p2 = Position(id=2, run_id="r2", opened_at="2026-07-03 12:00:00", legs=[leg2])
+        out = format_positions([p1, p2])
         # Plural: 2 open positions
         assert out.endswith("2 open positions")
+
+    def test_multi_leg_position_renders_one_line_per_leg(self) -> None:
+        """A position with 2 legs renders both legs as separate entries."""
+        leg1 = PositionLeg(
+            id=10,
+            position_id=5,
+            condition_id="c1",
+            token_id="yes-tok",
+            direction="YES",
+            entry_price=0.30,
+            current_price=0.35,
+            cost_usdc=10.0,
+            shares=33.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        leg2 = PositionLeg(
+            id=11,
+            position_id=5,
+            condition_id="c1",
+            token_id="no-tok",
+            direction="NO",
+            entry_price=0.70,
+            current_price=0.65,
+            cost_usdc=10.0,
+            shares=14.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        p = Position(id=5, run_id="r5", opened_at="2026-07-03 12:00:00", legs=[leg1, leg2])
+        out = format_positions([p])
+        # Two legs -> two lines, both with the same position id prefix.
+        assert "YES" in out
+        assert "NO" in out
+        # One position aggregate
+        assert "1 open position" in out
 
 
 # ---------------------------------------------------------------------------
@@ -265,7 +335,7 @@ class TestFormatCloseResults:
 
 def _snapshot(
     *,
-    job_id: str = "trading_pipeline",
+    job_id: str = "weather_strategy",
     name: str = "Trading Pipeline",
     status: str = "idle",
     is_paused: bool = False,
@@ -329,3 +399,217 @@ class TestFormatScheduler:
         """A job that never ran shows an em dash for last / next run."""
         out = format_scheduler([_snapshot()])
         assert "—" in out
+
+
+# ---------------------------------------------------------------------------
+# format_services
+# ---------------------------------------------------------------------------
+
+
+def _service(
+    *,
+    service_id: str = "operator_bot",
+    name: str = "Operator Bot",
+    status: ServiceStatus = ServiceStatus.RUNNING,
+    is_paused: bool = False,
+    last_error: str | None = None,
+    started_at: datetime | None = None,
+) -> ServiceSnapshot:
+    """Build a ServiceSnapshot stand-in for the formatter tests."""
+    return ServiceSnapshot(
+        service_id=service_id,
+        name=name,
+        status=status,
+        is_paused=is_paused,
+        last_error=last_error,
+        started_at=started_at,
+    )
+
+
+class TestFormatServices:
+    """The service registry status renderer."""
+
+    def test_empty_list(self) -> None:
+        out = format_services([])
+        assert "Services" in out
+        assert "No registered services" in out
+
+    def test_running_service_shows_green_dot(self) -> None:
+        out = format_services([_service(status=ServiceStatus.RUNNING)])
+        assert "Operator Bot" in out
+        assert "running" in out
+        assert "🟢" in out
+
+    def test_paused_service_shows_pause_icon(self) -> None:
+        out = format_services([_service(status=ServiceStatus.STOPPED, is_paused=True)])
+        # The effective status word is "paused" even though the underlying
+        # execution status is "stopped".
+        assert "paused" in out
+        assert "⏸️" in out
+
+    def test_starting_service_shows_running_icon(self) -> None:
+        out = format_services([_service(status=ServiceStatus.STARTING)])
+        assert "starting" in out
+        assert "🔄" in out
+
+    def test_failed_service_shows_error(self) -> None:
+        out = format_services(
+            [
+                _service(
+                    status=ServiceStatus.FAILED,
+                    last_error="connection refused",
+                )
+            ]
+        )
+        assert "❌" in out
+        assert "connection refused" in out
+
+    def test_stopped_service_shows_empty_icon(self) -> None:
+        out = format_services([_service(status=ServiceStatus.STOPPED)])
+        assert "stopped" in out
+        assert "⚪" in out
+
+    def test_started_at_rendered_when_set(self) -> None:
+        out = format_services([_service(started_at=datetime(2026, 7, 4, 12, 0, tzinfo=UTC))])
+        assert "started:" in out
+        # Hyphen is a MarkdownV2 reserved char; the formatter escapes it.
+        assert "2026\\-07\\-04" in out
+
+    def test_started_at_absent_for_never_started(self) -> None:
+        out = format_services([_service(started_at=None)])
+        assert "started:" not in out
+
+    def test_service_id_is_rendered(self) -> None:
+        out = format_services([_service(service_id="price_monitor")])
+        # Underscore in the service id is escaped for MarkdownV2.
+        assert "price\\_monitor" in out
+
+    def test_name_with_special_chars_is_escaped(self) -> None:
+        """A service name with a dot / parenthesis is escaped for MarkdownV2."""
+        out = format_services([_service(name="v3.0 (prod)")])
+        assert "v3\\.0" in out
+        assert "\\(" in out
+        assert "\\)" in out
+
+    def test_long_error_is_truncated(self) -> None:
+        """A 200-char error is truncated to 80 chars to keep the message compact."""
+        long_err = "x" * 200
+        out = format_services([_service(status=ServiceStatus.FAILED, last_error=long_err)])
+        # The escaped prefix is 80 x's (no special chars).
+        assert f"error: {'x' * 80}" in out
+        assert "x" * 81 not in out
+
+
+def _stats(
+    *,
+    pnl: float = 0.0,
+    unrealized_pnl: float = 0.0,
+    realized_profit: float = 0.0,
+    realized_loss: float = 0.0,
+    fees_paid: float = 0.0,
+    open_count: int = 0,
+    closed_count: int = 0,
+) -> StatisticsView:
+    """Build a StatisticsView for formatter tests."""
+    return StatisticsView(
+        pnl=pnl,
+        unrealized_pnl=unrealized_pnl,
+        realized_profit=realized_profit,
+        realized_loss=realized_loss,
+        fees_paid=fees_paid,
+        open_count=open_count,
+        closed_count=closed_count,
+    )
+
+
+class TestFormatStatistics:
+    """The P&L statistics renderer."""
+
+    def test_all_zero_renders_with_unsigned_amounts(self) -> None:
+        out = format_statistics(_stats())
+        assert "Statistics" in out
+        assert "PnL: `$0.00`" in out
+        assert "Unrealized: `$0.00`" in out
+        assert "Realized profit: `$0.00`" in out
+        assert "Realized loss: `$0.00`" in out
+
+    def test_positive_pnl_has_plus_prefix(self) -> None:
+        out = format_statistics(_stats(pnl=12.50, unrealized_pnl=12.50))
+        assert "PnL: `+$12.50`" in out
+        assert "Unrealized: `+$12.50`" in out
+
+    def test_negative_pnl_has_minus_prefix(self) -> None:
+        out = format_statistics(_stats(pnl=-3.20, unrealized_pnl=-3.20))
+        assert "PnL: `-$3.20`" in out
+        assert "Unrealized: `-$3.20`" in out
+
+    def test_realized_loss_is_negative_even_for_magnitude(self) -> None:
+        """Realized loss keeps the minus sign so profit + loss = net realized."""
+        out = format_statistics(_stats(realized_loss=-7.50))
+        assert "Realized loss: `-$7.50`" in out
+
+    def test_realized_profit_is_non_negative(self) -> None:
+        out = format_statistics(_stats(realized_profit=5.00))
+        assert "Realized profit: `+$5.00`" in out
+
+    def test_mixed_signs(self) -> None:
+        out = format_statistics(
+            _stats(
+                pnl=14.80,
+                unrealized_pnl=20.00,
+                realized_profit=10.00,
+                realized_loss=-15.20,
+            )
+        )
+        assert "PnL: `+$14.80`" in out
+        assert "Unrealized: `+$20.00`" in out
+        assert "Realized profit: `+$10.00`" in out
+        assert "Realized loss: `-$15.20`" in out
+
+    def test_coverage_line_singular(self) -> None:
+        """One open + one closed -> no 's' suffix on either noun."""
+        out = format_statistics(_stats(open_count=1, closed_count=1))
+        assert "1 open position / 1 closed position" in out
+        assert "positions" not in out.split("_Coverage:")[1]
+
+    def test_coverage_line_plural(self) -> None:
+        out = format_statistics(_stats(open_count=3, closed_count=2))
+        assert "3 open positions / 2 closed positions" in out
+
+    def test_zero_coverage_pluralises_engishly(self) -> None:
+        """Zero is pluralised as '0 positions' in English."""
+        out = format_statistics(_stats(open_count=0, closed_count=0))
+        assert "0 open positions / 0 closed positions" in out
+
+    def test_two_decimal_precision(self) -> None:
+        """Sub-cent values are rounded to 2 decimal places."""
+        out = format_statistics(_stats(pnl=0.123))
+        assert "$0.12" in out
+        assert "$0.123" not in out
+
+    def test_fees_paid_zero_renders_unsigned(self) -> None:
+        """Zero fees -> the line shows $0.00 (no sign)."""
+        out = format_statistics(_stats())
+        assert "Fees paid: `$0.00`" in out
+
+    def test_fees_paid_positive_renders_unsigned(self) -> None:
+        """Positive fees are shown without a ``+`` sign (a cost, not a gain)."""
+        out = format_statistics(_stats(fees_paid=1.25))
+        assert "Fees paid: `$1.25`" in out
+        # Make sure no ``+`` prefix snuck in
+        assert "Fees paid: `+$" not in out
+
+    def test_fees_paid_in_layout(self) -> None:
+        """The ``Fees paid`` line is placed after ``Realized loss`` and before the coverage line."""
+        out = format_statistics(_stats(fees_paid=2.50, open_count=1, closed_count=1))
+        lines = out.splitlines()
+        # Find indices of the three relevant lines
+        idx_loss = next(i for i, line in enumerate(lines) if line.startswith("Realized loss"))
+        idx_fees = next(i for i, line in enumerate(lines) if line.startswith("Fees paid"))
+        idx_cov = next(i for i, line in enumerate(lines) if line.startswith("_Coverage:"))
+        assert idx_loss < idx_fees < idx_cov
+
+    def test_fees_paid_sub_cent_rounds_down(self) -> None:
+        """Sub-cent fee values are rendered as ``$0.00`` (clamped, not negative)."""
+        out = format_statistics(_stats(fees_paid=0.0001))
+        assert "Fees paid: `$0.00`" in out

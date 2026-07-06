@@ -30,7 +30,7 @@ dependencies = [
     "pydantic-settings>=2.2.0",
     "psycopg[binary]>=3.1,<4",
     "py-clob-client>=0.17.0",
-    "websocket-client>=1.7.0",
+    "websockets>=12,<14",
     "apscheduler>=3.10.0",
     "pyyaml>=6.0.0",
 ]
@@ -102,7 +102,7 @@ module = "py_clob_client.*"
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = "websocket.*"
+module = "websockets.*"
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

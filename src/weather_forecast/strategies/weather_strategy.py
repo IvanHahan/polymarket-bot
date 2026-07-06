@@ -1,0 +1,598 @@
+"""Weather forecast trading strategy.
+
+Owns the full opportunity-discovery pipeline:
+  fetch forecasts -> bias correction -> ensemble -> probabilities ->
+  market discovery -> edge detection -> Kelly sizing -> emit signals
+
+Designed as a :class:`Job` subclass so it can be registered directly
+with the :class:`GlobalScheduler` and run on a cron schedule.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+import httpx
+from pydantic import BaseModel, Field
+
+from weather_forecast.city_registry import CityRegistry
+from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
+from weather_forecast.engine.edge import detect_edge
+from weather_forecast.engine.ensemble import compute_ensemble
+from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
+from weather_forecast.events import get_bus
+from weather_forecast.fetcher.gamma import GammaClient
+from weather_forecast.fetcher.open_meteo import fetch_ensemble
+from weather_forecast.jobs.job import JobContext, JobResult, Schedule
+from weather_forecast.models.forecast import EnsembleForecast, Forecast
+from weather_forecast.strategies.base import Strategy
+from weather_forecast.trader.clob import ClobClientConfig, ClobClientWrapper
+from weather_forecast.trader.sizing import compute_kelly_fraction
+
+if TYPE_CHECKING:
+    from weather_forecast.city_registry import CityRecord
+    from weather_forecast.models.market import Market
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [
+    (0, 15),
+    (6, 15),
+    (12, 15),
+    (18, 15),
+]
+
+_DEFAULT_SCHEDULE = Schedule(trigger_times=DEFAULT_TRIGGER_TIMES)
+
+
+class WeatherStrategyConfig(BaseModel):
+    """Self-contained configuration for the weather strategy.
+
+    Every knob the strategy reads at runtime lives here. The strategy
+    never reaches for a global aggregator — the scheduler (or a test)
+    builds a ``WeatherStrategyConfig`` instance and injects it via
+    ``__init__``.
+
+    The :class:`ClobClientConfig` field is the only nested config and
+    it is the *third-class owner* of the CLOB knobs: the wrapper
+    consumes it directly and the strategy just passes it through. No
+    other service/job config duplicates any of these fields.
+
+    Attributes:
+        min_edge: Minimum forecast-vs-market edge required to trade.
+        kelly_fraction: Kelly safety multiplier.
+        min_liquidity: Minimum order-book liquidity (USDC) for a
+            market to be considered.
+        model_weights: Per-model weight for the ensemble. Missing
+            models default to weight 1.0.
+        ensemble_min_std: Minimum sigma floor applied when fitting the
+            probability distribution (prevents a degenerate spike).
+        ensemble_max_std: Standard-deviation threshold above which the
+            ensemble is flagged ``low`` confidence.
+        clob: CLOB wrapper configuration (mode, credentials, order
+            policy). Owned by :class:`ClobClientWrapper`.
+    """
+
+    min_edge: float = Field(default=0.08, ge=0.0, le=1.0)
+    kelly_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
+    min_liquidity: float = Field(default=500.0, ge=0.0)
+    model_weights: dict[str, float] = Field(default_factory=dict)
+    ensemble_min_std: float = Field(default=1.0, gt=0.0)
+    ensemble_max_std: float = Field(default=2.0, gt=0.0)
+    clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
+
+
+@dataclass
+class CityResult:
+    """Result of a single strategy execution for one city.
+
+    Attributes:
+        city: Human-readable city name.
+        run_id: UUID of the strategy run.
+        success: Whether the city completed without fatal errors.
+        error: Error message if success is False.
+        signals_found: Number of signals emitted.
+    """
+
+    city: str
+    run_id: str
+    success: bool = True
+    error: str = ""
+    signals_found: int = 0
+
+
+class WeatherStrategy(Strategy):
+    """Weather forecast trading strategy.
+
+    Schedulable :class:`Job` that runs the full opportunity-discovery
+    pipeline for all configured cities.  Each city is processed
+    independently; a failure in one city does not affect others.
+
+    Usage (scheduled)::
+
+        registry = get_city_registry()
+        config = WeatherStrategyConfig(...)
+        strategy = WeatherStrategy(registry=registry, config=config)
+        await strategy.run(JobContext())   # via GlobalScheduler
+
+    Usage (direct)::
+
+        strategy = WeatherStrategy(registry=registry)
+        results = await strategy.run_cities(city_keys=["london"])
+    """
+
+    def __init__(
+        self,
+        registry: CityRegistry,
+        schedule: Schedule | None = None,
+        config: WeatherStrategyConfig | None = None,
+    ) -> None:
+        super().__init__(
+            job_id="weather_strategy",
+            name="Weather Strategy",
+            schedule=schedule or _DEFAULT_SCHEDULE,
+        )
+        self._registry = registry
+        self._config = config or WeatherStrategyConfig()
+
+    # ------------------------------------------------------------------
+    # Job interface (used by GlobalScheduler)
+    # ------------------------------------------------------------------
+
+    async def execute(self, context: JobContext) -> JobResult:
+        """Run the strategy for all active cities.
+
+        Called by :meth:`Job.run` — the standard entry point for the
+        :class:`GlobalScheduler`.  Returns a :class:`JobResult` with
+        per-city detail in ``data["cities"]``.
+        """
+        results = await self._run_cities()
+        all_success = all(r.success for r in results)
+        return JobResult(
+            success=all_success,
+            data={
+                "cities": [asdict(r) for r in results],
+                "total": len(results),
+                "signals": sum(r.signals_found for r in results),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Public convenience entry point (used by scripts)
+    # ------------------------------------------------------------------
+
+    async def run_cities(
+        self,
+        city_keys: list[str] | None = None,
+    ) -> list[CityResult]:
+        """Run the strategy for specific cities and return detailed results.
+
+        Args:
+            city_keys: Optional list of city keys to restrict to.
+                If ``None``, processes all active cities.
+
+        Returns:
+            List of :class:`CityResult`, one per city.
+        """
+        return await self._run_cities(city_keys)
+
+    # ------------------------------------------------------------------
+    # Internal: orchestrator for all cities
+    # ------------------------------------------------------------------
+
+    async def _run_cities(
+        self,
+        city_keys: list[str] | None = None,
+    ) -> list[CityResult]:
+        cfg = self._config
+
+        active = self._registry.active()
+        if city_keys is not None:
+            cities = {k: v for k, v in active.items() if k in city_keys}
+        else:
+            cities = dict(active)
+
+        if not cities:
+            logger.warning("No active cities configured")
+            return []
+
+        run_id = str(uuid.uuid4())
+        logger.info("[%s] Starting strategy run for %d city(s)", run_id, len(cities))
+
+        clob_wrapper = ClobClientWrapper(cfg.clob)
+        gamma_client = GammaClient(min_liquidity=cfg.min_liquidity)
+
+        results: list[CityResult] = []
+        async with httpx.AsyncClient(timeout=30.0) as http_client:
+            for city_key, city_cfg in cities.items():
+                try:
+                    result = await self._run_city(
+                        city_key,
+                        city_cfg,
+                        run_id,
+                        http_client,
+                        clob_wrapper,
+                        gamma_client,
+                    )
+                    results.append(result)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception(
+                        "[%s] Unhandled error in %s strategy",
+                        run_id,
+                        city_cfg.name,
+                    )
+                    results.append(
+                        CityResult(
+                            city=city_cfg.name,
+                            run_id=run_id,
+                            success=False,
+                            error=str(exc),
+                        )
+                    )
+
+        total_signals = sum(r.signals_found for r in results)
+        logger.info(
+            "[%s] Strategy run complete: %d cities, %d signals",
+            run_id,
+            len(results),
+            total_signals,
+        )
+
+        return results
+
+    # ------------------------------------------------------------------
+    # Internal: single-city pipeline
+    # ------------------------------------------------------------------
+
+    async def _run_city(
+        self,
+        city_key: str,
+        city_cfg: CityRecord,
+        run_id: str,
+        http_client: httpx.AsyncClient,
+        clob_wrapper: ClobClientWrapper,
+        gamma_client: GammaClient,
+    ) -> CityResult:
+        logger.info("[%s] Processing %s", run_id, city_cfg.name)
+
+        # -- Fetch + bias-correct --
+        ensemble = await self._fetch_and_correct(city_key, city_cfg, run_id, http_client)
+        if ensemble is None:
+            return CityResult(
+                city=city_cfg.name, run_id=run_id, success=False, error="Forecast fetch failed"
+            )
+
+        # -- Discover markets --
+        markets = await self._find_markets(city_cfg, run_id, gamma_client)
+        if not markets:
+            logger.info("[%s] No markets found for %s", run_id, city_cfg.name)
+            return CityResult(city=city_cfg.name, run_id=run_id)
+
+        logger.info("[%s] Found %d market(s) for %s", run_id, len(markets), city_cfg.name)
+
+        # -- Process each market (concurrently) --
+        tasks = [
+            self._evaluate_market(m, ensemble, city_cfg, run_id, clob_wrapper)
+            for m in markets
+        ]
+        results = await asyncio.gather(*tasks)
+        signals_found = sum(results)
+
+        return CityResult(city=city_cfg.name, run_id=run_id, signals_found=signals_found)
+
+    # ------------------------------------------------------------------
+    # Internal: forecast fetch + bias correction
+    # ------------------------------------------------------------------
+
+    async def _fetch_and_correct(
+        self,
+        city_key: str,
+        city_cfg: CityRecord,
+        run_id: str,
+        http_client: httpx.AsyncClient,
+    ) -> EnsembleForecast | None:
+        logger.info("[%s] Fetching forecasts for %s", run_id, city_cfg.name)
+
+        cfg = self._config
+        try:
+            ensemble = await fetch_ensemble(
+                client=http_client,
+                city=city_cfg.name,
+                lat=city_cfg.lat,
+                lon=city_cfg.lon,
+                models=list(cfg.model_weights.keys()) or ["best_match", "ecmwf", "gfs"],
+                days=2,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("[%s] Forecast fetch failed for %s: %s", run_id, city_cfg.name, exc)
+            return None
+
+        bias_factors = load_bias_factors_for_city(city_cfg.name)
+        if bias_factors:
+            corrected: dict[str, Forecast] = {}
+            for model_name, forecast in ensemble.model_forecasts.items():
+                factor = bias_factors.get(model_name)
+                if factor is not None:
+                    corrected[model_name] = apply_bias(forecast, factor)
+                    logger.debug(
+                        "[%s] Applied bias correction for %s/%s: %.3f°C",
+                        run_id,
+                        city_cfg.name,
+                        model_name,
+                        factor.bias,
+                    )
+                else:
+                    corrected[model_name] = forecast
+            ensemble = EnsembleForecast(
+                city=ensemble.city,
+                lat=ensemble.lat,
+                lon=ensemble.lon,
+                model_forecasts=corrected,
+            )
+
+        return ensemble
+
+    # ------------------------------------------------------------------
+    # Internal: market discovery
+    # ------------------------------------------------------------------
+
+    async def _find_markets(
+        self,
+        city_cfg: CityRecord,
+        run_id: str,
+        gamma_client: GammaClient,
+    ) -> list[Market]:
+        try:
+            markets = await gamma_client.fetch_weather_markets_async()
+            city_markets = markets.filter_by_city(city_cfg.name)
+            filtered = city_markets.filter_by_liquidity(
+                self._config.min_liquidity
+            )
+            return list(filtered)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "[%s] Market discovery failed for %s: %s",
+                run_id,
+                city_cfg.name,
+                exc,
+            )
+            return []
+
+    # ------------------------------------------------------------------
+    # Internal: evaluate a single market (edge + Kelly + emit)
+    # ------------------------------------------------------------------
+
+    async def _evaluate_market(
+        self,
+        market: Market,
+        ensemble: EnsembleForecast,
+        city_cfg: CityRecord,
+        run_id: str,
+        clob_wrapper: ClobClientWrapper,
+    ) -> bool:
+        cfg = self._config
+
+        if market.bucket_temp is None:
+            logger.debug(
+                "[%s] Skipping market %s: no bucket temperature",
+                run_id,
+                market.condition_id[:8],
+            )
+            return False
+
+        # ---- Resolve target forecast date from market expiration ----
+        target_date = self._resolve_target_date(market, ensemble)
+        if target_date is None:
+            logger.debug(
+                "[%s] Skipping market %s: no matching forecast date",
+                run_id,
+                market.condition_id[:8],
+            )
+            return False
+
+        try:
+            ensemble_result = compute_ensemble(
+                ensemble,
+                target_date=target_date,
+                model_weights=cfg.model_weights,
+                max_std=cfg.ensemble_max_std,
+            )
+        except ValueError as exc:
+            logger.warning(
+                "[%s] Ensemble computation failed for %s: %s",
+                run_id,
+                city_cfg.name,
+                exc,
+            )
+            return False
+
+        if ensemble_result.confidence == "low":
+            logger.info(
+                "[%s] Skipping %s: low confidence (std=%.2f)",
+                run_id,
+                city_cfg.name,
+                ensemble_result.std,
+            )
+            return False
+
+        distribution = fit_normal(ensemble_result, min_std=cfg.ensemble_min_std)
+
+        bucket_low = market.bucket_temp - 1.0
+        bucket_high = market.bucket_temp + 1.0
+        buckets = [bucket_low, market.bucket_temp, bucket_high]
+
+        try:
+            bucket_probs = map_to_buckets(distribution, buckets)
+        except ValueError as exc:
+            logger.warning(
+                "[%s] Bucket mapping failed for %s: %s",
+                run_id,
+                city_cfg.name,
+                exc,
+            )
+            return False
+
+        # ---- Exact key match: find the bucket where bucket_temp is the lower bound ----
+        target_key = f"{market.bucket_temp}–{market.bucket_temp + 1.0}°C"
+        forecast_prob = bucket_probs.probabilities.get(target_key)
+
+        if forecast_prob is None:
+            logger.debug(
+                "[%s] No matching bucket for market temp %.1f",
+                run_id,
+                market.bucket_temp,
+            )
+            return False
+
+        yes_token_id = market.token_ids.get("Yes")
+        if not yes_token_id:
+            logger.debug("[%s] No YES token for market %s", run_id, market.condition_id[:8])
+            return False
+        no_token_id = market.token_ids.get("No")
+
+        # ---- Fetch the YES midpoint (the reference price for edge detection) ----
+        try:
+            yes_price = await asyncio.to_thread(
+                clob_wrapper.get_midpoint_price, yes_token_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[%s] Failed to get YES price for %s: %s",
+                run_id,
+                market.condition_id[:8],
+                exc,
+            )
+            return False
+
+        # A degenerate midpoint (0.0 or >=1.0) means the book is one-sided or
+        # empty — there is no tradeable price. Treat it as "no price" rather
+        # than a 100%-edge opportunity.
+        if not (0.0 < yes_price < 1.0):
+            logger.info(
+                "[%s] Skipping %s: degenerate YES midpoint %.4f",
+                run_id,
+                market.condition_id[:8],
+                yes_price,
+            )
+            return False
+
+        # ---- Edge detection (forecast vs the YES price) ----
+        signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
+        if signal is None:
+            logger.debug(
+                "[%s] No edge for %s: forecast=%.4f yes=%.4f",
+                run_id,
+                market.condition_id[:8],
+                forecast_prob,
+                yes_price,
+            )
+            return False
+
+        # ---- Resolve the side-relevant price, probability, and target token ----
+        # BUY_YES trades the YES token; BUY_NO trades the NO token. The order
+        # price, the recorded entry price, and Kelly must all be computed
+        # against the *side being traded*, not the YES price.
+        side = signal.value
+        if side == "BUY_YES":
+            side_price = yes_price
+            side_prob = forecast_prob
+            target_price = min(yes_price + 0.01, 0.99)
+            token_id = yes_token_id
+        else:  # BUY_NO
+            if not no_token_id:
+                logger.debug(
+                    "[%s] No NO token for market %s", run_id, market.condition_id[:8]
+                )
+                return False
+            try:
+                no_price = await asyncio.to_thread(
+                    clob_wrapper.get_midpoint_price, no_token_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[%s] Failed to get NO price for %s: %s",
+                    run_id,
+                    market.condition_id[:8],
+                    exc,
+                )
+                return False
+            if not (0.0 < no_price < 1.0):
+                logger.info(
+                    "[%s] Skipping %s: degenerate NO midpoint %.4f",
+                    run_id,
+                    market.condition_id[:8],
+                    no_price,
+                )
+                return False
+            side_price = no_price
+            side_prob = 1.0 - forecast_prob
+            # Buy NO eagerly: pay a cent above the NO midpoint.
+            target_price = min(no_price + 0.01, 0.99)
+            token_id = no_token_id
+
+        # ---- Kelly computation (side-aware: side_prob vs side_price) ----
+        f_kelly = compute_kelly_fraction(
+            side_prob,
+            side_price,
+            fraction=cfg.kelly_fraction,
+        )
+        if f_kelly <= 0:
+            logger.debug(
+                "[%s] Kelly <= 0 for %s: prob=%.4f price=%.4f",
+                run_id,
+                market.condition_id[:8],
+                side_prob,
+                side_price,
+            )
+            return False
+
+        # ---- Emit signal ----
+        get_bus().emit(
+            "position_open_request",
+            {
+                "run_id": run_id,
+                "legs": [
+                    {
+                        "condition_id": market.condition_id,
+                        "token_id": token_id,
+                        "side": side,
+                        "price": target_price,
+                        "ratio": f_kelly,
+                        "forecast_prob": side_prob,
+                        "market_price": side_price,
+                    }
+                ],
+                "category": None,
+            },
+        )
+        logger.info(
+            "[%s] Signal emitted for %s: %s prob=%.4f price=%.4f kelly=%.4f",
+            run_id,
+            market.condition_id[:8],
+            signal,
+            side_prob,
+            side_price,
+            f_kelly,
+        )
+        return True
+
+    @staticmethod
+    def _resolve_target_date(market: Market, ensemble: EnsembleForecast) -> str | None:
+        """Resolve the forecast target date from a market's expiration date.
+
+        Polymarket weather markets typically resolve the day after the
+        weather event.  The forecast target date is therefore
+        ``expiration_date - 1 day``. Returns ``None`` when the resolved
+        date is not present in any model forecast — skipping the market
+        rather than silently evaluating the wrong day.
+        """
+        market_event_date = (market.expiration_date.date() - timedelta(days=1)).isoformat()
+        for fc in ensemble.model_forecasts.values():
+            if market_event_date in fc.dates:
+                return market_event_date
+        return None

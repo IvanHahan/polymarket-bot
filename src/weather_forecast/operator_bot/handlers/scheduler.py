@@ -25,6 +25,7 @@ import logging
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup
 
+from weather_forecast.jobs import GlobalScheduler
 from weather_forecast.operator_bot.callbacks import SchedulerJobCallback, StatusCallback
 from weather_forecast.operator_bot.formatting import format_scheduler
 from weather_forecast.operator_bot.keyboards import (
@@ -32,7 +33,6 @@ from weather_forecast.operator_bot.keyboards import (
     scheduler_keyboard,
     status_menu_keyboard,
 )
-from weather_forecast.scheduler import GlobalScheduler
 
 logger = logging.getLogger(__name__)
 

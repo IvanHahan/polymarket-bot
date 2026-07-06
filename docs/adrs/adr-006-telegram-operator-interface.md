@@ -87,9 +87,11 @@ session).
   duplicates the qmark→pyformat translation from `db/queries.py::_execute`;
   the SQL is extracted to `db/_sql_translation.py` to keep one source of
   truth.
-- **Follow-ups.** Add a `cancel_open_order` action for the (currently
-  un-tracked) case of an unfilled limit order on the CLOB; the
-  `positions` table assumes a filled position exists. Add a `side` column
+- **Follow-ups.** Open order management was considered for the (currently
+  un-tracked) case of an unfilled limit order on the CLOB. With the switch
+  to FOK market orders (no resting orders), this is no longer a concern —
+  orders either fill immediately or are cancelled. The `positions` table
+  assumes a filled position exists. Add a `side` column
   to `positions` if the join to `trades` shows up on profiler metrics. A
   shared `DailyExposureTracker` via a DB row would let the operator and
   the pipeline enforce the same daily cap (currently each process has its

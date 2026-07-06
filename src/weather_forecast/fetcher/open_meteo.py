@@ -12,12 +12,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 
@@ -28,6 +31,7 @@ from weather_forecast.models.forecast import EnsembleForecast, Forecast
 BASE_URL_FORECAST = "https://api.open-meteo.com/v1/forecast"
 BASE_URL_ECMWF = "https://api.open-meteo.com/v1/ecmwf"
 BASE_URL_GFS = "https://api.open-meteo.com/v1/gfs"
+BASE_URL_ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
 
 DEFAULT_FORECAST_DAYS = 2
 DEFAULT_TEMPERATURE_UNIT = "celsius"
@@ -84,6 +88,18 @@ def _cache_key(lat: float, lon: float, model: str, days: int) -> str:
 def _cache_path(lat: float, lon: float, model: str, days: int) -> Path:
     """Return the filesystem path for a cached forecast response."""
     key = _cache_key(lat, lon, model, days)
+    return CACHE_DIR / f"{key}.json"
+
+
+def _archive_cache_key(lat: float, lon: float, start_date: str, end_date: str) -> str:
+    """Build a deterministic cache key for an archive request."""
+    payload = f"archive:{lat:.6f}:{lon:.6f}:{start_date}:{end_date}"
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _archive_cache_path(lat: float, lon: float, start_date: str, end_date: str) -> Path:
+    """Return the filesystem path for a cached archive response."""
+    key = _archive_cache_key(lat, lon, start_date, end_date)
     return CACHE_DIR / f"{key}.json"
 
 
@@ -280,9 +296,7 @@ def _parse_hourly_to_daily_max(
     if not isinstance(times, list):
         raise OpenMeteoParseError(f"Missing or invalid 'time' in {model_name} hourly data")
     if not isinstance(temperatures, list):
-        raise OpenMeteoParseError(
-            f"Missing or invalid '{temp_field}' in {model_name} hourly data"
-        )
+        raise OpenMeteoParseError(f"Missing or invalid '{temp_field}' in {model_name} hourly data")
     if len(times) != len(temperatures):
         raise OpenMeteoParseError(
             f"Mismatched lengths in {model_name}: times={len(times)}, temps={len(temperatures)}"
@@ -462,9 +476,7 @@ async def fetch_ensemble(
             model_forecasts[model] = result
 
     if not model_forecasts:
-        raise OpenMeteoError(
-            f"All model fetches failed for {city}: {'; '.join(errors)}"
-        )
+        raise OpenMeteoError(f"All model fetches failed for {city}: {'; '.join(errors)}")
 
     # Log partial failures but don't raise — engine can work with partial data
     if errors:
@@ -476,6 +488,192 @@ async def fetch_ensemble(
         lat=lat,
         lon=lon,
         model_forecasts=model_forecasts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Archive (historical) API — one request per location, multiple models
+# ---------------------------------------------------------------------------
+
+# Models returned by the archive API vs their names in the forecast API.
+# The key is the forecast-side name (used in bias_factors table),
+# the value is the archive API model identifier.
+ARCHIVE_MODEL_MAP: dict[str, str] = {
+    "best_match": "best_match",
+    "ecmwf": "ecmwf",
+    "gfs": "gfs_seamless",
+}
+
+
+def _parse_archive_response(
+    city: str,
+    lat: float,
+    lon: float,
+    data: dict[str, Any],
+    models: list[str],
+) -> list[Forecast]:
+    """Parse an archive API response into per-model Forecast objects.
+
+    The archive endpoint returns a single ``daily`` block with model-specific
+    temperature arrays (``temperature_2m_max`` for best_match,
+    ``temperature_2m_max_ecmwf`` for ECMWF, etc.).
+
+    Args:
+        city: Human-readable city name.
+        lat: Latitude.
+        lon: Longitude.
+        data: Raw JSON response from the archive API.
+        models: List of forecast-side model names to extract.
+
+    Returns:
+        List of ``Forecast``, one per model that has data.
+
+    Raises:
+        OpenMeteoParseError: If no model data can be parsed.
+    """
+    daily = data.get("daily")
+    if not isinstance(daily, dict):
+        raise OpenMeteoParseError("Missing or invalid 'daily' field in archive response")
+
+    dates = daily.get("time")
+    if not isinstance(dates, list):
+        raise OpenMeteoParseError("Missing or invalid 'time' in archive daily data")
+
+    forecasts: list[Forecast] = []
+    for model in models:
+        archive_name = ARCHIVE_MODEL_MAP.get(model, model)
+        if model == "best_match":
+            temps = daily.get("temperature_2m_max")
+        else:
+            temps = daily.get(f"temperature_2m_max_{archive_name}")
+
+        if not isinstance(temps, list) or not temps:
+            logger.warning("No temperature data for model %s in archive response", model)
+            continue
+        if not dates:
+            logger.warning("No date data in archive response")
+            continue
+        if len(temps) != len(dates):
+            logger.warning(
+                "Mismatched lengths for model %s: dates=%d, temps=%d",
+                model,
+                len(dates),
+                len(temps),
+            )
+            continue
+
+        try:
+            forecasts.append(
+                Forecast(
+                    city=city,
+                    lat=lat,
+                    lon=lon,
+                    model_name=model,
+                    temperatures=[float(t) for t in temps],
+                    dates=[str(d) for d in dates],
+                )
+            )
+        except (ValueError, TypeError) as exc:
+            logger.warning("Failed to parse archive data for model %s: %s", model, exc)
+            continue
+
+    if not forecasts:
+        raise OpenMeteoParseError(f"No valid model data in archive response for {city}")
+
+    return forecasts
+
+
+async def fetch_historical_ensemble(
+    client: httpx.AsyncClient,
+    city: str,
+    lat: float,
+    lon: float,
+    models: list[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    use_cache: bool = True,
+    cache_ttl_hours: int = CACHE_TTL_HOURS,
+) -> EnsembleForecast:
+    """Fetch historical daily max temperatures from the Open-Meteo archive API.
+
+    Makes a single request that returns data for all requested models
+    (best_match, ECMWF, GFS) for the given date range.
+
+    Results are cached on disk keyed by ``(lat, lon, start_date, end_date)``.
+    Since archive data never changes, consider using a longer ``cache_ttl_hours``
+    in production.
+
+    Args:
+        client: Async httpx client to use for the request.
+        city: Human-readable city name.
+        lat: Latitude of the location.
+        lon: Longitude of the location.
+        models: List of model identifiers to fetch. Defaults to all three.
+        start_date: Start of the historical range (inclusive). Defaults to 60 days ago.
+        end_date: End of the historical range (inclusive). Defaults to today.
+        use_cache: Whether to read from / write to the filesystem cache.
+        cache_ttl_hours: Cache time-to-live in hours.
+
+    Returns:
+        EnsembleForecast with one Forecast per model that had data.
+
+    Raises:
+        OpenMeteoError: On network, HTTP, parsing, or retry exhaustion errors.
+    """
+    if start_date is None:
+        start_date = date.today() - timedelta(days=60)
+    if end_date is None:
+        end_date = date.today()
+
+    start_str = start_date.isoformat()
+    end_str = end_date.isoformat()
+    model_list = models if models is not None else ["best_match", "ecmwf", "gfs"]
+
+    if use_cache:
+        cache_file = _archive_cache_path(lat, lon, start_str, end_str)
+        if _is_cache_valid(cache_file, cache_ttl_hours):
+            cached = _read_cache(cache_file)
+            if cached is not None:
+                try:
+                    forecasts = _parse_archive_response(city, lat, lon, cached, model_list)
+                    return EnsembleForecast(
+                        city=city,
+                        lat=lat,
+                        lon=lon,
+                        model_forecasts={f.model_name: f for f in forecasts},
+                    )
+                except (ValueError, TypeError, OpenMeteoParseError):
+                    pass
+
+    archive_models: list[str] = []
+    for m in model_list:
+        archive_name = ARCHIVE_MODEL_MAP.get(m, m)
+        if archive_name not in archive_models:
+            archive_models.append(archive_name)
+
+    params: dict[str, Any] = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": start_str,
+        "end_date": end_str,
+        "daily": "temperature_2m_max",
+        "temperature_unit": DEFAULT_TEMPERATURE_UNIT,
+        "timezone": DEFAULT_TIMEZONE,
+    }
+    if archive_models:
+        params["models"] = ",".join(archive_models)
+
+    raw = await _http_get_with_retry(client, BASE_URL_ARCHIVE, params)
+
+    if use_cache:
+        _write_cache(_archive_cache_path(lat, lon, start_str, end_str), raw)
+
+    forecasts = _parse_archive_response(city, lat, lon, raw, model_list)
+    return EnsembleForecast(
+        city=city,
+        lat=lat,
+        lon=lon,
+        model_forecasts={f.model_name: f for f in forecasts},
     )
 
 

@@ -85,6 +85,71 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 - Dependencies: None
 - Notes: Pre-flight for Session A. Landed on `feature/postgres-docker` (same branch as the Session A cluster) per the option in the previous handoff. Smoke test (no wallet key, dry-run=True) succeeded; smoke test (no wallet key, dry-run=False) raised `WalletNotConfiguredError` as expected.
 
+## T-058 — [feature] Fee-aware position monitor take-profit
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-04, completed 2026-07-04
+- Scope: scope.md § In Scope (position monitoring)
+- Design: design.md §3.2 (Services — Monitor)
+- Acceptance criteria:
+  - ✅ `PositionWatch` dataclass gains `fee_rate` and `open_fee` fields
+  - ✅ `_should_exit` requires positive net P&L after estimated close fee + open fee
+  - ✅ Stop-loss stays price-only (no fee check)
+  - ✅ Pre-fee-tracking positions (`fee_rate is NULL`) skip the fee check
+  - ✅ All existing tests pass; 5 new tests in `TestShouldExitFeeAware`
+- Evidence: Commit `50b2a0c` on `feature/price-monitor-service`; `src/weather_forecast/services/position_monitor.py`; 929 tests passing at commit time
+- Dependencies: T-057 (fee tracking)
+- Notes: Fee-aware exit prevents locking in small net losses after taker fees.
+
+## T-059 — [refactor] Multi-leg positions (replace trades with position_legs)
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-04, completed 2026-07-05
+- Scope: scope.md § In Scope (position management)
+- Design: design.md §3.2 (Database Layer, Services)
+- Acceptance criteria:
+  - ✅ `positions` table with `position_legs` child table (replaces `trades`)
+  - ✅ `positions.run_id` is TEXT with no FK constraint
+  - ✅ Position lifecycle: open → partial_filled → filled → closed, with per-leg tracking
+  - ✅ `trades` table and all `trades`-related queries/functions removed
+  - ✅ All 851 unit tests pass at commit time; no regressions
+- Evidence: Commit `4df7041` on `feature/multi-leg-positions`; `src/weather_forecast/db/schema.sql`
+- Dependencies: T-058
+- Notes: Enables multiple condition IDs per position (required for Polymarket's per-token CLOB model).
+
+## T-060a — [refactor] Drop unused tables (runs, forecasts, markets)
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-05, completed 2026-07-05
+- Scope: scope.md § In Scope (database schema)
+- Design: design.md §3.2 (Database Layer)
+- Acceptance criteria:
+  - ✅ `runs`, `forecasts`, `markets` tables dropped from schema
+  - ✅ `positions.run_id` changed from FK to free-form TEXT
+  - ✅ All associated query functions removed: `insert_run`, `update_run_status`, `insert_forecast`, `get_recent_forecasts`, `insert_market`, `get_market_question`
+  - ✅ `weather_strategy.py` no longer writes to those tables
+  - ✅ `trading_service.py` no longer carries `market_question`
+  - ✅ `scripts/metrics.py` rewritten to date-filter on `positions.opened_at`
+  - ✅ All 835 tests pass; no regressions from 851 baseline (16 tests dropped for deleted functions)
+- Evidence: Commit `459d9d6` on `feature/multi-leg-positions`; 12 files, +145/-690
+- Dependencies: T-059
+- Notes: Only 3 tables remain (bias_factors, positions, position_legs). Every table has at least one consumer outside metrics.py.
+
+## T-060 — [feature] Daily bias recalculation job
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-05, completed 2026-07-05
+- Scope: scope.md § In Scope (bias correction automation)
+- Design: design.md §3.2 (Engine — Bias, Jobs)
+- Acceptance criteria:
+  - ✅ `fetch_historical_ensemble` in `fetcher/open_meteo.py` hits `archive-api.open-meteo.com/v1/archive`
+  - ✅ Returns per-model Forecast objects (best_match, ecmwf, gfs) from a single HTTP call
+  - ✅ `BiasRecalculationJob(Job)` iterates active cities daily at 03:00 UTC
+  - ✅ Per-city isolation: one city failure doesn't block others
+  - ✅ Calls `recalculate_bias_for_city` (sync) after async NOAA + archive fetches
+  - ✅ Results persisted to `bias_factors` table via existing upsert
+  - ✅ `start_scheduler()` registers the bias job alongside WeatherStrategy
+  - ✅ All 856 unit tests pass; mypy clean on new code; 0 regressions
+- Evidence: Commit `5f2783e` on `feature/bias-recalculation-job`; 6 files, +803/-9
+- Dependencies: T-059, T-060a
+- Notes: The bias correction loop is now fully closed — the job feeds `bias_factors`, the strategy reads them. No manual triggers needed.
+
 ---
 
 ## Active — Dockerization & Postgres Migration (cluster)
@@ -464,8 +529,8 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 - Scope: scope.md § In Scope (CLOB API order placement)
 - Design: design.md §3.2 (Trader Layer), §2.1 (Fail Safe principle)
 - Acceptance criteria:
-  - ✅ `src/trader/clob.py` `place_limit_order()` submits limit orders via CLOB API
-  - ✅ Supports order types: GTC, GTD, FOK, IOC
+  - ✅ `src/trader/clob.py` `place_market_order()` submits FOK market orders via CLOB API
+  - ✅ Supports order types: FOK, FAK, GTC, GTD, IOC
   - ✅ `DRY_RUN=true` mode: validates order but does NOT submit (logs instead)
   - ✅ Validates order params before submission (price in [0.01, 0.99], size > 0)
   - ✅ Returns `OrderResult` with order_id, status, filled amount
@@ -725,7 +790,7 @@ None currently.
   - ✅ `db/queries.py` is otherwise **unchanged** (the sync pipeline path keeps using it)
   - ✅ `db/connection.py`, `db/sqlite_backend.py`, `db/postgres_backend.py` are **unchanged**
   - ✅ New `src/weather_forecast/operator/` subpackage with `__init__.py`, `models.py` (Pydantic `PositionView`, `CloseResult`, `CloseResults`), `service.py` (`OperatorService` with `async def` methods: `list_open_positions`, `get_position_view`, `close_position_manual`, `close_all_positions`, `close_profitable_positions`)
-  - ✅ `OperatorService` uses `queries_async` and `asyncio.to_thread` for the CLOB client (`get_midpoint_price`, `place_limit_order`)
+  - ✅ `OperatorService` uses `queries_async` and `asyncio.to_thread` for the CLOB client (`get_midpoint_price`, `place_market_order`)
   - ✅ `close_position_manual` in dry-run: returns `CloseResult(success=True, status="dry_run")`; DB row is marked closed (so the UI stops showing it). In live mode with order failure: returns `CloseResult(success=False)`; DB row is **not** marked closed
   - ✅ `close_all_positions` continues on per-position failure (one bad row does not abort the rest) — matches the "one-city failure ≠ pipeline failure" convention
   - ✅ `close_profitable_positions` filters by `is_profitable(threshold)` where `threshold = settings.exit_.price_target_delta`; for `BUY` side: `current_price >= entry_price + threshold`; for `SELL` side (rare): `current_price <= entry_price - threshold`; no current_price → not profitable
@@ -734,7 +799,7 @@ None currently.
   - ✅ All `pytest --ignore=tests/integration` tests pass (existing 410 + new async tests)
   - ✅ Coverage on `operator/`, `db/_sql_translation.py`, `db/sqlite_async_backend.py`, `db/postgres_async_backend.py`, `db/async_connection.py`, `db/queries_async.py` ≥80% (per methodology §6)
   - ✅ `ruff` / `mypy` clean on changed files
-  - ✅ `asyncio.to_thread` usage in `operator/` is limited to the 2 expected sites (`get_midpoint_price`, `place_limit_order`); verified by `grep -r "asyncio.to_thread" src/weather_forecast/operator/`
+  - ✅ `asyncio.to_thread` usage in `operator/` is limited to the 2 expected sites (`get_midpoint_price`, `place_market_order`); verified by `grep -r "asyncio.to_thread" src/weather_forecast/operator/`
 - Evidence: (will be added) — file paths + commit hash + test count + coverage report
 - Dependencies: T-041 (✅), T-038 (✅), T-039 (✅)
 - Notes: **Sync `db/queries.py` and the pipeline path are explicitly out of scope** — keeps the T-029 cross-driver audit and T-036 smoke test valid. The async layer is a parallel API following the same dual-dialect pattern as `migrations/001_initial.sql` vs `001_initial.postgres.sql`.
@@ -864,10 +929,102 @@ None currently.
 
 ---
 
+## T-049 — [feature] PriceMonitorService with async websockets + startup position check
+
+- Owner: AI Assistant
+- Status: 🔵→✅ 100% | Dates: started 2026-07-03, completed 2026-07-03
+- Scope: scope.md § In Scope (WebSocket position monitoring)
+- Design: ADR-008 (T-047); collapses the previous `trader.monitor.PriceMonitor` into a single Service
+- Acceptance criteria:
+  - ✅ **`src/weather_forecast/trader/monitor.py` deleted** — the old `PriceMonitor` class (thread-based, sync `websocket-client`) and the dead `install_sigterm_handler` shim are removed
+  - ✅ **`src/weather_forecast/trader/service.py` (new, ~330 LoC)** defines `PriceMonitorService(Service)`. Lifecycle driven by the base class's default `start()`: `_run()` queries the DB for open positions via `queries_async.get_open_positions_with_metadata`; if any exist, marks `RUNNING` and runs the WS reconnect loop; if none, returns immediately and the done-callback marks `STOPPED`. No `start()` or `stop()` overrides — the base class's defaults do the right thing
+  - ✅ **Uses the async `websockets` library** (`websockets>=12,<14`) instead of sync `websocket-client`. The WS loop is a single coroutine inside `_run` — no worker thread, no `threading.Event`, no `asyncio.to_thread` wrappers. Cancellation (via `super().stop()`) propagates through the WS loop; the `async with websockets.connect(...)` context manager closes the connection cleanly
+  - ✅ **Public model types retained as module-level**: `PositionWatch` (dataclass), `ExitSignal` (plain class), `_should_exit` (pure function). Re-exported from `trader/__init__.py` for any future consumer. `MonitorError` is dropped (no longer needed — `websockets` is a hard dep, no lazy import guard)
+  - ✅ **Reconnection with exponential backoff** (`_INITIAL_BACKOFF_SECONDS` → `* _BACKOFF_MULTIPLIER` up to `_MAX_BACKOFF_SECONDS`). Resets on successful connect. Caught exceptions: `ConnectionClosed` and any other `Exception`
+  - ✅ **Exit-signal callback is log-only** (`_on_exit`). The broader close-on-signal flow (close the position when the price target is hit) is deferred to a follow-up task that introduces the in-process `EventBus` + trade manager
+  - ✅ **`src/weather_forecast/operator/service.py` factors `_row_to_position_view(row)`** (the row-to-view mapping is now a single source of truth shared between `OperatorService.list_open_positions` and `PriceMonitorService._run`)
+  - ✅ **`src/weather_forecast/main.py._build_services`** always registers `PriceMonitorService(price_target_delta=settings.exit_.price_target_delta)`. Registration order: bot first, monitor second → `stop_all` stops the monitor first (network thread dies before the bot session closes)
+  - ✅ **`pyproject.toml`**: `websocket-client>=1.7.0` removed from `dependencies`; `websockets>=12,<14` added. The `[[tool.mypy.overrides]]` for `websocket.*` is renamed to `websockets.*`
+  - ✅ **`AGENTS.md`** Stack line: `websocket-client` → `websockets (async)`
+  - ✅ **`docs/DESIGN.md` §1.3** Technology Stack WebSocket row updated
+  - ✅ **Tests**: `tests/unit/trader/test_monitor.py` (16 tests) and `tests/integration/test_monitor_integration.py` deleted. `tests/unit/trader/test_price_monitor_service.py` (new, 30 tests) covers: `_should_exit` (4), `PositionWatch` defaults (2), service construction (4), `_run` with no positions (2), `_run` with positions (5 — running, BUY→BUY_YES, SELL→BUY_NO, price_target_delta, subscribe-each-condition-id), `_handle_message` (9 — happy path, unknown token, non-JSON, missing price, missing token, non-numeric price, `mid` field, no-signal, callback exception), reconnection (1), full lifecycle (3 — no-positions stop, with-positions cancel, stop-before-start). Coverage on `trader/service.py` = **92%** (target ≥85% per methodology §6)
+  - ✅ **`tests/unit/test_main.py`** updated: `test_operator_disabled_registers_price_monitor`, `test_operator_enabled_registers_both_services`, `test_price_monitor_uses_exit_price_target_delta`. The patch site is `weather_forecast.trader.PriceMonitorService` (the package re-export) — patching the module path doesn't affect the function-local import in `main._build_services`
+  - ✅ All **716 unit tests pass** (was 706; +30 new in `test_price_monitor_service.py`, -16 deleted in `test_monitor.py`, -4 net from `test_main.py` adjustments)
+  - ✅ `ruff check` / `ruff format` clean on all changed files
+  - ✅ `mypy src` — zero new errors on the changed files (14 pre-existing errors in `engine/`, `health.py`, `fetcher/` are unrelated; baseline confirmed by stashing and re-running mypy)
+- Evidence: branch `feature/price-monitor-service` (branched from `main` @ `c87dcba`). New: `src/weather_forecast/trader/service.py` (~330 LoC, `PriceMonitorService`), `tests/unit/trader/test_price_monitor_service.py` (30 tests). Modified: `pyproject.toml` (dep swap + mypy override), `src/weather_forecast/main.py` (register the service), `src/weather_forecast/operator/service.py` (factor `_row_to_position_view`), `src/weather_forecast/trader/__init__.py` (re-exports), `AGENTS.md` (stack line), `docs/DESIGN.md` (§1.3 WebSocket row), `tests/unit/test_main.py` (3 updated tests). Deleted: `src/weather_forecast/trader/monitor.py`, `tests/unit/trader/test_monitor.py`, `tests/integration/test_monitor_integration.py`. Coverage on `trader/service.py` 92%; `operator/service.py` holds at 85%.
+- Dependencies: T-047 (✅), T-048 (✅)
+- Notes: **Why the async `websockets` library was a load-bearing simplification.** The first cut of this task wrapped the existing `PriceMonitor` in a `Service` adapter, with the WS loop running in a daemon thread. That kept the original sync `websocket-client` plumbing and added the bridging apparatus: a `threading.Thread` ownership field, a `threading.Event` for the worker, an `asyncio.Event` for the task, an `asyncio.to_thread(thread.join)` wrapper, and a manual `_ws.close()` call on shutdown. Switching to async `websockets` (the de-facto Python async WS library, separate from the sync `websocket-client`) eliminates the entire bridge: the WS loop becomes a single coroutine inside `_run`, and shutdown is just "cancel the task" — the `async with websockets.connect(...)` context manager closes the connection. **No `stop()` override is needed** on `PriceMonitorService`; the base class's default `stop()` (cancel the task) is the right answer. The class is ~330 LoC (vs. ~450 with the bridge), and the shutdown contract is one line in the spec instead of six. Cost: `websockets>=12,<14` becomes a runtime dep (was `websocket-client>=1.7.0`). `websocket-client` is still installed transitively via `py-clob-client`; we just stop importing it directly. The `MonitorError` class is also dropped — there is no lazy-import guard anymore (`websockets` is a hard dep). **The on-exit callback is log-only** for now: a follow-up task will introduce the in-process `EventBus` and a trade manager that subscribes to it and closes the position when the price target is hit. Until then, an exit signal is logged but no order is placed — the position stays open in the DB until the operator manually closes it via the Telegram bot. **The integration test** (`tests/integration/test_monitor_integration.py`) was deleted alongside the unit tests; the WS round-trip is the only path that survives only at the live Docker smoke-test level. If a real `websockets.serve()` integration test is desired, it can be added in a follow-up — the unit tests cover the message-handling logic exhaustively with a fake async WS, and the live deploy exercises the real WS end-to-end.
+
+---
+
+---
+
+---
+
+## T-052 — [feature] Wire TradingService → EventBus emissions + PositionMonitorService always-on subscriber
+
+- Owner: AI Assistant
+- Status: 🔵→✅ 100% | Dates: started 2026-07-04, completed 2026-07-04
+- Scope: scope.md § In Scope (event-driven position lifecycle)
+- Design: ADR-008 (Service abstraction + EventBus for in-process communication)
+- Acceptance criteria:
+  - ✅ `config/default.yaml` + `config.py` gains `exit.stop_loss_delta: float = 0.20` (was missing; `PriceMonitorConfig` already had it)
+  - ✅ `TradingService` emits `position_opened` event on successful open (after DB insert, before `except`) — payload: `PositionOpenedEvent(position_id, token_id, condition_id, entry_price, size, direction, target_delta, stop_loss_delta)`
+  - ✅ `TradingService` emits `position_closed` event on successful close (after `close_position_async` succeeds) — payload: `PositionClosedEvent(position_id, token_id, condition_id)`. Trade status update failure is logged separately (pre-existing CHECK constraint issue with `"closed"` not in trades status enum)
+  - ✅ The position lifecycle is wired end-to-end: `TradingService` emits `position_opened`/`position_closed`; a position service watches the open tokens via the CLOB WS and emits `position_exit` on exit. *(The monitor's internal architecture — always-on subscriber with a `_run` gate — was revised in T-053 to a monitor + `PositionWatcher` split driven by `refresh()` with overridden `start`/`stop`.)*
+  - ✅ `PositionWatch` gains `position_id: int` (required) — used in `ExitSignal` so the trading service knows which position to close
+  - ✅ `_on_exit` method emits `position_exit` on the bus (replaces the log-only callback) — dispatch: `{"position_id", "token_id", "exit_price"}`
+  - ✅ Event payload models defined in `trading_service.py`, imported by `position_monitor.py` (single source of truth)
+  - ✅ `main.py._build_services` updated: passes `stop_loss_delta` to both `PriceMonitorConfig` and `TradingServiceConfig`
+  - ✅ `TradingServiceConfig` gains `target_delta` + `stop_loss_delta` fields
+  - ✅ All 128 service unit tests pass (was 125 pre-T-052); lint/type clean on changed files
+- Evidence: Working tree, pending commit. Files: `config/default.yaml`, `src/weather_forecast/config.py`, `src/weather_forecast/main.py`, `src/weather_forecast/services/trading_service.py`, `src/weather_forecast/services/position_monitor.py`, `tests/unit/services/test_trading_service.py`, `tests/unit/services/test_price_monitor_service.py`. 128 service tests pass (42 price_monitor + 42 trading_service + 44 registry/service_abc).
+- Dependencies: T-047 (✅ Service base), T-049 (✅ PriceMonitorService), T-050a (✅ EventBus), T-050b (deferred — exit-on-strategy refactor)
+- Notes: **Design decisions:** (1) Payload models live in `trading_service.py` (where emitted), imported by `position_monitor.py` (where consumed). (2) **Revised in T-053** — the monitor, watcher, and trading service now override `start`/`stop` directly (subscriber/worker shape, ADR-008); the bot keeps the base `_run` task (loop-owner shape). (3) Exception isolation in `emit()` calls: a bus handler that raises is caught and logged by the bus, never by the publisher. (4) The trade status `"closed"` is not in the DB CHECK constraint; the `update_trade_status_async` call fails silently (caught in a separate `try` in `_record_close`) — the `position_closed` event is emitted before this call so the event always fires. (5) If the WS loop is reconnecting when a `position_opened` event arrives, the new `condition_id` won't be subscribed until the next reconnect — a log warning is acceptable (no queue machinery). (6) The monitor reloads open positions from the DB on startup and on every event via `refresh()` (was `_load_initial_positions` in the original T-052 design; restructured in T-053) so a restart doesn't lose positions opened before the process was running.
+
+---
+
+## T-053 — [refactor] Split PositionMonitor into monitor + PositionWatcher (refresh-driven) + override start/stop on subscriber services
+
+- Owner: AI Assistant
+- Status: 🔵→✅ 100% | Dates: started 2026-07-04, completed 2026-07-04
+- Scope: scope.md § In Scope (event-driven position lifecycle)
+- Design: ADR-008 (Service abstraction — "subscriber/worker" vs "loop-owner" shapes)
+- Acceptance criteria:
+  - ✅ `PositionMonitorService` owns WS + watch list via a single `refresh()` (DB reload → rebuild watch list → gate WS sub-task: start on first position, stop when empty). `start`/`stop` overridden directly (`start` calls `refresh()` + marks RUNNING; `stop` stops the WS sub-task). No `_run` gate, no `_load_initial_positions`.
+  - ✅ New `PositionWatcher` service: always-on bus subscriber; `position_opened`/`position_closed` both route to one handler that calls `monitor.refresh()`. No DB / WS / config knowledge.
+  - ✅ `TradingService` overrides `start`/`stop` (subscribe/unsubscribe + cancel pending); no `_run` gate.
+  - ✅ `OperatorBotService` unchanged — true loop-owner; base `_run` task + overridden `stop()` for aiogram cleanup is the correct shape.
+  - ✅ `main.py._build_services` registers 4 services: trading, operator_bot, price_monitor, position_watcher.
+  - ✅ 811 unit tests pass; ruff + mypy clean on changed files (0 new errors).
+- Evidence: Working tree, pending commit. Files: `position_monitor.py` (rewritten), `position_watcher.py` (new), `trading_service.py`, `main.py`, `test_price_monitor_service.py`, `test_position_watcher.py` (new), `test_trading_service.py`, `test_main.py`.
+- Dependencies: T-047 (✅ Service base), T-049 (✅ monitor), T-050a (✅ EventBus), T-052 (✅ events wiring — its monitor architecture is revised here)
+- Notes: **Design decisions:** (1) Refresh-from-DB is the single source of truth for the watch list — both startup (`start`→`refresh`) and events (watcher→`refresh`) go through it. (2) The monitor self-gates its WS sub-task inside `refresh()` (WS only connects when there are positions to watch). (3) `refresh()` catches DB errors and keeps the existing watch list (monitor stays RUNNING). (4) The three *subscriber/worker* services (monitor, trading, watcher) override `start`/`stop` and carry a dead `_run` stub; the one *loop-owner* (bot) uses the base `_run` task — matches ADR-008's two documented shapes. (5) `_handle_message` still pops the position inline on exit (prevents repeat signals); the next `refresh()` realigns with the DB. (6) See handoff R2 for the transient re-add window and R4 for the still-missing `"closed"` trade-status CHECK constraint.
+
+## T-054 — [feature] Services status in Telegram operator bot
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-04, completed 2026-07-04
+- Scope: scope.md § In Scope (operator interface, observability)
+- Design: ADR-008 (T-047); parallels T-046 for the ServiceRegistry axis (jobs ↔ services)
+- Acceptance criteria:
+  - ✅ Status submenu gains a `🛎 Services` button alongside `🤖 Jobs` (renamed from "Scheduler" to match the new button pairing); three rows total (Jobs, Services, back to main menu)
+  - ✅ Services view lists every registered service (one per line) with an icon that reflects its effective status (⏸️ paused / 🟢 running / 🔄 starting / ❌ failed / ⚪ stopped), its `name`, the effective `status` word, the `service_id` (escaped for MarkdownV2), the `started_at` time (if any), and a truncated `last_error` (if the service is `FAILED`)
+  - ✅ The view is **read-only** — no per-service Start/Stop/Restart buttons. Services are supervised by the lifecycle, not the operator; pausing them out-of-band would bypass the close-on-exit / event-bus wiring (R2 in handoff)
+  - ✅ Refresh + back keyboard (`🔁 Refresh` → `status:services`, `↩️ Status menu` → `status:menu`); all callback_data ≤ 64 bytes (Telegram limit)
+  - ✅ `ServiceRegistry` is injected into the dispatcher via `dp.workflow_data["registry"]` (same pattern as the scheduler) — handlers never reach for a global and remain fully mockable in tests
+  - ✅ `OperatorBot` and `OperatorBotService` constructors gain a `registry: ServiceRegistry` parameter; `main._build_services` passes the registry when constructing `OperatorBotService`
+  - ✅ Handler tests cover: render, refresh, `get_status` failure → alert, no-message short-circuit, edit-text failure fallback, empty registry still renders
+- Evidence: branch `feature/price-monitor-service` (working tree, pending commit). New: `src/weather_forecast/operator_bot/handlers/services.py` (router + `on_services_view` + `_render_services` + `_safe_edit`), `tests/unit/operator_bot/test_services_handlers.py` (6 tests). Modified: `callbacks.py` (StatusCallback gains `action="services"`), `formatting.py` (`format_services`), `keyboards.py` (`services_keyboard` + Status submenu gains a Services row + `Scheduler` label → `Jobs`), `bot.py` (`build_dispatcher` gains `registry` param + `OperatorBot.__init__` gains `registry` param + 5 routers total), `services/telegrambot.py` (`OperatorBotService.__init__` gains `registry` param, passes it to `OperatorBot`), `main.py` (passes the registry when constructing `OperatorBotService`), `handlers/__init__.py` (re-exports `build_services_router` + updated router-order docstring), `tests/unit/operator_bot/test_callbacks.py` (+2), `test_keyboards.py` (+4, +rename in `TestStatusMenuKeyboard`), `test_formatting.py` (+11), `test_bot.py` (5 routers + `test_registry_is_in_workflow_data` + `mock_registry` fixture), `tests/unit/test_main.py` (3 fixtures pass the new `MagicMock()` for the registry arg). **825 unit tests pass** (was 811, +14 new). `ruff` + `mypy` clean on changed files.
+- Dependencies: T-047 (✅ Service base), T-048 (✅ OperatorBotService), T-049 (✅ PriceMonitorService)
+- Notes: **Three design decisions worth flagging:** (1) The `GlobalScheduler` is itself a `Service` (registered with the registry in `_build_services`); its snapshot therefore appears in the Services view as `scheduler / Global Scheduler / running`. This is intentional — the registry is the single source of truth for "what is the process currently running" — and the operator can see both axes (jobs scheduled / services alive) without duplication. (2) **No per-service Start/Stop/Restart buttons** in this slice. Rationale: services are wired together (TradingService emits on the bus → PositionMonitor subscribes; PositionWatcher refreshes the monitor on bus events; OperatorBot wraps the trading service to close positions). An operator pausing the monitor out-of-band would break the close-on-exit flow; pausing the watcher would freeze refresh; pausing the bot would lose visibility. Pause/resume belongs to a different abstraction (a "maintenance mode" for the whole process, not a per-service kill switch) — deferred. (3) The `format_services` renderer shares its date formatter (`_fmt_dt`) and MarkdownV2 escape helper with `format_scheduler`; both are private to `formatting.py` and the per-formatter line counts are kept separate for readability. (4) The "Jobs" rename from "Scheduler" is the one user-visible behavior change in the bot. The callback action stays `scheduler` (the action name describes what is rendered — the scheduler's job list — not the button label). If a future renaming is desired, it can be done without breaking deployed bots because the `callback_data` wire format is unchanged.
+
+---
+
 ## Task Numbering
 
-**Current highest number:** T-048
-**Next task:** T-049
+**Current highest number:** T-054
+**Next task:** T-055
 
 ---
 
@@ -897,7 +1054,11 @@ None currently.
 | 2026-07-03 | **T-045 ⚪→✅ — Operator bot in-process (ADR-007 supersedes ADR-006).** Moved bootstrap out of the scheduler into `src/weather_forecast/main.py` (`main()` owns SIGTERM/SIGINT + asyncio loop; `_run_operator_bot()` starts the `OperatorBot` in-process so it can read `get_global_scheduler()`). Scheduler subpackage slimmed to a pure library (no `main`, no signal handlers). `cli.py`/`__main__.py` import from `weather_forecast.main`. Removed `scripts/operator_bot.py` + the `operator-bot` compose service (`docker compose config` parses). Authored ADR-007; marked ADR-006 `Superseded`; design.md §8.6/§8.7 updated. 587 unit tests pass (was 585, +2); ruff + mypy clean on changed files. Sets up T-046 (scheduler status screen). | AI Assistant |
 | 2026-07-03 | **T-046 ⚪→✅ — Scheduler status in Telegram bot.** Main menu gains a `📊 Status` button → Status submenu (Scheduler + back) → Scheduler view listing each registered job with name, effective status (idle/running/paused/failed/completed), last/next run times, and a truncated last error. Per-job buttons: `⏸️ Pause` / `▶️ Resume` (toggles) + `⚡ Run now`. New `handlers/scheduler.py` (6 handlers, scheduler injected via `dp.workflow_data`); `run_job_now` runs in a worker thread (`asyncio.to_thread`) and re-renders the view on completion. New `StatusCallback` / `SchedulerJobCallback` factories; new `status_menu_keyboard` / `scheduler_keyboard`; new `format_scheduler` renderer. 632 unit tests pass (was 587, +45); ruff + mypy clean on changed files. Coverage: `handlers/scheduler.py` 94%, `callbacks.py` 100%, `formatting.py` 98%, `keyboards.py` 96%. | AI Assistant |
 | 2026-07-03 | **T-047 ⚪→✅ — Service base + ServiceRegistry (library, ADR-008).** New `src/weather_forecast/service/` package (peer of `scheduler/`, not a sub-package) with `service.py` (`Service` ABC **fully async** — the base class owns the `asyncio.Task`; subclasses implement `async _run()` for the long-running body; subclasses with non-asyncio backends override `start()`/`stop()` directly; `pause()`/`resume()` async defaults that wrap `stop`/`start`; `_mark_*` helpers; `ServiceStatus` enum `stopped`/`starting`/`running`/`paused`/`failed`; `ServiceSnapshot` dataclass) and `registry.py` (`ServiceRegistry` with register/unregister/get/has_running/async start_all/async stop_all/async start/async stop/async pause/async resume/get_status; no auto-restart; idempotent; `start_all` skips paused and already-running services; service tasks run in the background on the active event loop — no awaitable collection). New `tests/unit/service/test_service_abc.py` (29 tests — task ownership, clean return, cancellation, restart, stale-callback guard) + `tests/unit/service/test_registry.py` (33 tests) for 62 total; coverage 95% on the new code. `docs/adrs/adr-008-service-abstraction.md` authored (Status: Accepted, **with a same-day revision** documenting the async-everything choice). `docs/design.md` §3.1 + §8.8 updated. **No integration** with the bot, the monitor, or `main.py` — that is T-048 (bot) and T-049 (monitor), per the spike plan. T-047 is library-only; the operator can review the shape before the wiring lands. **694 unit tests pass** (was 632, +62). | AI Assistant |
-| 2026-07-03 | **T-048 ⚪→✅ — Operator bot as a Service (T-047 follow-up).** New `src/weather_forecast/operator_bot/service.py` (`OperatorBotService` adapter: implements `async _run()` — constructs the bot lazily via `_ensure_bot()`, marks RUNNING, awaits `bot.start()`; `stop()` is overridden to call `await bot.stop()` first so `bot.start()` in `_run()` returns naturally, then `super().stop()` as a fallback to cancel + await the task). `main.py` refactored: `amain()` is async — `await services.start_all()` schedules the bot's task in the background, then `await shutdown_event.wait()` (set by `loop.add_signal_handler(SIGTERM|SIGINT, ...)`); the `finally` block calls `await services.stop_all()` and `scheduler.shutdown(wait=True)`. Sync `main()` calls `asyncio.run(amain())` **once** (no nested `asyncio.run`). The `Service` / `ServiceRegistry` / `Job` / `GlobalScheduler` APIs are **fully async** (revision from the original draft, same day as T-047); the base class owns the task and the done-callback maps cancelled/exception/clean-return to STOPPED/FAILED/STOPPED. `OperatorBot` class itself is unchanged — the service is a thin adapter. 7 tests in `tests/unit/test_main.py` cover `_build_services` (disabled / enabled), `amain()` shutdown flow (3 async tests: blocks on shutdown_event, registers SIGTERM/SIGINT handlers, runs stop_all even if start_all raises), and the `OperatorBotService` start/stop contract (clean return, stop with bot cleanup + task cancel, stop-before-start noop). **706 unit tests pass** (was 694, +12 net — 7 new in test_service_abc.py for task ownership, 5 in test_main.py for the async flow). ruff + mypy clean. The remaining test gap is the live signal-driven shutdown (Unix-only `loop.add_signal_handler`; verified in tests via introspection of the test loop's `_signal_handlers`) — same precedent as T-043 / T-045 (smoke-covered at live deploy). | AI Assistant |
+| 2026-07-03 | **T-048 ⚪→✅ — Operator bot as a Service (T-047 follow-up).** New `src/weather_forecast/operator_bot/service.py` (`OperatorBotService` adapter: implements `async _run()` — constructs the bot lazily via `_ensure_bot()`, marks RUNNING, awaits `bot.start()`; `stop()` is overridden to call `await bot.stop()` first so `bot.start()` in `_run()` returns naturally, then `super().stop()` as a fallback to cancel + await the task). `main.py` refactored: `amain()` is async — `await services.start_all()` schedules the bot's task in the background, then `await shutdown_event.wait()` (set by `loop.add_signal_handler(SIGTERM/SIGINT, ...)`); the `finally` block calls `await services.stop_all()` and `scheduler.shutdown(wait=True)`. Sync `main()` calls `asyncio.run(amain())` **once** (no nested `asyncio.run`). The `Service` / `ServiceRegistry` / `Job` / `GlobalScheduler` APIs are **fully async** (revision from the original draft, same day as T-047); the base class owns the task and the done-callback maps cancelled/exception/clean-return to STOPPED/FAILED/STOPPED. `OperatorBot` class itself is unchanged — the service is a thin adapter. 7 tests in `tests/unit/test_main.py` cover `_build_services` (disabled / enabled), `amain()` shutdown flow (3 async tests: blocks on shutdown_event, registers SIGTERM/SIGINT handlers, runs stop_all even if start_all raises), and the `OperatorBotService` start/stop contract (clean return, stop with bot cleanup + task cancel, stop-before-start noop). **706 unit tests pass** (was 694, +12 net — 7 new in test_service_abc.py for task ownership, 5 in test_main.py for the async flow). ruff + mypy clean. The remaining test gap is the live signal-driven shutdown (Unix-only `loop.add_signal_handler`; verified in tests via introspection of the test loop's `_signal_handlers`) — same precedent as T-043 / T-045 (smoke-covered at live deploy). | AI Assistant |
+| 2026-07-03 | **T-049 ⚪→✅ — PriceMonitorService with async websockets.** Collapses the previous `trader.monitor.PriceMonitor` (sync, thread-based) into a single `PriceMonitorService` class. **Switched runtime dep from `websocket-client` to `websockets>=12,<14`** (the async variant) — the WS loop is now a single coroutine inside `_run`, no worker thread, no `threading.Event` bridge, no `asyncio.to_thread` wrappers, no manual `_ws.close()` coordination. The class is ~330 LoC; the shutdown contract is one line ("cancel the task; the `async with websockets.connect(...)` context manager closes the connection"). No `start()` or `stop()` override — the base class's defaults are the right answer. Deleted: `trader/monitor.py`, `tests/unit/trader/test_monitor.py` (16 tests), `tests/integration/test_monitor_integration.py`. New: `trader/service.py` (PriceMonitorService + PositionWatch + ExitSignal + _should_exit), `tests/unit/trader/test_price_monitor_service.py` (30 tests covering lifecycle, _run with/without positions, BUY→BUY_YES / SELL→BUY_NO mapping, subscribe-each-condition-id, _handle_message (9 cases), exponential-backoff reconnection, full Service lifecycle). `_row_to_position_view` factored out of `operator/service.py` so the row→view mapping has one source of truth. `_build_services` always registers `PriceMonitorService(price_target_delta=settings.exit_.price_target_delta)` (the no-positions branch is a clean `STOPPED` snapshot). The on-exit callback is log-only — closing the position on signal is deferred to a follow-up that introduces the in-process `EventBus` + trade manager. **716 unit tests pass** (was 706, +30 new / -16 deleted / -4 net from test_main adjustments). Coverage: `trader/service.py` 92%, `operator/service.py` holds at 85%. ruff + mypy clean on the new/changed files (mypy has 14 pre-existing errors in `engine/`, `health.py`, `fetcher/` — baseline-confirmed by stashing). | AI Assistant |
+| 2026-07-03 | **T-050a ⚪→🔵 — In-process EventBus (Step 1 of T-050).** New `src/weather_forecast/events.py` (~120 LoC) defines `EventBus` — a synchronous in-process pub/sub bus. API: `on(event_type, handler)`, `off(event_type, handler)`, `emit(event_type, payload)`, `clear()`, `subscribers(event_type)`, `failed_emits` counter, `__contains__`. Handlers are called in subscription order; `emit` iterates a snapshot so handlers can subscribe/unsubscribe during dispatch. **Exception isolation**: a handler that raises is caught and logged, the `failed_emits` counter is incremented, the next handler is still called. **Idempotent subscribe/unsubscribe**: subscribing the same handler twice is a no-op; unsubscribing an unknown handler is a no-op. **Event-type tracking**: an event type that was subscribed and then fully unsubscribed is still "in" the bus (entry preserved with empty handler list) so callers can distinguish "never subscribed" from "subscribed, then unsubscribed". **Sync by design** — subscribers that need async work spawn a task and return; the publisher's call stack stays unblocked. The bus is **not** a `Service` — it has no async body, no failure mode, no useful status. It's infrastructure, like `Settings` or `ClobClientWrapper`: constructed in `main.amain`, passed via constructor injection. Tests: `tests/unit/test_events.py` (31 tests covering construction, on/off, idempotency, emit, exception isolation, re-entrancy, clear, contains) — **100% coverage on `events.py`**. **747 unit tests pass** (was 716, +31 new). ruff + mypy clean. **T-050 still in progress**: the bus is the transport; the next step is wiring the price monitor → bus → strategy → bus → trade manager chain, and refactoring `PriceMonitorService._handle_message` to emit `PriceTick` events instead of computing exits inline. The stub `TradeManager` is a separate sub-step. | AI Assistant |
+| 2026-07-04 | **T-052 🔵→✅ + T-053 ⚪→✅ — Position-lifecycle refactor (working tree, pending commit).** T-052 wired `TradingService` → EventBus emissions (`position_opened`/`position_closed`). T-053 then revised the monitor architecture: split into **`PositionMonitorService`** (WS + watch list driven by one `refresh()` — DB reload + WS sub-task gate) + new **`PositionWatcher`** (thin always-on bus subscriber → `monitor.refresh()`). Standardised the `Service` start/stop shape: the three *subscriber/worker* services (monitor, trading, watcher) **override `start`/`stop` directly** (no `_run` gate blocker); `OperatorBotService` keeps the base `_run` task (true loop-owner). `main._build_services` now registers 4 services (trading, operator_bot, price_monitor, position_watcher). New files: `services/position_watcher.py` (+~85 LoC), `tests/unit/services/test_position_watcher.py` (8 tests). Rewritten: `services/position_monitor.py` (refresh + overridden start/stop), `tests/unit/services/test_price_monitor_service.py`. Modified: `services/trading_service.py` (overridden start/stop), `main.py`, `tests/unit/services/test_trading_service.py` (+`TestLifecycle`), `tests/unit/test_main.py` (4-service registry). **811 unit tests pass** (was 747); ruff + mypy clean on changed files (0 new errors; 14 pre-existing mypy + 35 pre-existing ruff all in untouched files). T-052's stale monitor-architecture notes corrected in-place (cross-ref T-053). | AI Assistant |
+| 2026-07-04 | **T-054 ⚪→✅ — Services status in Telegram operator bot.** Status submenu gains a `🛎 Services` button alongside `🤖 Jobs` (renamed from `Scheduler`). Services view is a **read-only** `ServiceRegistry` snapshot: each service rendered with icon, effective status, name, `service_id`, `started_at`, and truncated `last_error`. Refresh + back keyboard. `ServiceRegistry` injected via `dp.workflow_data["registry"]`; `OperatorBot` / `OperatorBotService` constructors gain a `registry` parameter; `main._build_services` passes the registry. New: `operator_bot/handlers/services.py` (router + `on_services_view`), `tests/unit/operator_bot/test_services_handlers.py` (6 tests). Modified: `callbacks.py` (StatusCallback `action="services"`), `formatting.py` (`format_services`), `keyboards.py` (`services_keyboard` + Status submenu gains a Services row + `Scheduler`→`Jobs` label), `bot.py` (`build_dispatcher` gains `registry` param + 5 routers total), `services/telegrambot.py` (constructor + passes registry to bot), `main.py`, `handlers/__init__.py` (re-export), `tests/unit/operator_bot/test_callbacks.py` (+2), `test_keyboards.py` (+4 + rename in `TestStatusMenuKeyboard`), `test_formatting.py` (+11), `test_bot.py` (5 routers + `test_registry_is_in_workflow_data` + `mock_registry` fixture), `tests/unit/test_main.py` (3 fixtures pass a `MagicMock()` for the registry arg). **825 unit tests pass** (was 811, +14). ruff + mypy clean on changed files. | AI Assistant |
 
 ---
 

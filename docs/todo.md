@@ -1,54 +1,49 @@
-# todo.md — T-039 completed; next steps operator's call
+# todo.md — T-059 / T-060a / T-060 complete
 
-**Session Date:** 2026-07-03
-**Branch:** `feature/postgres-docker` (T-038/T-039 landed; pending commit + push per operator)
-**Session Goal:** T-039 — fix the Gamma weather-market query so the pipeline discovers real weather markets and writes `markets`/`trades` rows. **DONE.**
+**Session Date:** 2026-07-05
+**Branch:** `feature/bias-recalculation-job` (based on `feature/multi-leg-positions`)
+**Session Goal:** Multi-leg position refactor (T-059), schema cleanup (T-060a), daily bias recalculation job (T-060). **All done.**
 
 ---
 
 ## Completed This Session
 
-### T-039 — [bugfix] Gamma weather-market query returns non-weather markets
+### T-059 — Multi-leg position refactor
 
-**Status:** ✅ Closed 2026-07-03
+**Status:** ✅ Committed `4df7041`
 
-**Root cause:**
-1. `/markets?tag_slug=weather` is broken — `tag_slug` is ignored and returns generic active markets.
-2. The parser did not match the real Polymarket sub-market question format (`"Will the highest temperature in X be N°C ...?"`).
-3. `_parse_market` had a latent field-mapping bug: it read `outcomePrices` for `token_ids` instead of `clobTokenIds`, and the live API returns list fields as JSON-encoded strings.
+Replaced the `trades` table with `position_legs` — a proper child table of `positions`. Each position leg tracks one CLOB token/condition_id with its own entry price, exit price, direction (YES/NO), and size. The position lifecycle model was formalised (open → partial_filled → filled → closed). All 851 tests passed at commit time.
 
-**Fixes applied:**
-- `src/weather_forecast/fetcher/gamma.py`: endpoint changed to `/events`, event sub-markets unfolded; `_parse_market` now reads `clobTokenIds` and parses JSON-encoded string arrays; empty `condition_id` markets are skipped.
-- `src/weather_forecast/models/market.py`: added regex patterns for the real `be N°C` / `be N°C or below/above` format.
-- `src/weather_forecast/db/queries.py`: added `insert_market` and exported it from `db/__init__.py`.
-- `src/weather_forecast/pipeline.py`: persists discovered markets with `insert_market`; fixes trade-side mapping (`BUY_YES` → `BUY`, `BUY_NO` → `SELL`).
-- `tests/unit/fetcher/test_gamma.py`, `tests/unit/db/test_queries.py`, `tests/unit/test_pipeline.py`: updated fixtures/mocks and added regression coverage for the new behavior.
+### T-060a — Drop unused tables (runs, forecasts, markets)
 
-**Verification:**
-- 410 unit tests pass.
-- Live Docker run: `docker compose exec bot python scripts/run_once.py` → 3 cities, 8 signals, 8 trades; 41 `markets` rows (22 London + 19 Tokyo) and 4 `trades` rows (BUY/dry_run) written to PostgreSQL.
-- New York markets are discovered but are Fahrenheit threshold markets (e.g., "97°F or below"), not the Celsius bucket format the current model uses; they are skipped for persistence/trading. Documented in `docs/TRACKER.md`.
+**Status:** ✅ Committed `459d9d6`
+
+Analysis confirmed all three tables were write-only:
+- `runs` — only used as a date-filter source in `metrics.py` (replaced by `positions.opened_at`)
+- `forecasts` — pure logging, no consumer
+- `markets` — `get_market_question` defined but never called in production code
+
+12 files modified, 690 lines removed. Schema is now 3 tables (`bias_factors`, `positions`, `position_legs`).
+
+### T-060 — Daily bias recalculation job
+
+**Status:** ✅ Committed `5f2783e`
+
+New `BiasRecalculationJob` runs at 03:00 UTC daily:
+- Fetches 60 days of NOAA station data + Open-Meteo archive forecasts per city
+- Calls `recalculate_bias_for_city` (already existed, was untriggered)
+- Persists to `bias_factors` via existing upsert
+- Per-city isolation (one failure → others continue)
+- `fetch_historical_ensemble` is a new reusable component in `open_meteo.py`
+
+**Verification:** 856 tests pass (835 baseline + 21 new, −15 deleted for dropped tables). mypy clean on new code. ruff clean on src/.
 
 ---
 
 ## Next Steps (operator's call)
 
-1. **Commit + push T-038 + T-039** on `feature/postgres-docker`. Suggested:
-   ```bash
-   git add -A
-   git commit -m "fix(fetcher): discover real weather markets via Gamma /events (T-039)"
-   git push
-   ```
-   (Optionally split T-038 and T-039 into two commits; T-039 depends on T-038's method-name fix.)
-2. **T-020** — Live micro-trading mode: enable `DRY_RUN=false` only after operator is satisfied with dry-run signals and paper trading.
-3. **Optional:** add Fahrenheit threshold parsing for New York markets if desired (new task, out of T-039 scope).
-4. **Optional sweep:** pre-existing mypy/lint debt (`pipeline.py` TC001/F841, `metrics.py` SIM108, ~39 mypy errors). Low priority.
-
----
-
-## Context
-
-- **T-038** ✅ — `pipeline.py` method-name fix (`get_weather_markets` → `fetch_weather_markets`).
-- **T-039** ✅ — Gamma query/content fix (`/markets` → `/events`, parser fix, `insert_market`, trade-side mapping).
-- **ADR-005 Docker+Postgres cluster** ✅ complete; pipeline now writes to PostgreSQL end-to-end.
-- **Validation:** 410 unit tests; `ruff`/`ruff format` clean on changed files except pre-existing `pipeline.py` F841/TC001 and `test_pipeline.py` I001; `mypy` changed source files clean except pre-existing `market.py` line 57/118.
+1. **Merge chain**: `feature/bias-recalculation-job` → `feature/multi-leg-positions` → `main`.
+2. **T-020 (live micro-trading)**: enable `DRY_RUN=false` after the bias job has completed at least one full cycle (populating `bias_factors`).
+3. **Integration test for bias job**: a test that calls the real archive API once and verifies the DB update (requires dedicated test DB infrastructure).
+4. **Pre-existing ruff debt**: 39 errors in test files (`SIM115`, `N806`, `PT011`, `B017`). A dedicated sweep after feature branches land.
+5. **ADR for schema decisions**: T-060a dropped 3 tables (decision D1–D3 in handoff). If the operator wants this formally captured, an ADR can be written.

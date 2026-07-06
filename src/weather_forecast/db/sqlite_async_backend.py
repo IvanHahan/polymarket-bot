@@ -25,9 +25,10 @@ from collections.abc import Sequence  # noqa: TC003  (used at runtime in execute
 from pathlib import Path
 from typing import Any
 
-# Reuse the sync migration path so the async and sync tests exercise the
-# exact same DDL.
-_MIGRATION_PATH = Path(__file__).resolve().parents[3] / "migrations" / "001_initial.sql"
+# Path to the project's single schema file (T-059). Reuses the same
+# schema as the sync sqlite backend; the schema is dialect-portable
+# apart from a small translation layer in the postgres backend.
+_SCHEMA_PATH = Path(__file__).parent / "schema.sql"
 
 
 class AsyncSqliteCursor:
@@ -135,13 +136,8 @@ class AsyncSqliteConnection:
 
 
 def _ensure_schema(sync_conn: sqlite3.Connection) -> None:
-    """Run the project's initial migration (sync, one-shot at first connect).
-
-    Reuses :data:`migrations/001_initial.sql` exactly as the sync
-    :mod:`weather_forecast.db.sqlite_backend` does — no async-specific
-    migration file.
-    """
-    sql = _MIGRATION_PATH.read_text(encoding="utf-8")
+    """Run the project schema against *sync_conn* (sync, one-shot)."""
+    sql = _SCHEMA_PATH.read_text(encoding="utf-8")
     sync_conn.executescript(sql)
 
 

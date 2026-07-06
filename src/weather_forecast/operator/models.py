@@ -1,93 +1,48 @@
-"""Pydantic models for the operator interface (Telegram bot, T-042 / T-043)."""
+"""Pydantic models for the operator interface (Telegram bot, T-042 / T-043).
+
+T-059: collapsed from ``PositionView`` (the legacy single-position UI
+model) to a thin re-export of the new shared :class:`Position` and
+:class:`PositionLeg` from :mod:`weather_forecast.models.position`. The
+operator bot, the position monitor, and the trading service all share
+the same model now; the previous triplication (PositionView +
+PositionWatch + the raw position dict) is gone.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
 from pydantic import BaseModel, Field
 
-TradeSide = Literal["BUY", "SELL"]
+from weather_forecast.models.position import (
+    LegDirection,
+    Position,
+    PositionLeg,
+    PositionStatus,
+)
 
+# Backward-compat alias: the operator bot and tests used to import
+# ``PositionView`` from this module. The new shared model is ``Position``.
+# The alias keeps the rename non-breaking for downstream code.
+PositionView = Position
 
-class PositionView(BaseModel):
-    """UI-facing view of an open position.
+# The previous ``TradeSide`` Literal was a vestigial 'BUY'/'SELL' from
+# the deleted trades table. The new ``LegDirection`` uses the YES/NO
+# vocabulary of Polymarket market tokens. The alias is kept for any
+# out-of-tree consumer that imported it.
+TradeSide = LegDirection
 
-    Built by :meth:`OperatorService.list_open_positions` from a join of
-    ``positions`` + ``trades`` + ``markets``. The fields are flat to
-    keep the Telegram ``format_positions`` renderer simple.
-
-    Attributes:
-        id: Position row id.
-        trade_id: Originating trade id.
-        condition_id: Polymarket condition id.
-        token_id: Polymarket token id (the side-of-the-position token).
-        side: ``"BUY"`` or ``"SELL"`` — from the originating trade.
-            Note: ``positions`` has no ``side`` column; the side comes
-            from the ``trades`` join.
-        market_question: Best-effort market question text, or ``None``
-            if the market is not in the cache.
-        entry_price: Price at which the position was opened.
-        current_price: Latest CLOB midpoint seen, or ``None`` if not
-            yet fetched.
-        size: Position size in shares.
-        opened_at: ISO-formatted timestamp string from the DB.
-    """
-
-    id: int
-    trade_id: str
-    condition_id: str
-    token_id: str
-    side: TradeSide
-    market_question: str | None = None
-    entry_price: float
-    current_price: float | None = None
-    size: float
-    opened_at: str
-
-    model_config = {"frozen": True}
-
-    def is_profitable(self, threshold: float) -> bool:
-        """True if the position is meaningfully in profit per the threshold.
-
-        A ``BUY``-side position is profitable if
-        ``current_price >= entry_price + threshold``; a ``SELL``-side
-        position (rare; only opened by ``SELL``-side signals) is
-        profitable if ``current_price <= entry_price - threshold``.
-
-        Positions without a ``current_price`` (midpoint fetch never
-        succeeded) are never considered profitable — the operator
-        needs live data to act on the "close profitable" filter.
-
-        Args:
-            threshold: Minimum price improvement required to count as
-                profitable. Comes from ``Settings.exit_.price_target_delta``.
-
-        Returns:
-            True if profitable, False otherwise.
-        """
-        if self.current_price is None:
-            return False
-        if self.side == "BUY":
-            return self.current_price >= self.entry_price + threshold
-        # SELL side: profitable when current price is lower than entry
-        return self.current_price <= self.entry_price - threshold
-
-    @property
-    def label(self) -> str:
-        """Short human-readable label for the position (used in keyboards).
-
-        Returns:
-            ``"#{id} {truncated_question_or_id}"``. The truncated form
-            is the first 32 chars of the question, or the condition id
-            short hash if there is no cached market question.
-        """
-        if self.market_question:
-            short_q = self.market_question[:32]
-            if len(self.market_question) > 32:
-                short_q = f"{short_q}…"
-            return f"#{self.id} {short_q}"
-        return f"#{self.id} {self.condition_id[:8]}"
+__all__ = [
+    "CloseResult",
+    "CloseResults",
+    "LegDirection",
+    "Position",
+    "PositionLeg",
+    "PositionStatus",
+    "PositionView",
+    "StatisticsView",
+    "TradeSide",
+]
 
 
 @dataclass(frozen=True)
@@ -125,10 +80,6 @@ class CloseResults:
 
     The bot uses this to render a single "Closed N of M positions" line
     plus per-position details from ``results``.
-
-    Attributes:
-        results: Per-position :class:`CloseResult` entries, in the order
-            they were attempted.
     """
 
     results: list[CloseResult] = Field(default_factory=list)
@@ -149,4 +100,56 @@ class CloseResults:
         return self.total > 0 and all(r.success for r in self.results)
 
 
-__all__ = ["CloseResult", "CloseResults", "PositionView", "TradeSide"]
+class StatisticsView(BaseModel):
+    """UI-facing view of trading P&L statistics.
+
+    Built by :meth:`OperatorService.compute_statistics` from the
+    positions + position_legs tables. The headline numbers (PnL,
+    unrealized, realized profit, realized loss, fees paid) are
+    independent fields so the renderer can show them as separate
+    lines. Each is computed as a sum across the position's legs
+    (the leg is the atomic unit of exposure; the position is the
+    aggregate).
+
+    Sign convention:
+        - ``pnl``, ``unrealized_pnl`` and ``fees_paid`` are signed
+          (P&L signed; fees are non-negative but rendered with a
+          sign so the line is visually consistent).
+        - ``realized_profit`` is non-negative (sum of positive
+          realized P&L across closed legs).
+        - ``realized_loss`` is non-positive (sum of negative realized
+          P&L across closed legs, presented as a negative number).
+        - Additive check: ``pnl == realized_profit + realized_loss +
+          unrealized_pnl - fees_paid`` (modulo positions with missing
+          marks, which are excluded from the totals).
+
+    Attributes:
+        pnl: Net P&L across all positions (realized + unrealized),
+            reduced by accumulated fees.
+        unrealized_pnl: Mark-to-market P&L on still-open positions
+            (signed). Does not subtract the hypothetical exit fee —
+            the position is still open and the fee is not paid yet.
+        realized_profit: Sum of gains on closed positions
+            (non-negative, before fee deduction).
+        realized_loss: Sum of losses on closed positions
+            (non-positive, before fee deduction).
+        fees_paid: Total Polymarket taker fees paid across the
+            considered positions (open + closed).
+        open_count: Number of open positions considered.
+        closed_count: Number of closed positions considered.
+    """
+
+    pnl: float
+    unrealized_pnl: float
+    realized_profit: float
+    realized_loss: float
+    fees_paid: float = 0.0
+    open_count: int
+    closed_count: int
+
+    model_config = {"frozen": True}
+
+    @property
+    def realized_pnl(self) -> float:
+        """Net realized P&L (sum of realized_profit and realized_loss)."""
+        return self.realized_profit + self.realized_loss
