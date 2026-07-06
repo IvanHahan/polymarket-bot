@@ -27,13 +27,14 @@ import numpy as np
 
 sys.path.insert(0, "src")
 
-from weather_forecast.config import get_cities
+from weather_forecast.cities import get_cities
+from weather_forecast.config import get_settings
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
 from weather_forecast.fetcher.noaa import fetch_station_data
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
-from weather_forecast.trader.sizing import size_position
+from weather_forecast.trader.sizing import compute_kelly_fraction
 
 
 @dataclass
@@ -235,9 +236,19 @@ def _simulate_trade(
     if signal is None:
         return None
 
-    pos = size_position(forecast_prob, market_price, bankroll=1000, fraction=kelly_fraction)
+    f_kelly = compute_kelly_fraction(forecast_prob, market_price, fraction=kelly_fraction)
 
-    if pos.size <= 0:
+    if f_kelly <= 0:
+        return None
+
+    # Use the same per-position cap the live pipeline applies in
+    # TradingService._handle_open: ``cost_usdc = ratio * position_budget``.
+    # The backtest reads position_budget from settings (defaults to $50
+    # via TradingServiceConfig), matching production sizing.
+    settings = get_settings()
+    size_usdc = f_kelly * settings.trading.position_budget
+
+    if size_usdc <= 0:
         return None
 
     # Determine outcome: did the actual temp fall in the bucket?
@@ -247,10 +258,10 @@ def _simulate_trade(
 
     if signal.value == "BUY_YES":
         outcome = 1.0 if in_bucket else 0.0
-        pnl = pos.size * (1.0 - market_price) if in_bucket else -pos.size * market_price
+        pnl = size_usdc * (1.0 - market_price) if in_bucket else -size_usdc * market_price
     else:  # BUY_NO
         outcome = 1.0 if not in_bucket else 0.0
-        pnl = pos.size * (1.0 - market_price) if not in_bucket else -pos.size * market_price
+        pnl = size_usdc * (1.0 - market_price) if not in_bucket else -size_usdc * market_price
 
     return BacktestTrade(
         date=date_str,
@@ -259,7 +270,7 @@ def _simulate_trade(
         forecast_prob=forecast_prob,
         market_price=market_price,
         signal=signal.value,
-        size=pos.size,
+        size=size_usdc,
         outcome=outcome,
         pnl=pnl,
     )

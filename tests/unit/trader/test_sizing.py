@@ -1,29 +1,14 @@
-"""Unit tests for Kelly criterion position sizing."""
+"""Unit tests for Kelly fraction computation."""
 
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 import pytest
 
-from weather_forecast.trader.sizing import (
-    compute_kelly_fraction,
-    size_position,
-)
-
-
-def _mock_settings(kelly_fraction: float = 0.25, max_position: float = 5.0):
-    """Return a minimal mock settings object."""
-    return SimpleNamespace(
-        trading=SimpleNamespace(
-            kelly_fraction=kelly_fraction,
-            max_position_size=max_position,
-        ),
-    )
-
+from weather_forecast.trader.sizing import compute_kelly_fraction
 
 # ---------------------------------------------------------------------------
 # compute_kelly_fraction
@@ -93,46 +78,3 @@ class TestComputeKellyFraction:
 
         with pytest.raises(ValueError, match="market_price"):
             compute_kelly_fraction(forecast_prob=0.5, market_price=1.0)
-
-
-# ---------------------------------------------------------------------------
-# size_position
-# ---------------------------------------------------------------------------
-
-
-class TestSizePosition:
-    """Tests for size_position."""
-
-    def test_known_size(self, monkeypatch):
-        """Kelly fraction applied to bankroll gives correct position size."""
-        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-
-        # From PLAN.md example: market $0.18, model 32%
-        # odds = (1 - 0.18) / 0.18 = 4.555...
-        # kelly = (4.555 * 0.32 - 0.68) / 4.555 = 0.1705...
-        # f_kelly = 0.1705 * 0.25 = 0.0426
-        # size = 0.0426 * 1000 = 42.6
-        pos = size_position(forecast_prob=0.32, market_price=0.18, bankroll=1000)
-
-        assert pos.size == pytest.approx(42.6, abs=0.5)
-        assert pos.kelly_fraction == pytest.approx(0.0426, abs=0.001)
-        assert not pos.capped
-
-    def test_negative_kelly_returns_zero(self, monkeypatch):
-        """Negative Kelly returns size 0 with explanation."""
-        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-
-        pos = size_position(forecast_prob=0.20, market_price=0.40, bankroll=1000)
-
-        assert pos.size == 0.0
-        assert "Kelly" in pos.reason
-
-    def test_position_capped_at_max(self, monkeypatch):
-        """Position size is capped at max_position_size."""
-        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        # Very high edge → large Kelly fraction
-        pos = size_position(forecast_prob=0.90, market_price=0.10, bankroll=10000)
-
-        assert pos.size == pytest.approx(5.0, abs=0.001)
-        assert pos.capped
-        assert "max_position" in pos.reason

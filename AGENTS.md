@@ -45,7 +45,7 @@ Automated trading bot for **weather prediction markets on Polymarket**. Single o
 
 ## Conventions
 - **Dry-run first**: any order placement must be gated by `DRY_RUN` (env) / `settings.dry_run`; never default to live. See `src/weather_forecast/trader/clob.py`.
-- **No hardcoded thresholds**: `min_edge`, `kelly_fraction`, `max_position_size`, and all other magic numbers live in `config/default.yaml` + `.env` and are read via `get_settings()`.
+- **No hardcoded thresholds**: `min_edge`, `kelly_fraction`, `position_budget`, and all other magic numbers live in `config/default.yaml` + `.env` and are read via `get_settings()`.
 - **Pydantic everywhere on the wire**: API request/response shapes are Pydantic models in `src/weather_forecast/models/`; raw `dict` is not allowed at module boundaries.
 - **No ORM**: raw SQL via `sqlite3` stdlib; schema lives in `migrations/*.sql` and is version-pinned.
 - **One-city failure ≠ pipeline failure**: `pipeline.py` processes cities independently and continues on per-city errors.

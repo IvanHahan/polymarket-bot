@@ -165,7 +165,10 @@ class TradingServiceConfig(BaseSettings):
             :func:`weather_forecast.engine.edge.detect_edge`.
         kelly_fraction: Kelly-criterion safety multiplier. The strategy
             reads this via ``settings.trading.kelly_fraction`` and passes
-            it to :func:`weather_forecast.trader.sizing.size_position`.
+            it to :func:`weather_forecast.trader.sizing.compute_kelly_fraction`;
+            the resulting fraction becomes the leg's ``ratio`` on the bus
+            payload, and the TradingService multiplies by ``position_budget``
+            to get the USDC amount.
         min_liquidity: Minimum order book liquidity (USDC) required to
             consider a market tradeable. The strategy reads this via
             ``settings.trading.min_liquidity`` when filtering markets.
@@ -379,9 +382,7 @@ class TradingService(Service):
                     },
                 )
                 for leg, result, cost_usdc, entry_price, shares in filled:
-                    direction: Literal["YES", "NO"] = (
-                        "YES" if leg.side == "BUY_YES" else "NO"
-                    )
+                    direction: Literal["YES", "NO"] = "YES" if leg.side == "BUY_YES" else "NO"
                     await queries_async.insert_position_leg_async(
                         conn,
                         {
@@ -400,9 +401,7 @@ class TradingService(Service):
                         },
                     )
             except Exception:
-                logger.exception(
-                    "TradingService: DB insert failed for open run=%s", req.run_id[:8]
-                )
+                logger.exception("TradingService: DB insert failed for open run=%s", req.run_id[:8])
                 return
 
             logger.info(

@@ -25,7 +25,7 @@ def _mock_settings():
         trading=SimpleNamespace(
             min_edge=0.08,
             kelly_fraction=0.25,
-            max_position_size=100.0,
+            position_budget=50.0,
         ),
     )
 
@@ -57,13 +57,11 @@ def patch_settings(monkeypatch):
         "weather_forecast.config.get_settings",
         lambda: mock,
     )
-    # trader.sizing still imports get_settings into its own namespace;
-    # engine.ensemble and engine.edge are config-agnostic and take
-    # their config via parameters (see A1/A2 of the refactor plan).
-    monkeypatch.setattr(
-        "weather_forecast.trader.sizing.get_settings",
-        lambda: mock,
-    )
+    # _simulate_trade always passes ``fraction`` explicitly to
+    # compute_kelly_fraction, so the lazy ``from weather_forecast.config
+    # import get_settings`` inside that function is never reached in this
+    # test path. Patching ``weather_forecast.trader.sizing.get_settings``
+    # would target an attribute that doesn't exist at module level.
 
 
 class TestSimulateTrade:

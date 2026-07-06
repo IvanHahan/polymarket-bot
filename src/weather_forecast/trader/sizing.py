@@ -1,41 +1,17 @@
-"""Kelly criterion position sizing.
+"""Kelly criterion — fractional Kelly fraction computation.
 
-Implements fractional Kelly criterion with configurable safety multipliers,
-position size caps, and daily exposure limits.
+Returns a fraction of bankroll to allocate, given a forecast probability
+and a market price. The ``TradingService`` is the owner of the position
+cap (``settings.trading.position_budget``); the strategy emits the
+Kelly fraction as the leg's ``ratio`` on the bus payload and the
+trading service multiplies by ``position_budget`` to get the USDC size.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from weather_forecast.config import Settings
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class PositionSize:
-    """Result of a position sizing calculation.
-
-    ``size`` is expressed in **USDC to spend** on the position (the
-    Polymarket market-order BUY primitive takes a USDC amount; the
-    share count is determined by the fill). Downstream code converts
-    USDC to shares via ``size / fill_price`` once the order resolves.
-
-    Attributes:
-        size: USDC to spend on this position (may be fractional).
-        kelly_fraction: The raw Kelly fraction before clamping.
-        capped: True if the size was reduced due to a cap or limit.
-        reason: Human-readable explanation when capped or zero.
-    """
-
-    size: float
-    kelly_fraction: float
-    capped: bool = False
-    reason: str = ""
 
 
 def _decimal_odds(market_price: float) -> float:
@@ -105,58 +81,3 @@ def compute_kelly_fraction(
         f_kelly,
     )
     return f_kelly
-
-
-def size_position(
-    forecast_prob: float,
-    market_price: float,
-    bankroll: float,
-    *,
-    fraction: float | None = None,
-    settings: Settings | None = None,
-    f_kelly: float | None = None,
-) -> PositionSize:
-    """Determine the USDC position size for a single trade.
-
-    Applies Kelly sizing, then clamps to the configured maximum position
-    size. The returned ``size`` is **USDC to spend** (see
-    :class:`PositionSize`).
-
-    Args:
-        forecast_prob: Model's estimated win probability.
-        market_price: Current market price.
-        bankroll: Total available bankroll in USD.
-        fraction: Optional Kelly safety multiplier override.
-        settings: Optional Settings instance. If None, loads from config.
-        f_kelly: Optional precomputed Kelly fraction (e.g. a side-aware
-            value computed by the caller). When provided, ``compute_kelly_fraction``
-            is skipped and this value is used directly. Useful when the
-            caller has already inverted probabilities/prices for a BUY_NO.
-
-    Returns:
-        PositionSize with the computed USDC size and metadata.
-    """
-
-    max_position = settings.trading.max_position_size
-
-    if f_kelly is None:
-        f_kelly = compute_kelly_fraction(forecast_prob, market_price, fraction)
-
-    if f_kelly <= 0:
-        return PositionSize(
-            size=0.0,
-            kelly_fraction=f_kelly,
-            reason="Kelly fraction <= 0 (no edge or negative edge)",
-        )
-
-    raw_size = f_kelly * bankroll
-
-    if raw_size > max_position:
-        return PositionSize(
-            size=max_position,
-            kelly_fraction=f_kelly,
-            capped=True,
-            reason=f"Raw size {raw_size:.2f} exceeds max_position {max_position:.2f}",
-        )
-
-    return PositionSize(size=raw_size, kelly_fraction=f_kelly)
