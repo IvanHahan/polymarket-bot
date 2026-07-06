@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import signal
-import sys
 from typing import TYPE_CHECKING
 
 from weather_forecast.config import get_settings
@@ -118,27 +117,7 @@ def configure_loguru(settings: Settings) -> None:
     ``"json"`` for structured JSON lines).  Log level is read from
     ``settings.log_level``.
     """
-    logger.remove()
-    level = settings.log_level
-    if settings.log_format == "json":
-        logger.add(
-            sys.stderr,
-            format="{time} | {level} | {name}:{function}:{line} - {message}",
-            level=level,
-            serialize=True,
-        )
-    else:
-        logger.add(
-            sys.stderr,
-            format=(
-                "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
-                "<level>{level:<7}</level> | "
-                "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
-                "<level>{message}</level>"
-            ),
-            level=level,
-            colorize=True,
-        )
+    logger.level(settings.log_level)
 
 
 def main() -> None:
