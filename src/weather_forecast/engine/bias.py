@@ -6,19 +6,18 @@ NOAA station observations, then applies that correction to future forecasts.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-
-from weather_forecast.db.connection import get_connection
-from weather_forecast.db.queries import _execute
-from weather_forecast.models.forecast import Forecast, StationData
 
 # ``_execute`` is the DB layer's cross-driver placeholder translator (sqlite ``?``
 # <-> psycopg ``%s``); reused here so the four bias-factor queries below round-trip
 # on PostgreSQL, not just SQLite. Found by the T-036 smoke test: a raw
 # ``conn.execute("... WHERE city = ?")`` raised ``0 placeholders`` on psycopg.
-logger = logging.getLogger(__name__)
+from loguru import logger
+
+from weather_forecast.db.connection import get_connection
+from weather_forecast.db.queries import _execute
+from weather_forecast.models.forecast import Forecast, StationData
 
 # Minimum number of overlapping days needed for a reliable bias estimate.
 MIN_OVERLAP_DAYS = 30

@@ -19,7 +19,6 @@ Architecture (T-059):
 from __future__ import annotations
 
 import asyncio
-import logging
 from typing import TYPE_CHECKING
 
 from weather_forecast.db import async_connection
@@ -36,7 +35,7 @@ from weather_forecast.operator.models import (
 if TYPE_CHECKING:
     from weather_forecast.trader.clob import ClobClientWrapper
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 class OperatorService:

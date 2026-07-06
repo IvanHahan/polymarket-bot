@@ -9,9 +9,8 @@ trading service multiplies by ``position_budget`` to get the USDC size.
 
 from __future__ import annotations
 
-import logging
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 def _decimal_odds(market_price: float) -> float:

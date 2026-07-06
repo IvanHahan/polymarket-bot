@@ -11,7 +11,6 @@ with the :class:`GlobalScheduler` and run on a cron schedule.
 from __future__ import annotations
 
 import asyncio
-import logging
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import timedelta
@@ -38,7 +37,7 @@ if TYPE_CHECKING:
     from weather_forecast.city_registry import CityRecord
     from weather_forecast.models.market import Market
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [
     (0, 15),
@@ -277,8 +276,7 @@ class WeatherStrategy(Strategy):
 
         # -- Process each market (concurrently) --
         tasks = [
-            self._evaluate_market(m, ensemble, city_cfg, run_id, clob_wrapper)
-            for m in markets
+            self._evaluate_market(m, ensemble, city_cfg, run_id, clob_wrapper) for m in markets
         ]
         results = await asyncio.gather(*tasks)
         signals_found = sum(results)
@@ -350,9 +348,7 @@ class WeatherStrategy(Strategy):
         try:
             markets = await gamma_client.fetch_weather_markets_async()
             city_markets = markets.filter_by_city(city_cfg.name)
-            filtered = city_markets.filter_by_liquidity(
-                self._config.min_liquidity
-            )
+            filtered = city_markets.filter_by_liquidity(self._config.min_liquidity)
             return list(filtered)
         except Exception as exc:  # noqa: BLE001
             logger.error(
@@ -457,9 +453,7 @@ class WeatherStrategy(Strategy):
 
         # ---- Fetch the YES midpoint (the reference price for edge detection) ----
         try:
-            yes_price = await asyncio.to_thread(
-                clob_wrapper.get_midpoint_price, yes_token_id
-            )
+            yes_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, yes_token_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[%s] Failed to get YES price for %s: %s",
@@ -505,14 +499,10 @@ class WeatherStrategy(Strategy):
             token_id = yes_token_id
         else:  # BUY_NO
             if not no_token_id:
-                logger.debug(
-                    "[%s] No NO token for market %s", run_id, market.condition_id[:8]
-                )
+                logger.debug("[%s] No NO token for market %s", run_id, market.condition_id[:8])
                 return False
             try:
-                no_price = await asyncio.to_thread(
-                    clob_wrapper.get_midpoint_price, no_token_id
-                )
+                no_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, no_token_id)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "[%s] Failed to get NO price for %s: %s",

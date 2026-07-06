@@ -15,12 +15,12 @@ already explicitly tapped a per-row button.
 
 from __future__ import annotations
 
-import logging
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery
+from loguru import logger
 
 from weather_forecast.operator import OperatorService
 from weather_forecast.operator_bot.callbacks import (
@@ -29,8 +29,6 @@ from weather_forecast.operator_bot.callbacks import (
 )
 from weather_forecast.operator_bot.formatting import format_close_result
 from weather_forecast.operator_bot.keyboards import confirm_keyboard
-
-logger = logging.getLogger(__name__)
 
 
 def build_close_router() -> Router:

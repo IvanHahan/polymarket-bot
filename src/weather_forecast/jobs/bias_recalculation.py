@@ -19,10 +19,10 @@ job module never touches the file system on its own.
 
 from __future__ import annotations
 
-import logging
 from datetime import date, timedelta
 
 import httpx
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from weather_forecast.city_registry import CityRegistry
@@ -30,8 +30,6 @@ from weather_forecast.engine.bias import recalculate_bias_for_city
 from weather_forecast.fetcher.noaa import fetch_station_data_async
 from weather_forecast.fetcher.open_meteo import fetch_historical_ensemble
 from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
-
-logger = logging.getLogger(__name__)
 
 _DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [(3, 0)]
 _DEFAULT_SCHEDULE = Schedule(trigger_times=_DEFAULT_TRIGGER_TIMES)

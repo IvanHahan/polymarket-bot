@@ -12,10 +12,9 @@ resolved :class:`Settings`). Edge detection does not import
 
 from __future__ import annotations
 
-import logging
 from enum import Enum
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 class SignalDirection(str, Enum):

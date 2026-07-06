@@ -49,10 +49,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import logging
 from typing import Any
 
 import websockets
+from loguru import logger
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from websockets.exceptions import ConnectionClosed
@@ -63,9 +63,6 @@ from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import get_bus
 from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.services.service import Service, ServiceStatus
-
-logger = logging.getLogger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Config

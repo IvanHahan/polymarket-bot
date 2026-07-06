@@ -52,11 +52,10 @@ Example
 from __future__ import annotations
 
 import asyncio
-import logging
 from collections.abc import Callable
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 # Type alias for event handlers. Supports both sync (returns None) and
 # async (returns a Coroutine) callables.

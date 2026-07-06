@@ -19,17 +19,15 @@ the operator.
 
 from __future__ import annotations
 
-import logging
 
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup
+from loguru import logger
 
 from weather_forecast.operator_bot.callbacks import StatusCallback
 from weather_forecast.operator_bot.formatting import format_services
 from weather_forecast.operator_bot.keyboards import services_keyboard
 from weather_forecast.services.registry import ServiceRegistry
-
-logger = logging.getLogger(__name__)
 
 
 def build_services_router() -> Router:

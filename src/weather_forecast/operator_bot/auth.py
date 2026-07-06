@@ -12,15 +12,13 @@ The middleware is registered as outer-middleware on the dispatcher
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable  # noqa: TC003  (used at runtime in __call__)
 from typing import Any
 
 from aiogram import BaseMiddleware
 from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
-
-logger = logging.getLogger(__name__)
+from loguru import logger
 
 
 class AuthMiddleware(BaseMiddleware):

@@ -35,11 +35,10 @@ Async contract:
 
 from __future__ import annotations
 
-import logging
+
+from loguru import logger
 
 from weather_forecast.services.service import Service, ServiceSnapshot, ServiceStatus
-
-logger = logging.getLogger(__name__)
 
 
 class ServiceRegistry:
