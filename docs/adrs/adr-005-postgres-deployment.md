@@ -1,10 +1,10 @@
 # ADR-005: PostgreSQL via Docker Compose for Production Deployment, SQLite Retained for Tests
 
-- **Status:** Accepted
+- **Status:** Accepted (Decision 4 retired 2026-07-06 — see Addendum 2026-07-06; all other decisions remain in force)
 - **Date:** 2026-06-11
 - **Supersedes:** Partially supersedes ADR-002 ("SQLite as Primary Database") for the production deployment target only. ADR-002's choice of SQLite remains valid for the test environment.
-- **Related tasks:** T-026 → T-032, T-034, T-035, T-036
-- **Related docs:** `docs/scope.md` (In Scope, SLOs), `docs/design.md` (§1.3, §8)
+- **Related tasks:** T-026 → T-032, T-034, T-035, T-036, T-059, T-060, T-060a
+- **Related docs:** `docs/scope.md` (In Scope, SLOs), `docs/design.md` (§1.3, §7.3, §8)
 
 ---
 
@@ -57,7 +57,7 @@ The methodology (§14) requires that binding architectural decisions — those w
 
 **Cons / costs**
 - Adds a runtime dependency: `psycopg[binary]>=3.1,<4` (already in `pyproject.toml` plan, T-027).
-- Two migration files to maintain when the schema evolves. Mitigation: `migrations/README.md` is explicit about the rule, and any new migration gets a Postgres translation in the same commit.
+- ~~Two migration files to maintain when the schema evolves.~~ Mitigation ~~: `migrations/README.md` is explicit about the rule, and any new migration gets a Postgres translation in the same commit~~ **Retired 2026-07-06 (T-060a) — see Addendum.** The schema is now a single file translated in-place by `db/postgres_backend.py:31`, so the dual-file maintenance cost no longer applies.
 - Docker is a hard prerequisite for the operator's VPS. Mitigation: existing `pip install -e ".[dev]"` flow still works for local development (uses SQLite). Docker is required only for production deployment.
 - The named volume `weather_pgdata` is a single point of failure. If the VPS dies, the data dies. Mitigation: document `pg_dump` cron as a follow-up; not in scope for the initial rollout.
 - First-time `docker compose build` adds ~60-90s to setup. Negligible after that.
@@ -96,7 +96,7 @@ Considered. Rejected because the existing codebase explicitly avoids ORMs (`docs
 
 ## Notes for Future Auditors
 
-- The schema-translation decisions (T-030) are mechanical but dialect-correct. They live in `migrations/001_initial.postgres.sql`. Any future migration **must** add a `.postgres.sql` sibling in the same commit, per `migrations/README.md`.
+- ~~The schema-translation decisions (T-030) are mechanical but dialect-correct. They live in `migrations/001_initial.postgres.sql`. Any future migration **must** add a `.postgres.sql` sibling in the same commit, per `migrations/README.md`.~~ **Retired 2026-07-06 (T-060a) — see Addendum.** The translation logic now lives in `db/postgres_backend.py:31` (`_translate_sqlite_to_postgres`); the `migrations/` directory and the `.postgres.sql` sibling are gone. Any future schema change edits `src/weather_forecast/db/schema.sql` (additive only — see `docs/DESIGN.md §7.3`).
 - The "no testcontainers" decision (rejected T-033) is reversible: if the operator later wants Postgres integration tests in CI, the abstraction in `db/connection.py` already supports it — just instantiate a container and pass `DATABASE_URL` pointing at it.
 - The `Settings.database_url` field was unused before T-026; the wiring is now honest. The 5 test sites in `tests/unit/test_pipeline.py` that set `DATABASE_URL` via `monkeypatch.setenv` continue to work because T-026 retains env-var read as a fallback. This is intentional, not a workaround.
 - If the operator moves to a managed Postgres in the future, this ADR should be **superseded** by ADR-NNN with `Status: Superseded by ADR-NNN` set here, and the new ADR's Context must reference this one.
@@ -106,3 +106,11 @@ Considered. Rejected because the existing codebase explicitly avoids ORMs (`docs
 The multi-stage `Dockerfile` (T-031) lands at **~502 MB**, not the `<300 MB` the planning-phase AC assumed. This is a dependency-floor reality, not a Dockerfile deficiency: `scipy` (~149 MB, load-bearing — `engine/probabilities.py:9` uses `scipy.stats.norm`) + `numpy` (~66 MB) + the Ethereum stack `py-clob-client` pulls in (cytoolz, pycryptodome, eth-account/abi/rlp…) already exceed 300 MB before the slim base (~150 MB) is counted. The T-031 acceptance criterion was amended (operator-approved 2026-07-02) to `<650 MB`; evidence recorded in `docs/TRACKER.md`. A future `T-038` (scipy removal via a hand-rolled normal CDF on `math.erf`) could cut ~150 MB but is a numerical-accuracy-sensitive change, deferred.
 
 A second, related constraint discovered during T-031: the bot must run its package from `/app/src` (via `PYTHONPATH=/app/src`), **not** from a pure site-packages install. `db/postgres_backend.py:21` derives its migration path as `Path(__file__).parent.parent.parent.parent / "migrations/001_initial.postgres.sql"`, which only resolves when `weather_forecast` lives at `<root>/src/weather_forecast`. The `Dockerfile` header documents this; a site-packages-only image would `raise FileNotFoundError` on first Postgres connect. Verified at build time (`_MIGRATION_PATH.exists() == True`).
+
+### Addendum 2026-07-06 — `migrations/` directory retired (T-060a)
+
+The dual-migration-file model in **Decision 4** is retired. The schema is now a single file at `src/weather_forecast/db/schema.sql` (3 tables: `bias_factors`, `positions`, `position_legs`). The `migrations/` directory, `migrations/README.md`, and the parallel `.postgres.sql` sibling all no longer exist; the `db/postgres_backend.py:31` `_translate_sqlite_to_postgres` function applies a mechanical SQLite→Postgres translation at load time, making the per-dialect migration files redundant. T-060a dropped the 3 write-only tables (`runs`, `forecasts`, `markets`) and the `trades` table was already replaced by `position_legs` in T-059, so the schema is now small enough that the in-place translation is the right tradeoff.
+
+**What is unchanged:** Decisions 1, 2, 3, 5, 6, 7, 8 — Postgres-in-prod, SQLite-in-tests, the per-driver dispatch facade, the multi-stage non-root Dockerfile, the implementation sequencing, and the no-testcontainers decision all remain in force. The `db/connection.py` shape (URL-scheme dispatch to `sqlite_backend.py` / `postgres_backend.py`) is unchanged; only the schema source-of-truth moved inside `src/`.
+
+**What this means for operators:** the only build-time path that no longer needs updating is the `Dockerfile`'s `COPY migrations/ ./migrations/` (also retired 2026-07-06). The schema is now shipped inside `COPY src/`. Nothing in the runtime path or the operator-facing scripts is affected.
