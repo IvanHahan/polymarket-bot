@@ -1,13 +1,11 @@
-"""Inline keyboard builders for the operator Telegram bot.
+"""Keyboard builders for the operator Telegram bot.
 
-Telegram inline keyboards are 2D arrays of buttons; each button has a
-text label and a ``callback_data`` payload (a packed string from a
-:mod:`weather_forecast.operator_bot.callbacks` factory). The keyboards
-here are kept in one place so the layout is easy to tweak and the
-``callback_data`` size stays under Telegram's 64-byte limit.
-
-Layout policy (matches the menu flow in the plan):
-    - Main menu: three stacked buttons — Positions, Statistics, Status.
+Keyboard policy (matches the menu flow in the plan):
+    - Main menu: a persistent reply keyboard (replaces the user's
+      physical keyboard) with three buttons — Positions, Statistics,
+      Status. Tapping a button sends the corresponding command.
+    - Every other menu uses inline keyboards attached to the message;
+      the reply keyboard stays visible as a persistent nav bar.
     - Positions list: one row per position ("Close #N"), then a
       "Refresh" row, then a bottom row with "Close all" and "Close
       profitable". The batch row is conditional: "Close all" only
@@ -21,7 +19,12 @@ Layout policy (matches the menu flow in the plan):
 
 from __future__ import annotations
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 from weather_forecast.jobs import JobSnapshot
 from weather_forecast.operator.models import PositionView
@@ -35,35 +38,23 @@ from weather_forecast.operator_bot.callbacks import (
 from weather_forecast.services.service import ServiceSnapshot
 
 
-def main_menu_keyboard() -> InlineKeyboardMarkup:
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
     """Top-level menu: "Positions", "Statistics", and "Status" buttons.
 
-    Returns:
-        An :class:`InlineKeyboardMarkup` with three stacked buttons: one
-        that fires the "list positions" action, one that opens the
-        Statistics view, and one that opens the Status submenu.
+    Returns a persistent :class:`ReplyKeyboardMarkup` that replaces the
+    physical keyboard. Each button sends a slash command so the existing
+    ``Command`` handlers fire.
+
+    The keyboard is always available while the reply keyboard is active
+    (it is not removed until the bot sends ``ReplyKeyboardRemove``).
     """
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="📋 Positions",
-                    callback_data=PositionsCallback(action="list").pack(),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📈 Statistics",
-                    callback_data=StatisticsCallback(action="view").pack(),
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="📊 Status",
-                    callback_data=StatusCallback(action="menu").pack(),
-                )
-            ],
-        ]
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="/positions")],
+            [KeyboardButton(text="/statistics")],
+            [KeyboardButton(text="/status")],
+        ],
+        resize_keyboard=True,
     )
 
 

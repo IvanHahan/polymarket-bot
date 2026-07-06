@@ -22,7 +22,8 @@ from __future__ import annotations
 import asyncio
 
 from aiogram import F, Router
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from loguru import logger
 
 from weather_forecast.jobs import GlobalScheduler
@@ -45,9 +46,17 @@ _MAIN_MENU_TEXT = (
 _STATUS_MENU_TEXT = "*Status*\n\nChoose a subsystem to inspect\\."
 
 
+async def cmd_status(message: Message) -> None:
+    """Reply to ``/status`` with the status submenu."""
+    if message.from_user is None:
+        return
+    await message.answer(_STATUS_MENU_TEXT, reply_markup=status_menu_keyboard())
+
+
 def build_scheduler_router() -> Router:
     """Return a fresh Router with the status + scheduler handlers."""
     r = Router(name="operator.scheduler")
+    r.message.register(cmd_status, Command("status"))
     r.callback_query.register(on_status_main, StatusCallback.filter(F.action == "main"))
     r.callback_query.register(on_status_menu, StatusCallback.filter(F.action == "menu"))
     r.callback_query.register(on_scheduler_view, StatusCallback.filter(F.action == "scheduler"))
@@ -83,11 +92,16 @@ async def _safe_edit(callback: CallbackQuery, text: str, keyboard: InlineKeyboar
 
 
 async def on_status_main(callback: CallbackQuery) -> None:
-    """Return to the top-level menu (``status:main``)."""
+    """Return to the top-level menu (``status:main``).
+
+    Sends a **new** message with the reply keyboard because
+    :class:`ReplyKeyboardMarkup` cannot be attached to an edited
+    inline message. The old inline message remains in the chat.
+    """
     if callback.message is None:
         await callback.answer()
         return
-    await _safe_edit(callback, _MAIN_MENU_TEXT, main_menu_keyboard())
+    await callback.message.answer(_MAIN_MENU_TEXT, reply_markup=main_menu_keyboard())
     await callback.answer()
 
 

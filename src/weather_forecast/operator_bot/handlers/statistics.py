@@ -17,9 +17,9 @@ that would race the auto-exit monitor.
 
 from __future__ import annotations
 
-
 from aiogram import F, Router
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from loguru import logger
 
 from weather_forecast.operator import OperatorService
@@ -31,6 +31,7 @@ from weather_forecast.operator_bot.keyboards import statistics_keyboard
 def build_statistics_router() -> Router:
     """Return a fresh Router with the statistics view handler."""
     r = Router(name="operator.statistics")
+    r.message.register(cmd_statistics, Command("statistics"))
     r.callback_query.register(on_statistics_view, StatisticsCallback.filter(F.action == "view"))
     return r
 
@@ -68,6 +69,19 @@ async def on_statistics_view(callback: CallbackQuery, service: OperatorService) 
         return
     await _safe_edit(callback, text, keyboard)
     await callback.answer()
+
+
+async def cmd_statistics(message: Message, service: OperatorService) -> None:
+    """Reply to ``/statistics`` with the P&L statistics view."""
+    if message.from_user is None:
+        return
+    try:
+        text, keyboard = await _render_statistics(service)
+    except Exception:  # noqa: BLE001
+        logger.exception("cmd_statistics failed")
+        await message.answer("Operation failed: internal error\\.")
+        return
+    await message.answer(text, reply_markup=keyboard)
 
 
 __all__ = ["build_statistics_router", "on_statistics_view"]

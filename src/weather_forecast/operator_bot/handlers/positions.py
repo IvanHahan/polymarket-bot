@@ -7,7 +7,6 @@ variant sends a new message.
 
 from __future__ import annotations
 
-
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message

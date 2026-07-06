@@ -1,8 +1,8 @@
-"""Unit tests for the inline keyboard builders.
+"""Unit tests for the keyboard builders.
 
 Pins:
   - the layout (number of rows, button order)
-  - the callback_data size (Telegram's 64-byte limit)
+  - the callback_data size (Telegram's 64-byte limit) for inline keyboards
   - the edge case of a long market question (button text trim)
 """
 
@@ -77,43 +77,35 @@ def _make_view(
 
 
 class TestMainMenuKeyboard:
-    """The top-level menu has three buttons: Positions, Statistics, Status."""
+    """The top-level menu is a ReplyKeyboardMarkup with three buttons."""
 
-    def test_three_buttons(self) -> None:
+    def test_is_reply_keyboard(self) -> None:
         kb = main_menu_keyboard()
-        assert len(kb.inline_keyboard) == 3
-        for row in kb.inline_keyboard:
+        from aiogram.types import ReplyKeyboardMarkup
+
+        assert isinstance(kb, ReplyKeyboardMarkup)
+
+    def test_three_buttons_one_per_row(self) -> None:
+        kb = main_menu_keyboard()
+        assert len(kb.keyboard) == 3
+        for row in kb.keyboard:
             assert len(row) == 1
 
-    def test_positions_button(self) -> None:
+    def test_resize_keyboard_enabled(self) -> None:
         kb = main_menu_keyboard()
-        assert "Positions" in kb.inline_keyboard[0][0].text
+        assert kb.resize_keyboard is True
 
-    def test_statistics_button(self) -> None:
+    def test_positions_button_sends_command(self) -> None:
         kb = main_menu_keyboard()
-        assert "Statistics" in kb.inline_keyboard[1][0].text
+        assert kb.keyboard[0][0].text == "/positions"
 
-    def test_status_button(self) -> None:
+    def test_statistics_button_sends_command(self) -> None:
         kb = main_menu_keyboard()
-        assert "Status" in kb.inline_keyboard[2][0].text
+        assert kb.keyboard[1][0].text == "/statistics"
 
-    def test_positions_callback_round_trips(self) -> None:
-        """The Positions packed callback decodes back to action='list'."""
+    def test_status_button_sends_command(self) -> None:
         kb = main_menu_keyboard()
-        cb = PositionsCallback.unpack(kb.inline_keyboard[0][0].callback_data)
-        assert cb.action == "list"
-
-    def test_statistics_callback_round_trips(self) -> None:
-        """The Statistics packed callback decodes back to action='view'."""
-        kb = main_menu_keyboard()
-        cb = StatisticsCallback.unpack(kb.inline_keyboard[1][0].callback_data)
-        assert cb.action == "view"
-
-    def test_status_callback_round_trips(self) -> None:
-        """The Status packed callback decodes back to action='menu'."""
-        kb = main_menu_keyboard()
-        cb = StatusCallback.unpack(kb.inline_keyboard[2][0].callback_data)
-        assert cb.action == "menu"
+        assert kb.keyboard[2][0].text == "/status"
 
 
 class TestPositionsKeyboard:

@@ -39,6 +39,8 @@ async def cmd_help(message: Message) -> None:
         "*Commands*\n"
         "\\- /start \\— show the main menu\n"
         "\\- /positions \\— list open positions\n"
+        "\\- /statistics \\— P&L statistics\n"
+        "\\- /status \\— scheduler / services status\n"
         "\\- /help \\— this message\n\n"
         "*Notes*\n"
         "\\- All close actions are *manual* \\(no auto\\-exit\\)\n"

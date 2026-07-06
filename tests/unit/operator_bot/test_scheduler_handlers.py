@@ -100,13 +100,13 @@ class TestStatusNavigation:
         assert "reply_markup" in kwargs
         callback.answer.assert_awaited_once()
 
-    async def test_status_main_shows_main_menu_keyboard(self) -> None:
+    async def test_status_main_sends_new_message_with_reply_keyboard(self) -> None:
         from weather_forecast.operator_bot.handlers.scheduler import on_status_main
 
         callback = _make_callback()
         await on_status_main(callback)
-        callback.message.edit_text.assert_awaited_once()
-        kwargs = callback.message.edit_text.await_args.kwargs
+        callback.message.answer.assert_awaited_once()
+        kwargs = callback.message.answer.await_args.kwargs
         assert "reply_markup" in kwargs
         callback.answer.assert_awaited_once()
 
