@@ -136,12 +136,6 @@ def size_position(
     Returns:
         PositionSize with the computed USDC size and metadata.
     """
-    if settings is None:
-        # Deferred: see the comment in ``compute_kelly_fraction`` for the
-        # rationale on the deferred import.
-        from weather_forecast.config import get_settings
-
-        settings = get_settings()
 
     max_position = settings.trading.max_position_size
 

@@ -30,8 +30,6 @@ from weather_forecast.services.trading_service import (
     TradingService,
     TradingServiceConfig,
 )
-from weather_forecast.trader.clob import ClobClientWrapper
-from weather_forecast.config import Settings
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -102,6 +100,7 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
     entry_price = overrides.get("entry_price", 0.50)
     current_price = overrides.get("current_price", 0.50)
     cost_usdc = overrides.get("cost_usdc", 1.0)
+    shares = overrides.get("shares", cost_usdc / entry_price)
     position_id = overrides.get("position_id", 1)
     trade_side = overrides.get("trade_side", "BUY")
     fee_rate = overrides.get("fee_rate")
@@ -163,27 +162,19 @@ class TestOpenLeg:
 
     def test_invalid_side(self) -> None:
         with pytest.raises(ValueError):
-            OpenLeg(
-                condition_id="c", token_id="t", side="INVALID", price=0.5, ratio=0.1
-            )
+            OpenLeg(condition_id="c", token_id="t", side="INVALID", price=0.5, ratio=0.1)
 
     def test_price_out_of_range(self) -> None:
         with pytest.raises(ValueError):
-            OpenLeg(
-                condition_id="c", token_id="t", side="BUY_YES", price=99.0, ratio=0.1
-            )
+            OpenLeg(condition_id="c", token_id="t", side="BUY_YES", price=99.0, ratio=0.1)
 
     def test_ratio_zero_rejected(self) -> None:
         with pytest.raises(ValueError):
-            OpenLeg(
-                condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=0.0
-            )
+            OpenLeg(condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=0.0)
 
     def test_ratio_above_one_rejected(self) -> None:
         with pytest.raises(ValueError):
-            OpenLeg(
-                condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=1.01
-            )
+            OpenLeg(condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=1.01)
 
 
 class TestOpenRequest:
@@ -281,13 +272,15 @@ class TestPositionOpenedEmission:
     ) -> None:
         req = OpenRequest(
             run_id="r-open-emit",
-            legs=[OpenLeg(
-                condition_id="c-open-emit",
-                token_id="tok-open-emit",
-                side="BUY_YES",
-                price=0.50,
-                ratio=0.10,
-            )],
+            legs=[
+                OpenLeg(
+                    condition_id="c-open-emit",
+                    token_id="tok-open-emit",
+                    side="BUY_YES",
+                    price=0.50,
+                    ratio=0.10,
+                )
+            ],
         )
         await service._handle_open(req)
         self._handler.assert_called_once()
@@ -303,13 +296,15 @@ class TestPositionOpenedEmission:
 
         req = OpenRequest(
             run_id="r-idem",
-            legs=[OpenLeg(
-                condition_id="c-idem",
-                token_id="tok-idem",
-                side="BUY_YES",
-                price=0.50,
-                ratio=0.10,
-            )],
+            legs=[
+                OpenLeg(
+                    condition_id="c-idem",
+                    token_id="tok-idem",
+                    side="BUY_YES",
+                    price=0.50,
+                    ratio=0.10,
+                )
+            ],
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
@@ -323,13 +318,15 @@ class TestPositionOpenedEmission:
 
         req = OpenRequest(
             run_id="r-fail",
-            legs=[OpenLeg(
-                condition_id="c-fail",
-                token_id="tok-fail",
-                side="BUY_YES",
-                price=0.50,
-                ratio=0.10,
-            )],
+            legs=[
+                OpenLeg(
+                    condition_id="c-fail",
+                    token_id="tok-fail",
+                    side="BUY_YES",
+                    price=0.50,
+                    ratio=0.10,
+                )
+            ],
         )
         await service._handle_open(req)
         self._handler.assert_not_called()

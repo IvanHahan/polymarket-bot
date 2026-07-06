@@ -15,9 +15,7 @@ from weather_forecast.trader.sizing import (
 )
 
 
-def _mock_settings(
-    kelly_fraction: float = 0.25, max_position: float = 5.0
-):
+def _mock_settings(kelly_fraction: float = 0.25, max_position: float = 5.0):
     """Return a minimal mock settings object."""
     return SimpleNamespace(
         trading=SimpleNamespace(
@@ -38,11 +36,6 @@ class TestComputeKellyFraction:
     def test_plan_example(self, monkeypatch):
         """PLAN.md §4.2 example: market 0.18, model 0.32 → 4.2% bankroll."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25),
-        )
-
         # Market price $0.18, model says 32% probability
         # odds = (1 - 0.18) / 0.18 = 4.555...
         # kelly = (4.555 * 0.32 - 0.68) / 4.555 = 0.1705...
@@ -54,11 +47,6 @@ class TestComputeKellyFraction:
     def test_negative_kelly_returns_zero_or_negative(self, monkeypatch):
         """When market price >= forecast probability, Kelly is <= 0."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25),
-        )
-
         # Model says 20%, market prices at 30% → no edge
         result = compute_kelly_fraction(forecast_prob=0.20, market_price=0.30)
 
@@ -67,11 +55,6 @@ class TestComputeKellyFraction:
     def test_zero_edge_exact(self, monkeypatch):
         """When forecast equals market price, Kelly is exactly 0."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25),
-        )
-
         result = compute_kelly_fraction(forecast_prob=0.50, market_price=0.50)
 
         assert result == pytest.approx(0.0, abs=0.0001)
@@ -79,11 +62,6 @@ class TestComputeKellyFraction:
     def test_custom_fraction(self, monkeypatch):
         """Custom Kelly fraction scales the result."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25),
-        )
-
         half = compute_kelly_fraction(forecast_prob=0.60, market_price=0.40, fraction=0.50)
         quarter = compute_kelly_fraction(forecast_prob=0.60, market_price=0.40, fraction=0.25)
 
@@ -92,11 +70,6 @@ class TestComputeKellyFraction:
     def test_full_kelly(self, monkeypatch):
         """Fraction=1.0 returns full Kelly (aggressive)."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25),
-        )
-
         result = compute_kelly_fraction(forecast_prob=0.60, market_price=0.40, fraction=1.0)
 
         assert result > 0
@@ -133,10 +106,6 @@ class TestSizePosition:
     def test_known_size(self, monkeypatch):
         """Kelly fraction applied to bankroll gives correct position size."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25, max_position=100.0),
-        )
 
         # From PLAN.md example: market $0.18, model 32%
         # odds = (1 - 0.18) / 0.18 = 4.555...
@@ -152,10 +121,6 @@ class TestSizePosition:
     def test_negative_kelly_returns_zero(self, monkeypatch):
         """Negative Kelly returns size 0 with explanation."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(),
-        )
 
         pos = size_position(forecast_prob=0.20, market_price=0.40, bankroll=1000)
 
@@ -165,11 +130,6 @@ class TestSizePosition:
     def test_position_capped_at_max(self, monkeypatch):
         """Position size is capped at max_position_size."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-        monkeypatch.setattr(
-            "weather_forecast.trader.sizing.get_settings",
-            lambda: _mock_settings(kelly_fraction=0.25, max_position=5.0),
-        )
-
         # Very high edge → large Kelly fraction
         pos = size_position(forecast_prob=0.90, market_price=0.10, bankroll=10000)
 

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-from datetime import date, timedelta
+from datetime import date
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -85,10 +85,6 @@ class TestBiasRecalculationJobExecute:
                 raise val
             return val
 
-        cities_patch = patch(
-            "weather_forecast.jobs.bias_recalculation.get_cities",
-            return_value=cities or {},
-        )
         station_patch = patch(
             "weather_forecast.jobs.bias_recalculation.fetch_station_data_async",
             new=fake_station,
@@ -98,7 +94,6 @@ class TestBiasRecalculationJobExecute:
             new=fake_archive,
         )
         with contextlib.ExitStack() as stack:
-            stack.enter_context(cities_patch)
             stack.enter_context(station_patch)
             stack.enter_context(archive_patch)
             if "bias_factors" in mocks:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
@@ -184,17 +183,7 @@ class TestGlobalSchedulerSingleton:
 class TestStartScheduler:
     """Tests for the start_scheduler factory."""
 
-    async def test_reads_settings(self, monkeypatch) -> None:
-        settings = SimpleNamespace(
-            schedule=SimpleNamespace(
-                frequency_hours=12,
-                pipeline_delay_minutes=30,
-            ),
-        )
-        monkeypatch.setattr(
-            "weather_forecast.jobs.scheduler.get_settings",
-            lambda: settings,
-        )
+    async def test_reads_settings(self) -> None:
         reset_global_scheduler()
         scheduler = start_scheduler()
         await scheduler.start()
@@ -205,17 +194,7 @@ class TestStartScheduler:
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 
-    def test_registers_both_jobs(self, monkeypatch) -> None:
-        settings = SimpleNamespace(
-            schedule=SimpleNamespace(
-                frequency_hours=6,
-                pipeline_delay_minutes=15,
-            ),
-        )
-        monkeypatch.setattr(
-            "weather_forecast.jobs.scheduler.get_settings",
-            lambda: settings,
-        )
+    def test_registers_both_jobs(self) -> None:
         reset_global_scheduler()
         scheduler = start_scheduler()
         assert "weather_strategy" in scheduler._jobs
@@ -225,17 +204,7 @@ class TestStartScheduler:
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 
-    def test_sets_singleton(self, monkeypatch) -> None:
-        settings = SimpleNamespace(
-            schedule=SimpleNamespace(
-                frequency_hours=1,
-                pipeline_delay_minutes=0,
-            ),
-        )
-        monkeypatch.setattr(
-            "weather_forecast.jobs.scheduler.get_settings",
-            lambda: settings,
-        )
+    def test_sets_singleton(self) -> None:
         reset_global_scheduler()
         scheduler = start_scheduler()
         assert get_global_scheduler() is scheduler
