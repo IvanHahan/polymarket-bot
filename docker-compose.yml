@@ -55,15 +55,15 @@ services:
       # Override the local-dev sqlite default (`.env.example`) so the containerized
       # bot talks to the compose postgres service. Creds interpolate from .env.
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-    volumes:
-      # Forecast cache survives restarts and is inspectable from the host.
-      # Created as root by Docker if absent; `chown 1000:1000 ./data/forecasts`
-      # on the host if the non-root `app` user should own it.
-      - ./data/forecasts:/app/data/forecasts
     # Operator bot (T-045; see ADR-007): runs in-process with the scheduler
     # so it can read the in-memory GlobalScheduler singleton. Enable by
     # setting OPERATOR__ENABLED=true + token + chat id in .env; the bot
     # service entry point then starts both the scheduler and the bot.
+    #
+    # Note: the previous `data/forecasts` bind mount has been removed. The
+    # Open-Meteo / NOAA response cache is now an in-memory ``ForecastCache``
+    # owned by ``OpenMeteoClient`` / ``NoaaClient`` (see fetcher/cache.py).
+    # A bind mount under a different host uid broke on every container run.
 
 volumes:
   weather_pgdata:

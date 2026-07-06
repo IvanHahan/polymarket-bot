@@ -2,19 +2,29 @@
 
 Fetches historical hourly weather observations from NOAA NCEI and derives
 daily maximum temperatures for bias-correction calibration.
+
+The :class:`NoaaClient` owns a :class:`ForecastCache` (in-memory,
+TTL-bounded) and exposes :meth:`fetch_station_data` (sync) and
+:meth:`fetch_station_data_async` as instance methods. It replaces the
+previous module-level functions that cached to
+``data/historical/*.json`` — that on-disk cache broke in Docker when
+the container user (uid 1000) could not write to a bind mount owned
+by the host user.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 import httpx
 from loguru import logger
+from pydantic import BaseModel, Field
 
+from weather_forecast.fetcher.cache import ForecastCache
 from weather_forecast.models.forecast import StationData
 
 # ---------------------------------------------------------------------------
@@ -24,8 +34,7 @@ from weather_forecast.models.forecast import StationData
 NOAA_DATA_URL = "https://www.ncei.noaa.gov/access/services/data/v1"
 DEFAULT_DATASET = "global-hourly"
 DEFAULT_FORMAT = "json"
-CACHE_TTL_DAYS = 7
-CACHE_DIR = Path("data/historical")
+DEFAULT_CACHE_TTL_HOURS = 24.0 * 7.0  # 7 days, same as the previous on-disk default
 
 # Temperature field names used by NOAA global-hourly JSON responses.
 # The API may report temperature in either Fahrenheit or Celsius depending
@@ -51,136 +60,114 @@ class NOAAParseError(NOAAError):
     """Raised when the NOAA response cannot be parsed."""
 
 
-class NOAACacheError(NOAAError):
-    """Raised when a cache read/write operation fails."""
-
-
 # ---------------------------------------------------------------------------
-# Cache helpers
+# Config
 # ---------------------------------------------------------------------------
 
 
-def _cache_path(station_id: str, start: date, end: date) -> Path:
-    """Return the filesystem path for a cached NOAA response.
+class NoaaClientConfig(BaseModel):
+    """Tuning knobs for :class:`NoaaClient`.
 
-    Args:
-        station_id: NOAA ISD station identifier.
-        start: Start of the requested date range.
-        end: End of the requested date range.
-
-    Returns:
-        Path to the cache file.
+    Attributes:
+        cache_ttl_hours: TTL for cached station observations. The
+            historical data does not change once published, so a
+            multi-day default is appropriate.
+        request_timeout_seconds: Per-request httpx timeout.
+        max_retries: Number of transport-level retries (httpx's
+            ``HTTPTransport(retries=...)``).
     """
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    filename = f"{station_id}_{start.isoformat()}_{end.isoformat()}.json"
-    return CACHE_DIR / filename
 
-
-def _cache_is_fresh(cache_path: Path, ttl_days: int = CACHE_TTL_DAYS) -> bool:
-    """Check whether a cached file is still within its TTL.
-
-    Args:
-        cache_path: Path to the cache file.
-        ttl_days: Maximum age of the cache in days.
-
-    Returns:
-        True if the file exists and is younger than ``ttl_days``.
-    """
-    if not cache_path.exists():
-        return False
-    mtime = datetime.fromtimestamp(cache_path.stat().st_mtime, tz=UTC)
-    return datetime.now(UTC) - mtime < timedelta(days=ttl_days)
-
-
-def _read_cache(cache_path: Path) -> list[dict[str, Any]]:
-    """Read cached NOAA response data from disk.
-
-    Args:
-        cache_path: Path to the cache file.
-
-    Returns:
-        List of observation records.
-
-    Raises:
-        NOAACacheError: If the cache file cannot be read or parsed.
-    """
-    try:
-        with open(cache_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise NOAACacheError(f"Failed to read cache {cache_path}: {exc}") from exc
-
-    if not isinstance(data, list):
-        raise NOAACacheError(f"Cache {cache_path} does not contain a JSON list")
-    return data
-
-
-def _write_cache(cache_path: Path, records: list[dict[str, Any]]) -> None:
-    """Write NOAA response data to the filesystem cache.
-
-    Args:
-        cache_path: Path to the cache file.
-        records: List of observation records to persist.
-
-    Raises:
-        NOAACacheError: If the file cannot be written.
-    """
-    try:
-        with open(cache_path, "w", encoding="utf-8") as fh:
-            json.dump(records, fh, indent=2)
-    except OSError as exc:
-        raise NOAACacheError(f"Failed to write cache {cache_path}: {exc}") from exc
+    cache_ttl_hours: float = Field(default=DEFAULT_CACHE_TTL_HOURS, gt=0.0)
+    request_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=0)
 
 
 # ---------------------------------------------------------------------------
-# HTTP client with retries
+# Cache key helper (private)
 # ---------------------------------------------------------------------------
 
 
-def _build_client(timeout: float = 30.0) -> httpx.Client:
-    """Create an ``httpx.Client`` with sensible defaults.
-
-    Args:
-        timeout: Request timeout in seconds.
-
-    Returns:
-        Configured HTTP client.
-    """
-    transport = httpx.HTTPTransport(retries=3)
-    return httpx.Client(timeout=timeout, transport=transport)
+def _cache_key(station_id: str, start: date, end: date) -> str:
+    """Build a deterministic cache key for a station date-range fetch."""
+    payload = f"noaa:{station_id}:{start.isoformat()}:{end.isoformat()}"
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def _fetch_noaa(
+# ---------------------------------------------------------------------------
+# HTTP client builders
+# ---------------------------------------------------------------------------
+
+
+def _build_client(config: NoaaClientConfig) -> httpx.Client:
+    """Create a sync ``httpx.Client`` with sensible defaults."""
+    transport = httpx.HTTPTransport(retries=config.max_retries)
+    return httpx.Client(timeout=config.request_timeout_seconds, transport=transport)
+
+
+def _build_async_client(config: NoaaClientConfig) -> httpx.AsyncClient:
+    """Create an ``httpx.AsyncClient`` with sensible defaults."""
+    transport = httpx.AsyncHTTPTransport(retries=config.max_retries)
+    return httpx.AsyncClient(timeout=config.request_timeout_seconds, transport=transport)
+
+
+# ---------------------------------------------------------------------------
+# HTTP fetch (shared between sync and async paths)
+# ---------------------------------------------------------------------------
+
+
+def _parse_status_error(
+    response: httpx.Response,
+    station_id: str,
+    start: date,
+    end: date,
+) -> None:
+    """Raise :class:`NOAARequestError` for non-2xx status codes."""
+    if response.status_code == 404:
+        raise NOAARequestError(
+            f"NOAA returned 404 for station {station_id} "
+            f"(range {start.isoformat()} to {end.isoformat()}). "
+            "Station may not exist or may have no data for the requested period."
+        )
+    if response.status_code >= 500:
+        raise NOAARequestError(f"NOAA server error {response.status_code} for station {station_id}")
+    if response.status_code != 200:
+        raise NOAARequestError(
+            f"NOAA returned HTTP {response.status_code} for station {station_id}: "
+            f"{response.text[:200]}"
+        )
+
+
+def _extract_records(payload: Any, station_id: str) -> list[dict[str, Any]]:
+    """Normalize a decoded JSON payload to a list of observation records."""
+    if isinstance(payload, dict) and "results" in payload:
+        records = payload["results"]
+    elif isinstance(payload, list):
+        records = payload
+    else:
+        raise NOAAParseError(
+            f"Unexpected NOAA JSON structure for station {station_id}: "
+            f"expected list or dict with 'results', got {type(payload).__name__}"
+        )
+    if not isinstance(records, list):
+        raise NOAAParseError(
+            f"NOAA records for station {station_id} are not a list (got {type(records).__name__})"
+        )
+    return records
+
+
+def _fetch_noaa_sync(
     client: httpx.Client,
     station_id: str,
     start: date,
     end: date,
-    dataset: str = DEFAULT_DATASET,
-    data_format: str = DEFAULT_FORMAT,
 ) -> list[dict[str, Any]]:
-    """Perform the HTTP GET to NOAA NCEI data service.
-
-    Args:
-        client: HTTP client to use for the request.
-        station_id: NOAA ISD station identifier.
-        start: Start of the date range (inclusive).
-        end: End of the date range (inclusive).
-        dataset: NOAA dataset name (default ``global-hourly``).
-        data_format: Response format (``json`` or ``csv``).
-
-    Returns:
-        Raw list of observation records from the NOAA API.
-
-    Raises:
-        NOAARequestError: If the request fails or returns an unexpected status.
-        NOAAParseError: If the response body cannot be parsed.
-    """
+    """Perform the synchronous HTTP GET to NOAA NCEI data service."""
     params = {
-        "dataset": dataset,
+        "dataset": DEFAULT_DATASET,
         "stations": station_id,
         "startDate": start.isoformat(),
         "endDate": end.isoformat(),
-        "format": data_format,
+        "format": DEFAULT_FORMAT,
     }
 
     logger.debug(
@@ -200,54 +187,60 @@ def _fetch_noaa(
             f"Network error fetching NOAA data for station {station_id}: {exc}"
         ) from exc
 
-    if response.status_code == 404:
-        # Station not found or no data for the range — not retryable.
-        raise NOAARequestError(
-            f"NOAA returned 404 for station {station_id} "
-            f"(range {start.isoformat()} to {end.isoformat()}). "
-            "Station may not exist or may have no data for the requested period."
-        )
+    _parse_status_error(response, station_id, start, end)
 
-    if response.status_code >= 500:
-        raise NOAARequestError(f"NOAA server error {response.status_code} for station {station_id}")
-
-    if response.status_code != 200:
-        raise NOAARequestError(
-            f"NOAA returned HTTP {response.status_code} for station {station_id}: "
-            f"{response.text[:200]}"
-        )
-
-    content_type = response.headers.get("content-type", "")
-
-    if "application/json" in content_type or data_format == "json":
-        try:
-            payload = response.json()
-        except json.JSONDecodeError as exc:
-            raise NOAAParseError(
-                f"Failed to decode JSON response for station {station_id}: {exc}"
-            ) from exc
-
-        if isinstance(payload, dict) and "results" in payload:
-            records = payload["results"]
-        elif isinstance(payload, list):
-            records = payload
-        else:
-            raise NOAAParseError(
-                f"Unexpected NOAA JSON structure for station {station_id}: "
-                f"expected list or dict with 'results', got {type(payload).__name__}"
-            )
-    else:
-        # CSV fallback — not implemented in this version.
+    try:
+        payload = response.json()
+    except json.JSONDecodeError as exc:
         raise NOAAParseError(
-            f"CSV parsing not implemented; station {station_id} returned {content_type}"
-        )
+            f"Failed to decode JSON response for station {station_id}: {exc}"
+        ) from exc
 
-    if not isinstance(records, list):
+    return _extract_records(payload, station_id)
+
+
+async def _fetch_noaa_async(
+    client: httpx.AsyncClient,
+    station_id: str,
+    start: date,
+    end: date,
+) -> list[dict[str, Any]]:
+    """Perform the asynchronous HTTP GET to NOAA NCEI data service."""
+    params = {
+        "dataset": DEFAULT_DATASET,
+        "stations": station_id,
+        "startDate": start.isoformat(),
+        "endDate": end.isoformat(),
+        "format": DEFAULT_FORMAT,
+    }
+
+    logger.debug(
+        "Fetching NOAA data (async)",
+        extra={
+            "station_id": station_id,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "url": NOAA_DATA_URL,
+        },
+    )
+
+    try:
+        response = await client.get(NOAA_DATA_URL, params=params)
+    except httpx.RequestError as exc:
+        raise NOAARequestError(
+            f"Network error fetching NOAA data for station {station_id}: {exc}"
+        ) from exc
+
+    _parse_status_error(response, station_id, start, end)
+
+    try:
+        payload = response.json()
+    except json.JSONDecodeError as exc:
         raise NOAAParseError(
-            f"NOAA records for station {station_id} are not a list (got {type(records).__name__})"
-        )
+            f"Failed to decode JSON response for station {station_id}: {exc}"
+        ) from exc
 
-    return records
+    return _extract_records(payload, station_id)
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +262,6 @@ def _parse_temperature(record: dict[str, Any]) -> float | None:
         Temperature in Celsius, or ``None`` if the record has no readable
         temperature field.
     """
-    # Try Celsius keys first.
     for key in _TEMP_C_KEYS:
         raw = record.get(key)
         if raw is not None:
@@ -278,7 +270,6 @@ def _parse_temperature(record: dict[str, Any]) -> float | None:
             except (ValueError, TypeError):
                 continue
 
-    # Try Fahrenheit keys and convert.
     for key in _TEMP_F_KEYS:
         raw = record.get(key)
         if raw is not None:
@@ -292,14 +283,7 @@ def _parse_temperature(record: dict[str, Any]) -> float | None:
 
 
 def _parse_observation_datetime(record: dict[str, Any]) -> datetime | None:
-    """Parse the observation timestamp from a NOAA record.
-
-    Args:
-        record: A single observation dictionary from the NOAA API.
-
-    Returns:
-        UTC datetime of the observation, or ``None`` if unparseable.
-    """
+    """Parse the observation timestamp from a NOAA record."""
     raw = record.get("DATE") or record.get("date") or record.get("Date")
     if not raw:
         return None
@@ -338,287 +322,217 @@ def _hourly_to_daily_max(records: list[dict[str, Any]]) -> dict[date, float | No
     return daily_max
 
 
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
-
-
-def fetch_station_data(
+def _build_station_data(
     station_id: str,
     station_name: str,
     start: date,
     end: date,
-    *,
-    use_cache: bool = True,
-    cache_dir: Path | None = None,
-    client: httpx.Client | None = None,
+    records: list[dict[str, Any]],
 ) -> StationData:
-    """Fetch historical daily maximum temperatures from NOAA ISD.
+    """Build a :class:`StationData` from raw records, aligning missing days with ``None``."""
+    daily_max = _hourly_to_daily_max(records)
 
-    Data is transparently cached on disk with a 7-day TTL.  If a fresh cache
-    entry exists it is returned directly; otherwise the NOAA API is queried
-    and the result is cached for subsequent calls.
+    dates: list[date] = []
+    temperatures: list[float | None] = []
+    current = start
+    while current <= end:
+        dates.append(current)
+        temperatures.append(daily_max.get(current))
+        current += timedelta(days=1)
 
-    Args:
-        station_id: NOAA ISD station identifier (e.g. ``"037720099999"``).
-        station_name: Human-readable station name (e.g. ``"London Heathrow"``).
-        start: Start of the date range (inclusive).
-        end: End of the date range (inclusive).
-        use_cache: Whether to read from / write to the filesystem cache.
-        cache_dir: Override the default cache directory.
-        client: Optional ``httpx.Client`` to reuse across calls.
-
-    Returns:
-        A ``StationData`` model containing daily max temperatures for every
-        calendar date in the requested range.  Missing days are represented
-        by ``None`` entries so that ``dates`` and ``temperatures`` remain
-        aligned.
-
-    Raises:
-        NOAARequestError: If the HTTP request fails after retries.
-        NOAAParseError: If the response cannot be parsed.
-        NOAACacheError: If cache I/O fails and ``use_cache`` is enabled.
-    """
-    if end < start:
-        raise ValueError(f"end date {end} must not be before start date {start}")
-
-    cache_path = (cache_dir or CACHE_DIR) and _cache_path(station_id, start, end)
-    if cache_dir is not None:
-        cache_path = cache_dir / f"{station_id}_{start.isoformat()}_{end.isoformat()}.json"
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        cache_path = _cache_path(station_id, start, end)
-
-    # Attempt cache read.
-    if use_cache and _cache_is_fresh(cache_path):
-        logger.info(
-            "Using cached NOAA data",
-            extra={"station_id": station_id, "cache_path": str(cache_path)},
+    missing_count = sum(1 for t in temperatures if t is None)
+    if missing_count > 0:
+        logger.warning(
+            "Missing temperature data for some dates",
+            extra={
+                "station_id": station_id,
+                "missing_dates": missing_count,
+                "total_dates": len(dates),
+            },
         )
-        try:
-            records = _read_cache(cache_path)
-        except NOAACacheError:
-            logger.warning(
-                "Cache read failed, falling back to API",
-                extra={"station_id": station_id, "cache_path": str(cache_path)},
-            )
-            records = None
-    else:
-        records = None
 
-    # Fetch from API if cache miss or stale.
-    if records is None:
-        close_client = client is None
-        http_client = client or _build_client()
+    source_url = (
+        f"{NOAA_DATA_URL}?dataset={DEFAULT_DATASET}"
+        f"&stations={station_id}"
+        f"&startDate={start.isoformat()}"
+        f"&endDate={end.isoformat()}"
+        f"&format={DEFAULT_FORMAT}"
+    )
+
+    return StationData(
+        station_id=station_id,
+        station_name=station_name,
+        dates=dates,
+        temperatures=temperatures,
+        source_url=source_url,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Client
+# ---------------------------------------------------------------------------
+
+
+class NoaaClient:
+    """Sync + async client for the NOAA NCEI ISD data service.
+
+    Owns a :class:`ForecastCache` (constructed with the config's TTL
+    if not provided) and reads from / writes to it automatically on
+    every fetch. The cache is process-local; cache hits are shared
+    across all callers using the same client.
+
+    Typical usage (constructed once in
+    :func:`weather_forecast.jobs.scheduler.start_scheduler`)::
+
+        client = NoaaClient(settings.noaa)
+        station = client.fetch_station_data("03772099999", "London", start, end)
+        # Or async:
+        station = await client.fetch_station_data_async("03772099999", "London", start, end)
+
+    Attributes:
+        config: Effective client configuration.
+    """
+
+    def __init__(
+        self,
+        config: NoaaClientConfig | None = None,
+        cache: ForecastCache | None = None,
+    ) -> None:
+        """Initialize the client.
+
+        Args:
+            config: Client tuning. Defaults to :class:`NoaaClientConfig`
+                with the library defaults (7-day TTL, 30s timeout,
+                3 transport retries).
+            cache: Optional shared cache. If omitted, a cache with
+                ``config.cache_ttl_hours`` is constructed and owned by
+                this client.
+        """
+        self.config = config or NoaaClientConfig()
+        self._cache = (
+            cache
+            if cache is not None
+            else ForecastCache(
+                ttl_hours=self.config.cache_ttl_hours,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # Cache management
+    # ------------------------------------------------------------------
+
+    def clear_cache(self) -> int:
+        """Remove all cached station observations.
+
+        Returns:
+            Number of cache entries removed.
+        """
+        return self._cache.clear()
+
+    def __len__(self) -> int:
+        """Return the current number of cached entries."""
+        return len(self._cache)
+
+    # ------------------------------------------------------------------
+    # Public sync API
+    # ------------------------------------------------------------------
+
+    def fetch_station_data(
+        self,
+        station_id: str,
+        station_name: str,
+        start: date,
+        end: date,
+        *,
+        client: httpx.Client | None = None,
+    ) -> StationData:
+        """Fetch historical daily maximum temperatures from NOAA ISD (sync).
+
+        Args:
+            station_id: NOAA ISD station identifier (e.g. ``"037720099999"``).
+            station_name: Human-readable station name (e.g. ``"London Heathrow"``).
+            start: Start of the date range (inclusive).
+            end: End of the date range (inclusive).
+            client: Optional ``httpx.Client`` to reuse across calls.
+
+        Returns:
+            A ``StationData`` model containing daily max temperatures for
+            every calendar date in the requested range. Missing days are
+            represented by ``None`` entries so ``dates`` and
+            ``temperatures`` remain aligned.
+
+        Raises:
+            NOAARequestError: If the HTTP request fails after retries.
+            NOAAParseError: If the response cannot be parsed.
+        """
+        if end < start:
+            raise ValueError(f"end date {end} must not be before start date {start}")
+
+        key = _cache_key(station_id, start, end)
+        cached = self._cache.get(key)
+        if cached is not None and isinstance(cached, list):
+            return _build_station_data(station_id, station_name, start, end, cached)
+
+        own_client = client is None
+        http_client = client or _build_client(self.config)
         try:
-            records = _fetch_noaa(http_client, station_id, start, end)
+            records = _fetch_noaa_sync(http_client, station_id, start, end)
         finally:
-            if close_client:
+            if own_client:
                 http_client.close()
 
-        if use_cache:
-            try:
-                _write_cache(cache_path, records)
-            except NOAACacheError:
-                logger.warning(
-                    "Failed to write cache",
-                    extra={"station_id": station_id, "cache_path": str(cache_path)},
-                )
+        self._cache.set(key, records)
+        return _build_station_data(station_id, station_name, start, end, records)
 
-    # Parse hourly records into daily maxima.
-    daily_max = _hourly_to_daily_max(records)
+    # ------------------------------------------------------------------
+    # Public async API
+    # ------------------------------------------------------------------
 
-    # Build aligned date / temperature lists, filling missing days with None.
-    dates: list[date] = []
-    temperatures: list[float | None] = []
-    current = start
-    while current <= end:
-        dates.append(current)
-        temperatures.append(daily_max.get(current))
-        current += timedelta(days=1)
+    async def fetch_station_data_async(
+        self,
+        station_id: str,
+        station_name: str,
+        start: date,
+        end: date,
+    ) -> StationData:
+        """Fetch historical daily maximum temperatures from NOAA ISD (async).
 
-    missing_count = sum(1 for t in temperatures if t is None)
-    if missing_count > 0:
-        logger.warning(
-            "Missing temperature data for some dates",
-            extra={
-                "station_id": station_id,
-                "missing_dates": missing_count,
-                "total_dates": len(dates),
-            },
-        )
+        Args:
+            station_id: NOAA ISD station identifier.
+            station_name: Human-readable station name.
+            start: Start of the date range (inclusive).
+            end: End of the date range (inclusive).
 
-    source_url = (
-        f"{NOAA_DATA_URL}?dataset={DEFAULT_DATASET}"
-        f"&stations={station_id}"
-        f"&startDate={start.isoformat()}"
-        f"&endDate={end.isoformat()}"
-        f"&format={DEFAULT_FORMAT}"
-    )
+        Returns:
+            A ``StationData`` model containing daily max temperatures.
 
-    return StationData(
-        station_id=station_id,
-        station_name=station_name,
-        dates=dates,
-        temperatures=temperatures,
-        source_url=source_url,
-    )
+        Raises:
+            NOAARequestError: If the HTTP request fails after retries.
+            NOAAParseError: If the response cannot be parsed.
+        """
+        if end < start:
+            raise ValueError(f"end date {end} must not be before start date {start}")
+
+        key = _cache_key(station_id, start, end)
+        cached = self._cache.get(key)
+        if cached is not None and isinstance(cached, list):
+            return _build_station_data(station_id, station_name, start, end, cached)
+
+        async with _build_async_client(self.config) as http_client:
+            records = await _fetch_noaa_async(http_client, station_id, start, end)
+
+        self._cache.set(key, records)
+        return _build_station_data(station_id, station_name, start, end, records)
 
 
-async def fetch_station_data_async(
-    station_id: str,
-    station_name: str,
-    start: date,
-    end: date,
-    *,
-    use_cache: bool = True,
-    cache_dir: Path | None = None,
-) -> StationData:
-    """Async variant of :func:`fetch_station_data`.
-
-    Args:
-        station_id: NOAA ISD station identifier.
-        station_name: Human-readable station name.
-        start: Start of the date range (inclusive).
-        end: End of the date range (inclusive).
-        use_cache: Whether to read from / write to the filesystem cache.
-        cache_dir: Override the default cache directory.
-
-    Returns:
-        A ``StationData`` model containing daily max temperatures.
-
-    Raises:
-        NOAARequestError: If the HTTP request fails after retries.
-        NOAAParseError: If the response cannot be parsed.
-        NOAACacheError: If cache I/O fails and ``use_cache`` is enabled.
-    """
-    if end < start:
-        raise ValueError(f"end date {end} must not be before start date {start}")
-
-    cache_path = (cache_dir or CACHE_DIR) and _cache_path(station_id, start, end)
-    if cache_dir is not None:
-        cache_path = cache_dir / f"{station_id}_{start.isoformat()}_{end.isoformat()}.json"
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        cache_path = _cache_path(station_id, start, end)
-
-    # Attempt cache read.
-    records: list[dict[str, Any]] | None = None
-    if use_cache and _cache_is_fresh(cache_path):
-        logger.info(
-            "Using cached NOAA data",
-            extra={"station_id": station_id, "cache_path": str(cache_path)},
-        )
-        try:
-            records = _read_cache(cache_path)
-        except NOAACacheError:
-            logger.warning(
-                "Cache read failed, falling back to API",
-                extra={"station_id": station_id, "cache_path": str(cache_path)},
-            )
-
-    # Fetch from API if cache miss or stale.
-    if records is None:
-        params = {
-            "dataset": DEFAULT_DATASET,
-            "stations": station_id,
-            "startDate": start.isoformat(),
-            "endDate": end.isoformat(),
-            "format": DEFAULT_FORMAT,
-        }
-
-        logger.debug(
-            "Fetching NOAA data (async)",
-            extra={
-                "station_id": station_id,
-                "start": start.isoformat(),
-                "end": end.isoformat(),
-                "url": NOAA_DATA_URL,
-            },
-        )
-
-        transport = httpx.AsyncHTTPTransport(retries=3)
-        async with httpx.AsyncClient(timeout=30.0, transport=transport) as client:
-            try:
-                response = await client.get(NOAA_DATA_URL, params=params)
-            except httpx.RequestError as exc:
-                raise NOAARequestError(
-                    f"Network error fetching NOAA data for station {station_id}: {exc}"
-                ) from exc
-
-            if response.status_code == 404:
-                raise NOAARequestError(
-                    f"NOAA returned 404 for station {station_id} "
-                    f"(range {start.isoformat()} to {end.isoformat()})"
-                )
-            if response.status_code >= 500:
-                raise NOAARequestError(
-                    f"NOAA server error {response.status_code} for station {station_id}"
-                )
-            if response.status_code != 200:
-                raise NOAARequestError(
-                    f"NOAA returned HTTP {response.status_code} for station {station_id}: "
-                    f"{response.text[:200]}"
-                )
-
-            try:
-                payload = response.json()
-            except json.JSONDecodeError as exc:
-                raise NOAAParseError(
-                    f"Failed to decode JSON response for station {station_id}: {exc}"
-                ) from exc
-
-            if isinstance(payload, dict) and "results" in payload:
-                records = payload["results"]
-            elif isinstance(payload, list):
-                records = payload
-            else:
-                raise NOAAParseError(f"Unexpected NOAA JSON structure for station {station_id}")
-
-        if use_cache:
-            try:
-                _write_cache(cache_path, records)
-            except NOAACacheError:
-                logger.warning(
-                    "Failed to write cache",
-                    extra={"station_id": station_id, "cache_path": str(cache_path)},
-                )
-
-    # Parse hourly records into daily maxima.
-    daily_max = _hourly_to_daily_max(records)
-
-    # Build aligned date / temperature lists.
-    dates: list[date] = []
-    temperatures: list[float | None] = []
-    current = start
-    while current <= end:
-        dates.append(current)
-        temperatures.append(daily_max.get(current))
-        current += timedelta(days=1)
-
-    missing_count = sum(1 for t in temperatures if t is None)
-    if missing_count > 0:
-        logger.warning(
-            "Missing temperature data for some dates",
-            extra={
-                "station_id": station_id,
-                "missing_dates": missing_count,
-                "total_dates": len(dates),
-            },
-        )
-
-    source_url = (
-        f"{NOAA_DATA_URL}?dataset={DEFAULT_DATASET}"
-        f"&stations={station_id}"
-        f"&startDate={start.isoformat()}"
-        f"&endDate={end.isoformat()}"
-        f"&format={DEFAULT_FORMAT}"
-    )
-
-    return StationData(
-        station_id=station_id,
-        station_name=station_name,
-        dates=dates,
-        temperatures=temperatures,
-        source_url=source_url,
-    )
+__all__ = [
+    "NOAA_DATA_URL",
+    "DEFAULT_DATASET",
+    "DEFAULT_FORMAT",
+    "DEFAULT_CACHE_TTL_HOURS",
+    "NOAAError",
+    "NOAARequestError",
+    "NOAAParseError",
+    "NoaaClient",
+    "NoaaClientConfig",
+]

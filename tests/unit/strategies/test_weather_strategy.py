@@ -17,6 +17,7 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 import pytest
 
 from weather_forecast.city_registry import CityRecord, CityRegistry, StationRecord
+from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext
 from weather_forecast.strategies.weather_strategy import (
     DEFAULT_TRIGGER_TIMES,
@@ -78,9 +79,21 @@ def strategy_config() -> WeatherStrategyConfig:
 
 
 @pytest.fixture
-def strategy(strategy_config: WeatherStrategyConfig) -> WeatherStrategy:
+def open_meteo_client() -> OpenMeteoClient:
+    """A fresh OpenMeteoClient per test (fresh in-memory cache)."""
+    return OpenMeteoClient()
+
+
+@pytest.fixture
+def strategy(
+    strategy_config: WeatherStrategyConfig, open_meteo_client: OpenMeteoClient
+) -> WeatherStrategy:
     """Strategy instance with a default registry + config."""
-    return WeatherStrategy(registry=_london_only_registry(), config=strategy_config)
+    return WeatherStrategy(
+        registry=_london_only_registry(),
+        open_meteo=open_meteo_client,
+        config=strategy_config,
+    )
 
 
 @pytest.fixture
@@ -179,18 +192,31 @@ class TestWeatherStrategyConfig:
 
 
 class TestConstruction:
-    def test_default_schedule(self, strategy_config: WeatherStrategyConfig) -> None:
-        s = WeatherStrategy(registry=_london_only_registry(), config=strategy_config)
+    def test_default_schedule(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+    ) -> None:
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
         assert s.job_id == "weather_strategy"
         assert s.name == "Weather Strategy"
         assert s.schedule.trigger_times == DEFAULT_TRIGGER_TIMES
 
-    def test_custom_schedule(self, strategy_config: WeatherStrategyConfig) -> None:
+    def test_custom_schedule(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+    ) -> None:
         from weather_forecast.jobs.job import Schedule
 
         sched = Schedule(trigger_times=[(3, 0), (9, 0)])
         s = WeatherStrategy(
             registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
             schedule=sched,
             config=strategy_config,
         )
@@ -217,9 +243,13 @@ class TestCityResult:
 
 class TestExecute:
     @pytest.mark.asyncio
-    async def test_no_cities_returns_empty(self, strategy_config: WeatherStrategyConfig) -> None:
+    async def test_no_cities_returns_empty(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+    ) -> None:
         reg = CityRegistry({"london": _london_record(active=False)})
-        s = WeatherStrategy(registry=reg, config=strategy_config)
+        s = WeatherStrategy(registry=reg, open_meteo=open_meteo_client, config=strategy_config)
         result = await s.execute(JobContext())
         assert result.success is True
         assert result.data == {"cities": [], "total": 0, "signals": 0}
@@ -258,21 +288,29 @@ class TestExecute:
 class TestRunCities:
     @pytest.mark.asyncio
     async def test_no_active_cities(
-        self, strategy_config: WeatherStrategyConfig
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
     ) -> None:
         reg = CityRegistry({"london": _london_record(active=False)})
-        s = WeatherStrategy(registry=reg, config=strategy_config)
+        s = WeatherStrategy(registry=reg, open_meteo=open_meteo_client, config=strategy_config)
         results = await s.run_cities()
         assert results == []
 
     @pytest.mark.asyncio
     async def test_city_failure_continues(
-        self, strategy_config: WeatherStrategyConfig
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
     ) -> None:
         async def fake_run_city(*args, **kwargs):
             raise RuntimeError("boom")
 
-        s = WeatherStrategy(registry=_two_city_registry(), config=strategy_config)
+        s = WeatherStrategy(
+            registry=_two_city_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
         with patch.object(s, "_run_city", new=fake_run_city):
             results = await s.run_cities()
         assert len(results) == 2

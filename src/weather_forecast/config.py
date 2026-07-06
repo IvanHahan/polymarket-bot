@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from weather_forecast.fetcher.noaa import NoaaClientConfig
+from weather_forecast.fetcher.open_meteo import OpenMeteoClientConfig
 from weather_forecast.services.operator_bot_config import OperatorBotConfig
 from weather_forecast.services.position_monitor import PriceMonitorConfig
 from weather_forecast.services.trading_service import TradingServiceConfig
@@ -112,6 +114,14 @@ class Settings(BaseSettings):
     # ``config/default.yaml`` or via the standard env vars
     # (POLYMARKET_PRIVATE_KEY, POLYGON_RPC_URL, DRY_RUN, ...).
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
+
+    # Fetcher clients. Both wrap an in-memory ForecastCache and are
+    # constructed once in start_scheduler(); no per-call threading
+    # required. Override TTL/timeout/retry knobs via the matching
+    # ``open_meteo:`` / ``noaa:`` sections of ``config/default.yaml``
+    # or the standard OPEN_METEO__* / NOAA__* env vars.
+    open_meteo: OpenMeteoClientConfig = Field(default_factory=OpenMeteoClientConfig)
+    noaa: NoaaClientConfig = Field(default_factory=NoaaClientConfig)
 
     # Database
     database_url: str = Field(default="sqlite:///data/trades.db")

@@ -11,7 +11,7 @@ from datetime import date, timedelta
 
 import pytest
 
-from weather_forecast.fetcher.noaa import NOAA_DATA_URL, fetch_station_data
+from weather_forecast.fetcher.noaa import NOAA_DATA_URL, NoaaClient
 from weather_forecast.models.forecast import StationData
 
 from .conftest import skip_if_unreachable
@@ -23,7 +23,7 @@ HEATHROW_STATION_NAME = "London Heathrow"
 
 @pytest.mark.integration
 def test_fetch_station_data_heathrow() -> None:
-    """``fetch_station_data`` should retrieve data for Heathrow station.
+    """``NoaaClient.fetch_station_data`` should retrieve data for Heathrow station.
 
     Uses a 3-day historical window to keep the request small and fast.
     """
@@ -32,12 +32,12 @@ def test_fetch_station_data_heathrow() -> None:
     end = date.today() - timedelta(days=7)
     start = end - timedelta(days=2)
 
-    data = fetch_station_data(
+    client = NoaaClient()
+    data = client.fetch_station_data(
         station_id=HEATHROW_STATION_ID,
         station_name=HEATHROW_STATION_NAME,
         start=start,
         end=end,
-        use_cache=False,
     )
 
     assert isinstance(data, StationData)

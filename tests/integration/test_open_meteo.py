@@ -9,11 +9,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from weather_forecast.fetcher.open_meteo import (
-    BASE_URL_FORECAST,
-    fetch_ensemble,
-    fetch_single_model,
-)
+from weather_forecast.fetcher.open_meteo import BASE_URL_FORECAST, OpenMeteoClient
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 
 from .conftest import skip_if_unreachable
@@ -28,20 +24,25 @@ MIN_SANE_TEMP = -50.0
 MAX_SANE_TEMP = 60.0
 
 
+@pytest.fixture
+def client() -> OpenMeteoClient:
+    """A fresh client per test (no shared cache)."""
+    return OpenMeteoClient()
+
+
 @pytest.mark.integration
-async def test_fetch_single_model_returns_valid_forecast() -> None:
+async def test_fetch_single_model_returns_valid_forecast(client: OpenMeteoClient) -> None:
     """``fetch_single_model`` for London should return a valid Forecast model."""
     skip_if_unreachable(BASE_URL_FORECAST, timeout=10.0)
 
-    async with httpx.AsyncClient() as client:
-        forecast = await fetch_single_model(
-            client=client,
+    async with httpx.AsyncClient() as http:
+        forecast = await client.fetch_single_model(
+            client=http,
             city=LONDON_CITY,
             lat=LONDON_LAT,
             lon=LONDON_LON,
             model="best_match",
             days=2,
-            use_cache=False,
         )
 
     assert isinstance(forecast, Forecast)
@@ -55,26 +56,24 @@ async def test_fetch_single_model_returns_valid_forecast() -> None:
 
 
 @pytest.mark.integration
-async def test_fetch_ensemble_returns_multiple_models() -> None:
+async def test_fetch_ensemble_returns_multiple_models(client: OpenMeteoClient) -> None:
     """``fetch_ensemble`` should return an EnsembleForecast with multiple models."""
     skip_if_unreachable(BASE_URL_FORECAST, timeout=10.0)
 
-    async with httpx.AsyncClient() as client:
-        ensemble = await fetch_ensemble(
-            client=client,
+    async with httpx.AsyncClient() as http:
+        ensemble = await client.fetch_ensemble(
+            client=http,
             city=LONDON_CITY,
             lat=LONDON_LAT,
             lon=LONDON_LON,
             models=["best_match", "ecmwf", "gfs"],
             days=2,
-            use_cache=False,
         )
 
     assert isinstance(ensemble, EnsembleForecast)
     assert ensemble.city == LONDON_CITY
     assert len(ensemble.model_forecasts) >= 1
 
-    # At least one model should have data
     for model_name, forecast in ensemble.model_forecasts.items():
         assert isinstance(forecast, Forecast)
         assert forecast.model_name == model_name
@@ -84,19 +83,18 @@ async def test_fetch_ensemble_returns_multiple_models() -> None:
 
 
 @pytest.mark.integration
-async def test_temperatures_are_within_sane_bounds() -> None:
+async def test_temperatures_are_within_sane_bounds(client: OpenMeteoClient) -> None:
     """All returned temperatures should be within physically plausible bounds."""
     skip_if_unreachable(BASE_URL_FORECAST, timeout=10.0)
 
-    async with httpx.AsyncClient() as client:
-        ensemble = await fetch_ensemble(
-            client=client,
+    async with httpx.AsyncClient() as http:
+        ensemble = await client.fetch_ensemble(
+            client=http,
             city=LONDON_CITY,
             lat=LONDON_LAT,
             lon=LONDON_LON,
             models=["best_match", "ecmwf", "gfs"],
             days=2,
-            use_cache=False,
         )
 
     for forecast in ensemble.model_forecasts.values():

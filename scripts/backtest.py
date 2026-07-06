@@ -31,7 +31,7 @@ from weather_forecast.config import get_settings
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
-from weather_forecast.fetcher.noaa import fetch_station_data
+from weather_forecast.fetcher.noaa import NoaaClient
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.trader.sizing import compute_kelly_fraction
 
@@ -91,12 +91,13 @@ def _fetch_historical_station_actuals(
     if cfg is None:
         raise ValueError(f"City '{city}' not found in configuration")
 
-    station = fetch_station_data(
+    settings = get_settings()
+    client = NoaaClient(settings.noaa)
+    station = client.fetch_station_data(
         station_id=cfg.station.id,
         station_name=cfg.station.name,
         start=start,
         end=end,
-        use_cache=True,
     )
 
     return {

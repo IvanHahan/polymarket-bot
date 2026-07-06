@@ -352,6 +352,8 @@ def start_scheduler() -> GlobalScheduler:
     # point the process is fully bootstrapped.
     from weather_forecast.city_registry import get_city_registry
     from weather_forecast.config import get_settings
+    from weather_forecast.fetcher.noaa import NoaaClient
+    from weather_forecast.fetcher.open_meteo import OpenMeteoClient
     from weather_forecast.jobs.bias_recalculation import BiasRecalculationJob
     from weather_forecast.strategies import WeatherStrategy, WeatherStrategyConfig
 
@@ -361,6 +363,8 @@ def start_scheduler() -> GlobalScheduler:
     trigger_times = [
         (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
     ]
+    open_meteo = OpenMeteoClient(settings.open_meteo)
+    noaa = NoaaClient(settings.noaa)
     weather_config = WeatherStrategyConfig(
         min_edge=settings.trading.min_edge,
         kelly_fraction=settings.trading.kelly_fraction,
@@ -369,10 +373,15 @@ def start_scheduler() -> GlobalScheduler:
     )
     weather_job = WeatherStrategy(
         registry=registry,
+        open_meteo=open_meteo,
         config=weather_config,
         schedule=Schedule(trigger_times=trigger_times),
     )
-    bias_job = BiasRecalculationJob(registry=registry)
+    bias_job = BiasRecalculationJob(
+        registry=registry,
+        open_meteo=open_meteo,
+        noaa=noaa,
+    )
     config = SchedulerConfig(timezone="UTC")
     scheduler = GlobalScheduler(config)
     scheduler.register(weather_job)

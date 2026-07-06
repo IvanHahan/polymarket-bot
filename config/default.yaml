@@ -66,6 +66,22 @@ position_monitor:
   price_target_delta: 0.20
   stop_loss_delta: 0.20
 
+# Open-Meteo client (forecast + archive). Owns an in-memory
+# ForecastCache (6h TTL matches the Open-Meteo refresh cadence). The
+# cache is process-local — see fetcher/open_meteo.py for details.
+open_meteo:
+  cache_ttl_hours: 6.0
+  request_timeout_seconds: 30.0
+  retry_delays: [1.0, 2.0, 4.0]
+
+# NOAA ISD client. Owns an in-memory ForecastCache (7-day TTL;
+# historical observations do not change once published). The cache
+# is process-local — see fetcher/noaa.py for details.
+noaa:
+  cache_ttl_hours: 168.0  # 7 days
+  request_timeout_seconds: 30.0
+  max_retries: 3
+
 # Operator interface (Telegram bot, T-043; see ADR-006).
 # The bot is always-on when the process is running and the
 # token/chat id are set via env vars:

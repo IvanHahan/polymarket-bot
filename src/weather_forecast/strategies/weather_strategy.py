@@ -26,7 +26,7 @@ from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
-from weather_forecast.fetcher.open_meteo import fetch_ensemble
+from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.strategies.base import Strategy
@@ -128,6 +128,7 @@ class WeatherStrategy(Strategy):
     def __init__(
         self,
         registry: CityRegistry,
+        open_meteo: OpenMeteoClient,
         schedule: Schedule | None = None,
         config: WeatherStrategyConfig | None = None,
     ) -> None:
@@ -137,6 +138,7 @@ class WeatherStrategy(Strategy):
             schedule=schedule or _DEFAULT_SCHEDULE,
         )
         self._registry = registry
+        self._open_meteo = open_meteo
         self._config = config or WeatherStrategyConfig()
 
     # ------------------------------------------------------------------
@@ -298,7 +300,7 @@ class WeatherStrategy(Strategy):
 
         cfg = self._config
         try:
-            ensemble = await fetch_ensemble(
+            ensemble = await self._open_meteo.fetch_ensemble(
                 client=http_client,
                 city=city_cfg.name,
                 lat=city_cfg.lat,

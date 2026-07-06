@@ -494,18 +494,28 @@ VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?);
 - ❌ Forecast data (new every 6 hours, cache only within a pipeline run)
 
 **Cache layers:**
-1. **Filesystem**: `data/historical/` for NOAA station CSV/JSON
-2. **In-memory**: Market metadata cached for pipeline run duration
-3. **Database**: Bias correction factors with `computed_at` timestamp
+1. **In-memory**: ``ForecastCache`` owned by ``OpenMeteoClient`` and ``NoaaClient``
+   (see ``fetcher/cache.py``). Process-local, TTL-bounded, thread-safe. Replaced
+   the previous filesystem caches under ``data/forecasts/`` and
+   ``data/historical/`` — those broke in Docker when the container user
+   (uid 1000) could not write to a host-owned bind mount.
+2. **In-memory** (per-instance): ``GammaClient`` caches market metadata for the
+   pipeline run duration.
+3. **Database**: Bias correction factors with ``computed_at`` timestamp.
 
 **TTL strategy:**
-- Historical station data: 7 days (refetch weekly)
+- Open-Meteo responses: 6 hours (refetch each pipeline cycle; Open-Meteo
+  forecasts refresh every ~6h)
+- NOAA station observations: 7 days (refetch weekly; historical data does
+  not change once published)
 - Market metadata: 6 hours (refetch each cycle)
 - Bias corrections: 24 hours (recalculate daily)
 
 **Invalidation:**
-- Manual: delete cache files to force refetch
-- Scheduled: daily cleanup of expired cache entries
+- The in-memory cache is process-local and naturally invalidated on
+  container restart (one extra API call per restart — acceptable).
+- The previous filesystem caches required manual deletion; with the move
+  to in-memory this is no longer applicable.
 
 ---
 

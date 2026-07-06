@@ -27,8 +27,8 @@ from pydantic import BaseModel, Field
 
 from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import recalculate_bias_for_city
-from weather_forecast.fetcher.noaa import fetch_station_data_async
-from weather_forecast.fetcher.open_meteo import fetch_historical_ensemble
+from weather_forecast.fetcher.noaa import NoaaClient
+from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
 
 _DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [(3, 0)]
@@ -68,6 +68,8 @@ class BiasRecalculationJob(Job):
     def __init__(
         self,
         registry: CityRegistry,
+        open_meteo: OpenMeteoClient,
+        noaa: NoaaClient,
         config: BiasRecalculationJobConfig | None = None,
         schedule: Schedule | None = None,
     ) -> None:
@@ -76,6 +78,9 @@ class BiasRecalculationJob(Job):
         Args:
             registry: City catalogue. The job iterates
                 ``registry.active()`` to find cities to process.
+            open_meteo: Open-Meteo client for archive (historical)
+                forecasts.
+            noaa: NOAA client for station observations.
             config: Job tuning configuration. Defaults to
                 :class:`BiasRecalculationJobConfig` with the 60-day
                 historical window.
@@ -87,6 +92,8 @@ class BiasRecalculationJob(Job):
             schedule=schedule or _DEFAULT_SCHEDULE,
         )
         self._registry = registry
+        self._open_meteo = open_meteo
+        self._noaa = noaa
         self._config = config or BiasRecalculationJobConfig()
 
     async def execute(self, context: JobContext) -> JobResult:
@@ -123,14 +130,14 @@ class BiasRecalculationJob(Job):
             for city_key, city_cfg in cities.items():
                 city_name = city_cfg.name
                 try:
-                    station_data = await fetch_station_data_async(
+                    station_data = await self._noaa.fetch_station_data_async(
                         station_id=city_cfg.station.id,
                         station_name=city_cfg.station.name,
                         start=start_date,
                         end=end_date,
                     )
 
-                    archive_ensemble = await fetch_historical_ensemble(
+                    archive_ensemble = await self._open_meteo.fetch_historical_ensemble(
                         client=http_client,
                         city=city_name,
                         lat=city_cfg.lat,
