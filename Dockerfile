@@ -4,12 +4,14 @@
 # Design authority: ADR-005 (docs/adrs/adr-005-postgres-deployment.md).
 #
 # Why the runtime runs the package from /app/src instead of site-packages:
-#   db/postgres_backend.py computes its migration file as
-#       Path(__file__).parent.parent.parent.parent / "migrations/001_initial.postgres.sql"
-#   That chain is correct ONLY when weather_forecast lives at <root>/src/weather_forecast.
-#   So we keep src/ at /app/src and put migrations/ at /app/migrations, then make the
-#   package importable via PYTHONPATH=/app/src. (A pure site-packages install would break
-#   the postgres backend at first connect — verified: __file__ → /app/src/weather_forecast.)
+#   db/postgres_backend.py loads the schema as
+#       Path(__file__).parent / "schema.sql"
+#   That path only resolves when weather_forecast lives at <root>/src/weather_forecast.
+#   So we keep src/ at /app/src and make the package importable via PYTHONPATH=/app/src.
+#   (A pure site-packages install would break the postgres backend at first connect —
+#   verified: __file__ → /app/src/weather_forecast/db/schema.sql.) The schema file
+#   itself is shipped inside src/ — no separate migrations/ directory exists; it was
+#   retired in T-060a when the runs/forecasts/markets tables were dropped.
 #
 # Image size: realized ~590 MB, NOT the <300 MB the T-031 AC originally assumed. The
 # dependency floor is load-bearing: scipy (scipy.stats.norm in engine/probabilities.py,
@@ -39,7 +41,6 @@ ENV PATH="/opt/venv/bin:$PATH"
 # then drop the package itself: the runtime ships the app from /app/src (see header).
 COPY pyproject.toml README.md ./
 COPY src/        ./src/
-COPY migrations/ ./migrations/
 COPY config/     ./config/
 COPY scripts/    ./scripts/
 RUN pip install --no-cache-dir . \
@@ -75,7 +76,6 @@ COPY --from=builder /opt/venv /opt/venv
 # Application source + runtime assets, owned by the non-root user.
 # scripts/health.py and config.* load relative to CWD, so WORKDIR=/app is required.
 COPY --chown=app:app src/        ./src/
-COPY --chown=app:app migrations/ ./migrations/
 COPY --chown=app:app config/     ./config/
 COPY --chown=app:app scripts/    ./scripts/
 
