@@ -20,7 +20,10 @@ from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.enums import ParseMode
-from aiogram.types import TelegramObject  # noqa: TC002  (used at runtime in __call__)
+from aiogram.types import (
+    Message,
+    TelegramObject,  # noqa: TC002  (used at runtime in __call__)
+)
 from loguru import logger
 
 from weather_forecast.jobs import GlobalScheduler
@@ -178,6 +181,25 @@ class OperatorBot:
     def service(self) -> OperatorService:
         """The underlying service (exposed for tests)."""
         return self._service
+
+    @property
+    def config(self) -> OperatorBotConfig:
+        """The bot configuration (exposed for the notifier)."""
+        return self._config
+
+    async def send_message(self, text: str) -> Message | None:
+        """Send a proactive MarkdownV2 message to the operator's chat.
+
+        Returns the sent :class:`Message` if the bot is started and a chat
+        id is configured, or ``None`` if not (the caller can decide whether
+        to drop the notification or log a warning).
+        """
+        if self._bot is None or self._config.telegram_chat_id is None:
+            return None
+        return await self._bot.send_message(
+            chat_id=self._config.telegram_chat_id,
+            text=text,
+        )
 
     async def start(self) -> None:
         """Construct the Bot, build the dispatcher, and start polling.

@@ -51,8 +51,10 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     watcher is registered after the monitor so the monitor's WS sub-task
     stops first on shutdown.
     """
+    from weather_forecast.operator_bot.bot import OperatorBot
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.position_watcher import PositionWatcher
+    from weather_forecast.services.telegram_notifier import TelegramNotifier
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.services.trading_service import TradingService
     from weather_forecast.trader.clob import ClobClientWrapper
@@ -67,7 +69,10 @@ def _build_services(settings: Settings) -> ServiceRegistry:
             clob,
         )
     )
-    services.register(OperatorBotService(settings.operator_bot, clob, services))
+    # Pre-create OperatorBot so it can be shared with TelegramNotifier
+    operator_bot = OperatorBot(settings.operator_bot, clob, services)
+    services.register(OperatorBotService(settings.operator_bot, clob, services, bot=operator_bot))
+    services.register(TelegramNotifier(operator_bot))
     monitor = PositionMonitorService(settings.position_monitor)
     services.register(monitor)
     services.register(PositionWatcher(monitor))

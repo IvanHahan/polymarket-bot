@@ -64,6 +64,7 @@ class OperatorBotService(Service):
         config: OperatorBotConfig,
         clob: ClobClientWrapper,
         registry: ServiceRegistry,
+        bot: OperatorBot | None = None,
     ) -> None:
         """Initialise the service.
 
@@ -74,12 +75,17 @@ class OperatorBotService(Service):
             registry: The process-level :class:`ServiceRegistry`. The
                 bot reads it in the Services status view (read-only
                 snapshot of every registered service's state).
+            bot: Optional pre-created :class:`OperatorBot` instance.
+                When provided the bot is used directly instead of lazy
+                construction — this allows callers to share a single
+                bot instance with other services (e.g.
+                :class:`TelegramNotifier`).
         """
         super().__init__("operator_bot", "Telegram Operator Bot")
         self._config = config
         self._clob = clob
         self._registry = registry
-        self._bot: OperatorBot | None = None
+        self._bot: OperatorBot | None = bot
 
     def _ensure_bot(self) -> OperatorBot:
         """Construct the underlying :class:`OperatorBot` on first use.
