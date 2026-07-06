@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.engine.fees import compute_taker_fee
@@ -47,7 +47,7 @@ class OperatorService:
 
     Example::
 
-        service = OperatorService(price_target_delta=0.20, clob=ClobClientWrapper(settings))
+        service = OperatorService(price_target_delta=0.20, clob=ClobClientWrapper(ClobClientConfig(...)))
         positions = await service.list_open_positions()
         for p in positions:
             print(p.label, p.entry_price, p.current_price)

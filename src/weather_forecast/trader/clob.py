@@ -10,19 +10,17 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from typing import TYPE_CHECKING
 
 import httpx
 from py_clob_client.client import ClobClient
 from py_clob_client.clob_types import MarketOrderArgs, OrderType
 from py_clob_client.constants import POLYGON
 from py_clob_client.order_builder.constants import BUY, SELL
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import OrderResult, TradeSignal
-
-if TYPE_CHECKING:
-    from weather_forecast.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +52,47 @@ class WalletNotConfiguredError(Exception):
     """
 
 
+class ClobClientConfig(BaseSettings):
+    """Configuration for :class:`ClobClientWrapper`.
+
+    The dedicated config for the CLOB wrapper. The wrapper, the
+    strategy, the trading service, and ``main.py`` all consume this
+    class directly — no other module's config duplicates any of
+    these fields.
+
+    Subclass of :class:`BaseSettings` with an empty
+    ``env_prefix`` so the standard Polymarket env vars
+    (``POLYMARKET_PRIVATE_KEY``, ``POLYGON_RPC_URL``, ``DRY_RUN``,
+    ``CLOB_DEFAULT_TYPE``, ``CLOB_TYPES_ALLOWED``) populate the
+    config directly. The same values can also live under a ``clob:``
+    section of ``config/default.yaml`` — env vars take precedence.
+
+    Attributes:
+        dry_run: When ``True`` the wrapper never signs orders; the SDK
+            is not even initialised.
+        polymarket_private_key: Wallet key for the live mode. Optional
+            when ``dry_run`` is ``True``.
+        polygon_rpc_url: RPC endpoint for the CLOB SDK.
+        default_type: Polymarket order type used by default
+            (e.g. ``"FOK"``).
+        types_allowed: Whitelist of order types the bot may submit. An
+            empty list means "use the wrapper's built-in default set".
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_nested_delimiter="__",
+        extra="ignore",
+    )
+
+    dry_run: bool = Field(default=True)
+    polymarket_private_key: str | None = Field(default=None)
+    polygon_rpc_url: str = Field(default="https://polygon-rpc.com")
+    default_type: str = Field(default="FOK", min_length=1)
+    types_allowed: list[str] = Field(default_factory=list)
+
+
 class ClobClientWrapper:
     """Wraps Polymarket's CLOB SDK and lightweight ``httpx`` calls.
 
@@ -69,19 +108,19 @@ class ClobClientWrapper:
         - The private key is passed to ``ClobClient`` but is **never** logged.
     """
 
-    def __init__(self, settings: Settings) -> None:
-        """Initialise the wrapper with application settings.
+    def __init__(self, config: ClobClientConfig) -> None:
+        """Initialise the wrapper with its config.
 
         Args:
-            settings: Validated application settings containing the Polymarket
-                private key, RPC URL, and ``dry_run`` flag.
+            config: Wrapper configuration (mode flag, credentials,
+                order-type policy).
 
         Raises:
             WalletNotConfiguredError: If ``dry_run`` is ``False`` and
                 ``polymarket_private_key`` is ``None``.
         """
-        self._settings = settings
-        self._dry_run = settings.dry_run
+        self._config = config
+        self._dry_run = config.dry_run
 
         # Rolling window of REST request timestamps for rate limiting.
         self._request_timestamps: deque[float] = deque()
@@ -95,7 +134,7 @@ class ClobClientWrapper:
             )
             return
 
-        if not settings.polymarket_private_key:
+        if not config.polymarket_private_key:
             raise WalletNotConfiguredError(
                 "polymarket_private_key is required when DRY_RUN=false",
             )
@@ -104,9 +143,9 @@ class ClobClientWrapper:
         # We truncate the wallet address (first/last 4 chars) for safe logging.
         self._client = ClobClient(
             host=_CLOB_HOST,
-            key=settings.polymarket_private_key,
+            key=config.polymarket_private_key,
             chain_id=POLYGON,
-            funder=settings.polygon_rpc_url,
+            funder=config.polygon_rpc_url,
         )
 
         # Derive API credentials (L2 key) — one-time operation per wallet.
@@ -497,7 +536,7 @@ class ClobClientWrapper:
             token_id=signal.token_id,
             amount=signal.size,
             side=signal.side,
-            order_type=self._settings.orders.default_type,
+            order_type=self._config.default_type,
             price=signal.price,
         )
 
@@ -539,7 +578,7 @@ class ClobClientWrapper:
         if side not in {"BUY_YES", "BUY_NO"}:
             errors.append(f"side must be BUY_YES or BUY_NO, got {side}")
 
-        allowed_types = self._settings.orders.types_allowed or ["GTC", "GTD", "FOK", "IOC"]
+        allowed_types = self._config.types_allowed or ["GTC", "GTD", "FOK", "IOC"]
         if order_type not in allowed_types:
             errors.append(f"order_type must be one of {allowed_types}, got {order_type}")
 

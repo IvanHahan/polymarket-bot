@@ -20,7 +20,6 @@ from apscheduler.triggers.cron import CronTrigger
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from weather_forecast.jobs.bias_recalculation import BiasRecalculationJob
 from weather_forecast.jobs.job import Job, JobContext, Schedule
 from weather_forecast.services.service import Service
 
@@ -352,22 +351,29 @@ def start_scheduler() -> GlobalScheduler:
     # imports config — pulling config in at module load would create a
     # cycle. The lookups run at start_scheduler() call time, by which
     # point the process is fully bootstrapped.
-    from weather_forecast.cities import get_cities
+    from weather_forecast.city_registry import get_city_registry
     from weather_forecast.config import get_settings
-    from weather_forecast.jobs.bias_recalculation import BiasRecalculationJobConfig
-    from weather_forecast.strategies import WeatherStrategy
+    from weather_forecast.jobs.bias_recalculation import BiasRecalculationJob
+    from weather_forecast.strategies import WeatherStrategy, WeatherStrategyConfig
 
     settings = get_settings()
-    cities = get_cities()
+    registry = get_city_registry()
     schedule_cfg = settings.schedule
     trigger_times = [
         (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
     ]
+    weather_config = WeatherStrategyConfig(
+        min_edge=settings.trading.min_edge,
+        kelly_fraction=settings.trading.kelly_fraction,
+        min_liquidity=settings.trading.min_liquidity,
+        clob=settings.clob,
+    )
     weather_job = WeatherStrategy(
+        registry=registry,
+        config=weather_config,
         schedule=Schedule(trigger_times=trigger_times),
     )
-    bias_config = BiasRecalculationJobConfig(cities=cities)
-    bias_job = BiasRecalculationJob(config=bias_config)
+    bias_job = BiasRecalculationJob(registry=registry)
     config = SchedulerConfig(timezone="UTC")
     scheduler = GlobalScheduler(config)
     scheduler.register(weather_job)

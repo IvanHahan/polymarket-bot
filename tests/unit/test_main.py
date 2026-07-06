@@ -21,20 +21,15 @@ def _settings(
     stop_loss_delta: float = 0.20,
 ) -> SimpleNamespace:
     """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
-    from weather_forecast.engine.fees import FeesConfig
     from weather_forecast.services.operator_bot_config import OperatorBotConfig
+    from weather_forecast.trader.clob import ClobClientConfig
 
     return SimpleNamespace(
-        dry_run=True,
+        clob=ClobClientConfig(dry_run=True),
         trading=SimpleNamespace(
             position_budget=50.0,
             max_open_positions=5,
         ),
-        exit_=SimpleNamespace(
-            price_target_delta=price_target_delta,
-            stop_loss_delta=stop_loss_delta,
-        ),
-        fees=FeesConfig(),
         operator_bot=OperatorBotConfig(
             telegram_bot_token="test-token",
             telegram_chat_id=111,
@@ -91,7 +86,7 @@ class TestBuildServices:
         assert len(registry) == 5
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
-        """``settings.exit_.price_target_delta`` is passed in the config."""
+        """``settings.position_monitor.price_target_delta`` is passed in the config."""
         with (
             patch("weather_forecast.main.start_scheduler"),
             patch(

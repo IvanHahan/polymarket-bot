@@ -16,41 +16,71 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 import pytest
 
+from weather_forecast.city_registry import CityRecord, CityRegistry, StationRecord
 from weather_forecast.jobs.job import JobContext
 from weather_forecast.strategies.weather_strategy import (
     DEFAULT_TRIGGER_TIMES,
     CityResult,
     WeatherStrategy,
+    WeatherStrategyConfig,
 )
+from weather_forecast.trader.clob import ClobClientConfig
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
 
+def _london_record(**overrides: object) -> CityRecord:
+    return CityRecord(
+        name=str(overrides.get("name", "London")),
+        lat=float(overrides.get("lat", 51.5074)),
+        lon=float(overrides.get("lon", -0.1278)),
+        station=StationRecord(icao="EGLL", name="London Heathrow", id="037720099999"),
+        active=bool(overrides.get("active", True)),
+    )
+
+
+def _paris_record(**overrides: object) -> CityRecord:
+    return CityRecord(
+        name=str(overrides.get("name", "Paris")),
+        lat=float(overrides.get("lat", 48.8566)),
+        lon=float(overrides.get("lon", 2.3522)),
+        station=StationRecord(icao="LFPG", name="CDG", id="07157099999"),
+        active=bool(overrides.get("active", True)),
+    )
+
+
+def _london_only_registry(**overrides: object) -> CityRegistry:
+    return CityRegistry({"london": _london_record(**overrides)})
+
+
+def _two_city_registry() -> CityRegistry:
+    return CityRegistry({"london": _london_record(), "paris": _paris_record()})
+
+
+def _default_strategy_config() -> WeatherStrategyConfig:
+    return WeatherStrategyConfig(
+        min_edge=0.08,
+        kelly_fraction=0.25,
+        min_liquidity=500.0,
+        model_weights={"ecmwf": 0.5, "gfs": 0.5},
+        ensemble_min_std=1.0,
+        ensemble_max_std=2.0,
+        clob=ClobClientConfig(dry_run=True),
+    )
+
+
 @pytest.fixture
-def mock_settings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Mock settings with trading config."""
-    settings = SimpleNamespace(
-        trading=SimpleNamespace(
-            min_edge=0.08,
-            kelly_fraction=0.25,
-            min_liquidity=500.0,
-        ),
-        models=SimpleNamespace(weights={"ecmwf": 0.5, "gfs": 0.5}),
-        schedule=SimpleNamespace(frequency_hours=6, pipeline_delay_minutes=15),
-        ensemble=SimpleNamespace(max_std=2.0, min_std=1.0),
-        dry_run=True,
-        polymarket_private_key="0x" + "ab" * 32,
-        polygon_rpc_url="https://polygon-rpc.com",
-        orders=SimpleNamespace(default_type="FOK", types_allowed=["FOK", "FAK"]),
-        database_url="sqlite:///:memory:",
-    )
-    monkeypatch.setattr(
-        "weather_forecast.strategies.weather_strategy.get_settings",
-        lambda: settings,
-    )
-    return settings
+def strategy_config() -> WeatherStrategyConfig:
+    return _default_strategy_config()
+
+
+@pytest.fixture
+def strategy(strategy_config: WeatherStrategyConfig) -> WeatherStrategy:
+    """Strategy instance with a default registry + config."""
+    return WeatherStrategy(registry=_london_only_registry(), config=strategy_config)
 
 
 @pytest.fixture
@@ -100,10 +130,47 @@ def mock_market() -> SimpleNamespace:
     )
 
 
-@pytest.fixture
-def strategy(mock_settings: SimpleNamespace) -> WeatherStrategy:
-    """Strategy instance with mocked settings."""
-    return WeatherStrategy(settings=mock_settings)
+# ---------------------------------------------------------------------------
+# WeatherStrategyConfig
+# ---------------------------------------------------------------------------
+
+
+class TestWeatherStrategyConfig:
+    def test_defaults(self) -> None:
+        cfg = WeatherStrategyConfig()
+        assert cfg.min_edge == 0.08
+        assert cfg.kelly_fraction == 0.25
+        assert cfg.min_liquidity == 500.0
+        assert cfg.model_weights == {}
+        assert cfg.ensemble_min_std == 1.0
+        assert cfg.ensemble_max_std == 2.0
+        assert cfg.clob.dry_run is True
+
+    def test_clob_is_a_dedicated_config(self) -> None:
+        cfg = WeatherStrategyConfig(clob=ClobClientConfig(dry_run=False))
+        assert cfg.clob.dry_run is False
+
+    def test_min_edge_bounds(self) -> None:
+        with pytest.raises(Exception):
+            WeatherStrategyConfig(min_edge=-0.1)
+        with pytest.raises(Exception):
+            WeatherStrategyConfig(min_edge=1.5)
+
+    def test_kelly_fraction_bounds(self) -> None:
+        with pytest.raises(Exception):
+            WeatherStrategyConfig(kelly_fraction=-0.1)
+
+    def test_min_liquidity_non_negative(self) -> None:
+        with pytest.raises(Exception):
+            WeatherStrategyConfig(min_liquidity=-1.0)
+
+    def test_ensemble_min_std_positive(self) -> None:
+        with pytest.raises(Exception):
+            WeatherStrategyConfig(ensemble_min_std=0)
+
+    def test_ensemble_max_std_positive(self) -> None:
+        with pytest.raises(Exception):
+            WeatherStrategyConfig(ensemble_max_std=0)
 
 
 # ---------------------------------------------------------------------------
@@ -112,17 +179,21 @@ def strategy(mock_settings: SimpleNamespace) -> WeatherStrategy:
 
 
 class TestConstruction:
-    def test_default_schedule(self, mock_settings: SimpleNamespace) -> None:
-        s = WeatherStrategy(settings=mock_settings)
+    def test_default_schedule(self, strategy_config: WeatherStrategyConfig) -> None:
+        s = WeatherStrategy(registry=_london_only_registry(), config=strategy_config)
         assert s.job_id == "weather_strategy"
         assert s.name == "Weather Strategy"
         assert s.schedule.trigger_times == DEFAULT_TRIGGER_TIMES
 
-    def test_custom_schedule(self, mock_settings: SimpleNamespace) -> None:
+    def test_custom_schedule(self, strategy_config: WeatherStrategyConfig) -> None:
         from weather_forecast.jobs.job import Schedule
 
         sched = Schedule(trigger_times=[(3, 0), (9, 0)])
-        s = WeatherStrategy(schedule=sched, settings=mock_settings)
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            schedule=sched,
+            config=strategy_config,
+        )
         assert s.schedule.trigger_times == [(3, 0), (9, 0)]
 
 
@@ -146,14 +217,9 @@ class TestCityResult:
 
 class TestExecute:
     @pytest.mark.asyncio
-    async def test_no_cities_returns_empty(
-        self, monkeypatch: pytest.MonkeyPatch, mock_settings: SimpleNamespace
-    ) -> None:
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.get_cities",
-            lambda: {},
-        )
-        s = WeatherStrategy(settings=mock_settings)
+    async def test_no_cities_returns_empty(self, strategy_config: WeatherStrategyConfig) -> None:
+        reg = CityRegistry({"london": _london_record(active=False)})
+        s = WeatherStrategy(registry=reg, config=strategy_config)
         result = await s.execute(JobContext())
         assert result.success is True
         assert result.data == {"cities": [], "total": 0, "signals": 0}
@@ -162,18 +228,12 @@ class TestExecute:
     async def test_cities_run(
         self,
         strategy: WeatherStrategy,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         async def fake_run_city(*args, **kwargs):
             return CityResult(city="London", run_id="abc", signals_found=2)
 
-        monkeypatch.setattr(strategy, "_run_city", fake_run_city)
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.get_cities",
-            lambda: {"london": SimpleNamespace(name="London", active=True)},
-        )
-
-        result = await strategy.execute(JobContext())
+        with patch.object(strategy, "_run_city", new=fake_run_city):
+            result = await strategy.execute(JobContext())
         assert result.success is True
         assert result.data == {
             "cities": [
@@ -198,32 +258,23 @@ class TestExecute:
 class TestRunCities:
     @pytest.mark.asyncio
     async def test_no_active_cities(
-        self, strategy: WeatherStrategy, monkeypatch: pytest.MonkeyPatch
+        self, strategy_config: WeatherStrategyConfig
     ) -> None:
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.get_cities",
-            lambda: {"london": SimpleNamespace(name="London", active=False)},
-        )
-        results = await strategy.run_cities()
+        reg = CityRegistry({"london": _london_record(active=False)})
+        s = WeatherStrategy(registry=reg, config=strategy_config)
+        results = await s.run_cities()
         assert results == []
 
     @pytest.mark.asyncio
     async def test_city_failure_continues(
-        self, strategy: WeatherStrategy, monkeypatch: pytest.MonkeyPatch
+        self, strategy_config: WeatherStrategyConfig
     ) -> None:
         async def fake_run_city(*args, **kwargs):
             raise RuntimeError("boom")
 
-        monkeypatch.setattr(strategy, "_run_city", fake_run_city)
-        monkeypatch.setattr(
-            "weather_forecast.strategies.weather_strategy.get_cities",
-            lambda: {
-                "london": SimpleNamespace(name="London", active=True),
-                "paris": SimpleNamespace(name="Paris", active=True),
-            },
-        )
-
-        results = await strategy.run_cities()
+        s = WeatherStrategy(registry=_two_city_registry(), config=strategy_config)
+        with patch.object(s, "_run_city", new=fake_run_city):
+            results = await s.run_cities()
         assert len(results) == 2
         assert all(not r.success for r in results)
         assert {r.city for r in results} == {"London", "Paris"}

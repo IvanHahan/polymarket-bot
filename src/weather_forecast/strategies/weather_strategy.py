@@ -18,11 +18,11 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import httpx
+from pydantic import BaseModel, Field
 
-from weather_forecast.cities import get_cities
-from weather_forecast.config import get_settings
+from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
-from weather_forecast.engine.edge import SignalDirection, detect_edge
+from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
 from weather_forecast.events import get_bus
@@ -31,12 +31,11 @@ from weather_forecast.fetcher.open_meteo import fetch_ensemble
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.strategies.base import Strategy
-from weather_forecast.trader.clob import ClobClientWrapper
+from weather_forecast.trader.clob import ClobClientConfig, ClobClientWrapper
 from weather_forecast.trader.sizing import compute_kelly_fraction
 
 if TYPE_CHECKING:
-    from weather_forecast.cities import CityConfig
-    from weather_forecast.config import Settings
+    from weather_forecast.city_registry import CityRecord
     from weather_forecast.models.market import Market
 
 logger = logging.getLogger(__name__)
@@ -49,6 +48,43 @@ DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [
 ]
 
 _DEFAULT_SCHEDULE = Schedule(trigger_times=DEFAULT_TRIGGER_TIMES)
+
+
+class WeatherStrategyConfig(BaseModel):
+    """Self-contained configuration for the weather strategy.
+
+    Every knob the strategy reads at runtime lives here. The strategy
+    never reaches for a global aggregator — the scheduler (or a test)
+    builds a ``WeatherStrategyConfig`` instance and injects it via
+    ``__init__``.
+
+    The :class:`ClobClientConfig` field is the only nested config and
+    it is the *third-class owner* of the CLOB knobs: the wrapper
+    consumes it directly and the strategy just passes it through. No
+    other service/job config duplicates any of these fields.
+
+    Attributes:
+        min_edge: Minimum forecast-vs-market edge required to trade.
+        kelly_fraction: Kelly safety multiplier.
+        min_liquidity: Minimum order-book liquidity (USDC) for a
+            market to be considered.
+        model_weights: Per-model weight for the ensemble. Missing
+            models default to weight 1.0.
+        ensemble_min_std: Minimum sigma floor applied when fitting the
+            probability distribution (prevents a degenerate spike).
+        ensemble_max_std: Standard-deviation threshold above which the
+            ensemble is flagged ``low`` confidence.
+        clob: CLOB wrapper configuration (mode, credentials, order
+            policy). Owned by :class:`ClobClientWrapper`.
+    """
+
+    min_edge: float = Field(default=0.08, ge=0.0, le=1.0)
+    kelly_fraction: float = Field(default=0.25, ge=0.0, le=1.0)
+    min_liquidity: float = Field(default=500.0, ge=0.0)
+    model_weights: dict[str, float] = Field(default_factory=dict)
+    ensemble_min_std: float = Field(default=1.0, gt=0.0)
+    ensemble_max_std: float = Field(default=2.0, gt=0.0)
+    clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
 
 @dataclass
@@ -79,26 +115,30 @@ class WeatherStrategy(Strategy):
 
     Usage (scheduled)::
 
-        strategy = WeatherStrategy()
+        registry = get_city_registry()
+        config = WeatherStrategyConfig(...)
+        strategy = WeatherStrategy(registry=registry, config=config)
         await strategy.run(JobContext())   # via GlobalScheduler
 
     Usage (direct)::
 
-        strategy = WeatherStrategy()
+        strategy = WeatherStrategy(registry=registry)
         results = await strategy.run_cities(city_keys=["london"])
     """
 
     def __init__(
         self,
+        registry: CityRegistry,
         schedule: Schedule | None = None,
-        settings: Settings | None = None,
+        config: WeatherStrategyConfig | None = None,
     ) -> None:
         super().__init__(
             job_id="weather_strategy",
             name="Weather Strategy",
             schedule=schedule or _DEFAULT_SCHEDULE,
         )
-        self._settings = settings
+        self._registry = registry
+        self._config = config or WeatherStrategyConfig()
 
     # ------------------------------------------------------------------
     # Job interface (used by GlobalScheduler)
@@ -142,16 +182,6 @@ class WeatherStrategy(Strategy):
         return await self._run_cities(city_keys)
 
     # ------------------------------------------------------------------
-    # Internal: settings
-    # ------------------------------------------------------------------
-
-    @property
-    def _resolved_settings(self) -> Settings:
-        if self._settings is None:
-            self._settings = get_settings()
-        return self._settings
-
-    # ------------------------------------------------------------------
     # Internal: orchestrator for all cities
     # ------------------------------------------------------------------
 
@@ -159,13 +189,13 @@ class WeatherStrategy(Strategy):
         self,
         city_keys: list[str] | None = None,
     ) -> list[CityResult]:
-        settings = self._resolved_settings
+        cfg = self._config
 
-        all_cities = get_cities()
+        active = self._registry.active()
         if city_keys is not None:
-            cities = {k: v for k, v in all_cities.items() if k in city_keys and v.active}
+            cities = {k: v for k, v in active.items() if k in city_keys}
         else:
-            cities = {k: v for k, v in all_cities.items() if v.active}
+            cities = dict(active)
 
         if not cities:
             logger.warning("No active cities configured")
@@ -174,8 +204,8 @@ class WeatherStrategy(Strategy):
         run_id = str(uuid.uuid4())
         logger.info("[%s] Starting strategy run for %d city(s)", run_id, len(cities))
 
-        clob_wrapper = ClobClientWrapper(settings)
-        gamma_client = GammaClient(min_liquidity=settings.trading.min_liquidity)
+        clob_wrapper = ClobClientWrapper(cfg.clob)
+        gamma_client = GammaClient(min_liquidity=cfg.min_liquidity)
 
         results: list[CityResult] = []
         async with httpx.AsyncClient(timeout=30.0) as http_client:
@@ -222,7 +252,7 @@ class WeatherStrategy(Strategy):
     async def _run_city(
         self,
         city_key: str,
-        city_cfg: CityConfig,
+        city_cfg: CityRecord,
         run_id: str,
         http_client: httpx.AsyncClient,
         clob_wrapper: ClobClientWrapper,
@@ -262,20 +292,20 @@ class WeatherStrategy(Strategy):
     async def _fetch_and_correct(
         self,
         city_key: str,
-        city_cfg: CityConfig,
+        city_cfg: CityRecord,
         run_id: str,
         http_client: httpx.AsyncClient,
     ) -> EnsembleForecast | None:
         logger.info("[%s] Fetching forecasts for %s", run_id, city_cfg.name)
 
-        settings = self._resolved_settings
+        cfg = self._config
         try:
             ensemble = await fetch_ensemble(
                 client=http_client,
                 city=city_cfg.name,
                 lat=city_cfg.lat,
                 lon=city_cfg.lon,
-                models=list(settings.models.weights.keys()) or ["best_match", "ecmwf", "gfs"],
+                models=list(cfg.model_weights.keys()) or ["best_match", "ecmwf", "gfs"],
                 days=2,
             )
         except Exception as exc:  # noqa: BLE001
@@ -313,7 +343,7 @@ class WeatherStrategy(Strategy):
 
     async def _find_markets(
         self,
-        city_cfg: CityConfig,
+        city_cfg: CityRecord,
         run_id: str,
         gamma_client: GammaClient,
     ) -> list[Market]:
@@ -321,7 +351,7 @@ class WeatherStrategy(Strategy):
             markets = await gamma_client.fetch_weather_markets_async()
             city_markets = markets.filter_by_city(city_cfg.name)
             filtered = city_markets.filter_by_liquidity(
-                self._resolved_settings.trading.min_liquidity
+                self._config.min_liquidity
             )
             return list(filtered)
         except Exception as exc:  # noqa: BLE001
@@ -341,11 +371,11 @@ class WeatherStrategy(Strategy):
         self,
         market: Market,
         ensemble: EnsembleForecast,
-        city_cfg: CityConfig,
+        city_cfg: CityRecord,
         run_id: str,
         clob_wrapper: ClobClientWrapper,
     ) -> bool:
-        settings = self._resolved_settings
+        cfg = self._config
 
         if market.bucket_temp is None:
             logger.debug(
@@ -367,7 +397,10 @@ class WeatherStrategy(Strategy):
 
         try:
             ensemble_result = compute_ensemble(
-                ensemble, target_date=target_date, settings=settings,
+                ensemble,
+                target_date=target_date,
+                model_weights=cfg.model_weights,
+                max_std=cfg.ensemble_max_std,
             )
         except ValueError as exc:
             logger.warning(
@@ -387,7 +420,7 @@ class WeatherStrategy(Strategy):
             )
             return False
 
-        distribution = fit_normal(ensemble_result, min_std=settings.ensemble.min_std)
+        distribution = fit_normal(ensemble_result, min_std=cfg.ensemble_min_std)
 
         bucket_low = market.bucket_temp - 1.0
         bucket_high = market.bucket_temp + 1.0
@@ -449,7 +482,7 @@ class WeatherStrategy(Strategy):
             return False
 
         # ---- Edge detection (forecast vs the YES price) ----
-        signal = detect_edge(forecast_prob, yes_price, settings.trading.min_edge)
+        signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
         if signal is None:
             logger.debug(
                 "[%s] No edge for %s: forecast=%.4f yes=%.4f",
@@ -506,7 +539,7 @@ class WeatherStrategy(Strategy):
         f_kelly = compute_kelly_fraction(
             side_prob,
             side_price,
-            fraction=settings.trading.kelly_fraction,
+            fraction=cfg.kelly_fraction,
         )
         if f_kelly <= 0:
             logger.debug(

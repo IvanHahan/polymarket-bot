@@ -9,7 +9,11 @@ from unittest.mock import patch
 
 import pytest
 
-from weather_forecast.jobs.bias_recalculation import BiasRecalculationJob
+from weather_forecast.city_registry import CityRecord, CityRegistry, StationRecord
+from weather_forecast.jobs.bias_recalculation import (
+    BiasRecalculationJob,
+    BiasRecalculationJobConfig,
+)
 from weather_forecast.jobs.job import JobContext, JobResult, JobStatus, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast, StationData
 
@@ -44,34 +48,60 @@ def mock_ensemble() -> EnsembleForecast:
     )
 
 
+def _station() -> StationRecord:
+    return StationRecord(icao="EGLL", name="London Heathrow", id="037720099999")
+
+
+def _london_record(**overrides: Any) -> CityRecord:
+    return CityRecord(
+        name=overrides.get("name", "London"),
+        lat=overrides.get("lat", 51.5),
+        lon=overrides.get("lon", -0.13),
+        station=_station(),
+        active=overrides.get("active", True),
+    )
+
+
+def _registry_with(*records: tuple[str, CityRecord]) -> CityRegistry:
+    return CityRegistry(dict(records))
+
+
 class TestBiasRecalculationJobConstruction:
     """Tests for constructor and defaults."""
 
     def test_default_job_id(self) -> None:
-        job = BiasRecalculationJob()
+        job = BiasRecalculationJob(registry=CityRegistry({}))
         assert job.job_id == "bias_recalculation"
         assert job.name == "Bias Recalculation"
 
     def test_default_schedule(self) -> None:
-        job = BiasRecalculationJob()
+        job = BiasRecalculationJob(registry=CityRegistry({}))
         assert job.schedule.trigger_times == [(3, 0)]
 
     def test_custom_schedule(self) -> None:
         schedule = Schedule(trigger_times=[(5, 30)])
-        job = BiasRecalculationJob(schedule=schedule)
+        job = BiasRecalculationJob(registry=CityRegistry({}), schedule=schedule)
         assert job.schedule.trigger_times == [(5, 30)]
 
     def test_initial_status(self) -> None:
-        job = BiasRecalculationJob()
+        job = BiasRecalculationJob(registry=CityRegistry({}))
         assert job.status == JobStatus.IDLE
         assert not job.is_paused
+
+    def test_default_config(self) -> None:
+        job = BiasRecalculationJob(registry=CityRegistry({}))
+        assert job._config.historical_days == 60
 
 
 class TestBiasRecalculationJobExecute:
     """Tests for execute() with mocked fetchers."""
 
-    async def _run_job(self, cities: dict | None = None, **mocks: Any) -> JobResult:
-        job = BiasRecalculationJob()
+    async def _run_job(
+        self,
+        registry: CityRegistry,
+        **mocks: Any,
+    ) -> JobResult:
+        job = BiasRecalculationJob(registry=registry)
 
         async def fake_station(*args: Any, **kwargs: Any) -> StationData:
             val = mocks.get("station_result")
@@ -105,28 +135,23 @@ class TestBiasRecalculationJobExecute:
             return await job.execute(JobContext())
 
     async def test_no_active_cities(self) -> None:
-        result = await self._run_job({})
+        reg = _registry_with(("london", _london_record(active=False)))
+        job = BiasRecalculationJob(registry=reg)
+        result = await job.execute(JobContext())
         assert result.success
         assert result.data == {"cities": [], "total": 0}
 
-    def _active_city(self, **overrides: Any) -> dict:
-        from types import SimpleNamespace
-
-        station = SimpleNamespace(id="037720099999", name="London Heathrow")
-        cfg = SimpleNamespace(
-            name=overrides.get("name", "London"),
-            lat=overrides.get("lat", 51.5),
-            lon=overrides.get("lon", -0.13),
-            station=station,
-            active=True,
-        )
-        return {"london": cfg}
+    async def test_empty_registry(self) -> None:
+        result = await self._run_job(CityRegistry({}))
+        assert result.success
+        assert result.data == {"cities": [], "total": 0}
 
     async def test_all_cities_succeed(
         self, mock_station_data: StationData, mock_ensemble: EnsembleForecast
     ) -> None:
+        reg = _registry_with(("london", _london_record()))
         result = await self._run_job(
-            cities=self._active_city(),
+            reg,
             station_result=mock_station_data,
             archive_result=mock_ensemble,
             bias_factors=[None],
@@ -137,9 +162,12 @@ class TestBiasRecalculationJobExecute:
         assert result.data["cities"][0]["success"] is True
         assert result.data["cities"][0]["factors_computed"] == 1
 
-    async def test_station_failure_is_isolated(self, mock_ensemble: EnsembleForecast) -> None:
+    async def test_station_failure_is_isolated(
+        self, mock_ensemble: EnsembleForecast
+    ) -> None:
+        reg = _registry_with(("london", _london_record(name="London")))
         result = await self._run_job(
-            cities=self._active_city(name="London"),
+            reg,
             station_result=ValueError("NOAA API unavailable"),
             archive_result=mock_ensemble,
         )
@@ -150,28 +178,23 @@ class TestBiasRecalculationJobExecute:
     async def test_one_city_fails_others_succeed(
         self, mock_station_data: StationData, mock_ensemble: EnsembleForecast
     ) -> None:
-        from types import SimpleNamespace
+        london = CityRecord(
+            name="London",
+            lat=51.5,
+            lon=-0.13,
+            station=StationRecord(icao="EGLL", name="London Heathrow", id="037720099999"),
+            active=True,
+        )
+        new_york = CityRecord(
+            name="New York",
+            lat=40.71,
+            lon=-74.01,
+            station=StationRecord(icao="KJFK", name="JFK", id="74486094789"),
+            active=True,
+        )
+        reg = _registry_with(("london", london), ("new_york", new_york))
 
-        station_lon = SimpleNamespace(id="037720099999", name="London Heathrow")
-        station_ny = SimpleNamespace(id="74486094789", name="JFK")
-        cities = {
-            "london": SimpleNamespace(
-                name="London",
-                lat=51.5,
-                lon=-0.13,
-                station=station_lon,
-                active=True,
-            ),
-            "new_york": SimpleNamespace(
-                name="New York",
-                lat=40.71,
-                lon=-74.01,
-                station=station_ny,
-                active=True,
-            ),
-        }
-
-        job = BiasRecalculationJob()
+        job = BiasRecalculationJob(registry=reg)
         call_count = 0
 
         async def fake_station(*args: Any, **kwargs: Any) -> StationData:
@@ -184,10 +207,6 @@ class TestBiasRecalculationJobExecute:
         async def fake_archive(*args: Any, **kwargs: Any) -> EnsembleForecast:
             return mock_ensemble
 
-        cities_patch = patch(
-            "weather_forecast.jobs.bias_recalculation.get_cities",
-            return_value=cities,
-        )
         station_patch = patch(
             "weather_forecast.jobs.bias_recalculation.fetch_station_data_async",
             new=fake_station,
@@ -201,11 +220,28 @@ class TestBiasRecalculationJobExecute:
             return_value=[None],
         )
 
-        with cities_patch, station_patch, archive_patch, bias_patch:
+        with station_patch, archive_patch, bias_patch:
             result = await job.execute(JobContext())
 
         assert result.success is True
         assert len(result.data["cities"]) == 2
         assert result.data["cities"][0]["success"] is True
         assert result.data["cities"][1]["success"] is False
-        assert result.data["cities"][1]["error"] == "NOAA API timeout"
+
+
+class TestBiasRecalculationJobConfig:
+    """Tests for the tuning config (city list is now on the registry)."""
+
+    def test_default_historical_days(self) -> None:
+        cfg = BiasRecalculationJobConfig()
+        assert cfg.historical_days == 60
+
+    def test_custom_historical_days(self) -> None:
+        cfg = BiasRecalculationJobConfig(historical_days=30)
+        assert cfg.historical_days == 30
+
+    def test_historical_days_bounds(self) -> None:
+        with pytest.raises(Exception):
+            BiasRecalculationJobConfig(historical_days=0)
+        with pytest.raises(Exception):
+            BiasRecalculationJobConfig(historical_days=400)

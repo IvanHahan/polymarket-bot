@@ -7,14 +7,13 @@ from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from src.weather_forecast.services.position_monitor import PriceMonitorConfig
-from src.weather_forecast.services.trading_service import TradingServiceConfig
-from weather_forecast.engine.ensemble import EnsembleConfig, ModelsConfig
-from weather_forecast.engine.fees import FeesConfig
 from weather_forecast.services.operator_bot_config import OperatorBotConfig
+from weather_forecast.services.position_monitor import PriceMonitorConfig
+from weather_forecast.services.trading_service import TradingServiceConfig
+from weather_forecast.trader.clob import ClobClientConfig
 
 # Load .env file if present (lowest priority among env sources)
 load_dotenv()
@@ -63,30 +62,6 @@ class ScheduleConfig(BaseModel):
     pipeline_delay_minutes: int = Field(ge=0, default=15)
 
 
-class OrdersConfig(BaseModel):
-    """Order configuration sub-config."""
-
-    default_type: str = Field(min_length=1, default="FOK")
-    types_allowed: list[str] = Field(default_factory=list)
-
-
-class MicroBetsConfig(BaseModel):
-    """Micro-bet rules sub-config."""
-
-    enabled: bool = False
-    buy_yes_max_price: float = Field(ge=0.0, le=1.0, default=0.15)
-    buy_no_min_price: float = Field(ge=0.0, le=1.0, default=0.45)
-    max_size: float = Field(gt=0.0, default=3.0)
-
-
-class ExitConfig(BaseModel):
-    """Exit rules sub-config."""
-
-    price_target_delta: float = Field(ge=0.0, le=1.0, default=0.20)
-    stop_loss_delta: float = Field(ge=0.0, le=1.0, default=0.20)
-    hold_to_resolution: bool = True
-
-
 class OperatorConfig(BaseModel):
     """Operator interface configuration (Telegram bot, T-043).
 
@@ -131,12 +106,12 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # Polymarket
-    polymarket_private_key: str | None = Field(default=None)
-    polygon_rpc_url: str = Field(default="https://polygon-rpc.com")
-
-    # Mode
-    dry_run: bool = True
+    # CLOB client configuration. The dedicated config for
+    # :class:`ClobClientWrapper`; ``Settings`` does not duplicate
+    # any of its fields. Override via the ``clob:`` section of
+    # ``config/default.yaml`` or via the standard env vars
+    # (POLYMARKET_PRIVATE_KEY, POLYGON_RPC_URL, DRY_RUN, ...).
+    clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
     # Database
     database_url: str = Field(default="sqlite:///data/trades.db")
@@ -147,24 +122,6 @@ class Settings(BaseSettings):
 
     # Schedule
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
-
-    # Models
-    models: ModelsConfig = Field(default_factory=ModelsConfig)
-
-    # Ensemble
-    ensemble: EnsembleConfig = Field(default_factory=EnsembleConfig)
-
-    # Orders
-    orders: OrdersConfig = Field(default_factory=OrdersConfig)
-
-    # Micro bets
-    micro_bets: MicroBetsConfig = Field(default_factory=MicroBetsConfig)
-
-    # Exit
-    exit_: ExitConfig = Field(default_factory=ExitConfig, alias="exit")
-
-    # Fees (Polymarket taker-fee schedule, per-category)
-    fees: FeesConfig = Field(default_factory=FeesConfig)
 
     # Operator interface (Telegram bot, T-043; see ADR-006)
     operator_bot: OperatorBotConfig = Field(default_factory=OperatorBotConfig)

@@ -21,13 +21,12 @@ import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 
 sys.path.insert(0, "src")
 
-from weather_forecast.cities import get_cities
+from weather_forecast.city_registry import get_city_registry
 from weather_forecast.config import get_settings
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
@@ -87,7 +86,7 @@ def _fetch_historical_station_actuals(
     Returns:
         Mapping from ISO date string to actual temperature.
     """
-    cities = get_cities()
+    cities = get_city_registry()
     cfg = cities.get(city.lower())
     if cfg is None:
         raise ValueError(f"City '{city}' not found in configuration")
@@ -126,8 +125,10 @@ def _build_historical_ensemble(
     Returns:
         A synthetic EnsembleForecast with three model predictions.
     """
-    cities = get_cities()
-    cfg = cities[city.lower()]
+    cities = get_city_registry()
+    cfg = cities.get(city.lower())
+    if cfg is None:
+        raise KeyError(city.lower())
     date_str = target_date.isoformat()
 
     # Synthetic model predictions: actual ± small noise
@@ -203,10 +204,8 @@ def _simulate_trade(
         result = compute_ensemble(
             ensemble,
             target_date=date_str,
-            settings=SimpleNamespace(
-                models=SimpleNamespace(weights={}),
-                ensemble=SimpleNamespace(max_std=2.0),
-            ),
+            model_weights={},
+            max_std=2.0,
         )
     except ValueError:
         return None

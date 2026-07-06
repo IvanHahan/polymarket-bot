@@ -264,7 +264,7 @@ async def _run_paper_trade(
         List of paper-trade records from the database.
     """
     settings = get_settings()
-    if not settings.dry_run:
+    if not settings.clob.dry_run:
         print(
             "WARNING: DRY_RUN is disabled in settings. Paper trading requires DRY_RUN=true.",
             file=sys.stderr,

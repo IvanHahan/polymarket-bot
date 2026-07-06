@@ -7,7 +7,6 @@ map correctly to market buckets and produce expected edge signals.
 from __future__ import annotations
 
 import os
-from types import SimpleNamespace
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
@@ -22,14 +21,6 @@ from weather_forecast.engine.edge import (
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
-
-
-def _mock_settings(weights: dict[str, float] | None = None, max_std: float = 2.0):
-    """Return a minimal mock settings object for testing."""
-    return SimpleNamespace(
-        models=SimpleNamespace(weights=weights or {}),
-        ensemble=SimpleNamespace(max_std=max_std),
-    )
 
 
 @pytest.fixture
@@ -78,9 +69,7 @@ def london_ensemble() -> EnsembleForecast:
 def test_full_pipeline_buy_yes_edge(london_ensemble: EnsembleForecast) -> None:
     """Ensemble → probabilities → edge detection yields BUY_YES when market underprices."""
     # Step 1: Compute ensemble
-    ensemble_result = compute_ensemble(
-        london_ensemble, target_date="2026-06-15", settings=_mock_settings()
-    )
+    ensemble_result = compute_ensemble(london_ensemble, target_date="2026-06-15")
     assert ensemble_result.mean == pytest.approx(21.0, abs=0.1)
 
     # Step 2: Fit normal distribution
@@ -106,9 +95,7 @@ def test_full_pipeline_buy_yes_edge(london_ensemble: EnsembleForecast) -> None:
 @pytest.mark.integration
 def test_full_pipeline_buy_no_edge(london_ensemble: EnsembleForecast) -> None:
     """Ensemble → probabilities → edge detection yields BUY_NO when market overprices."""
-    ensemble_result = compute_ensemble(
-        london_ensemble, target_date="2026-06-15", settings=_mock_settings()
-    )
+    ensemble_result = compute_ensemble(london_ensemble, target_date="2026-06-15")
     distribution = fit_normal(ensemble_result)
     buckets = [19.0, 20.0, 21.0, 22.0, 23.0]
     bucket_probs = map_to_buckets(distribution, buckets)
@@ -124,9 +111,7 @@ def test_full_pipeline_buy_no_edge(london_ensemble: EnsembleForecast) -> None:
 @pytest.mark.integration
 def test_full_pipeline_no_edge_when_agreement(london_ensemble: EnsembleForecast) -> None:
     """When market price is close to model probability, no edge is detected."""
-    ensemble_result = compute_ensemble(
-        london_ensemble, target_date="2026-06-15", settings=_mock_settings()
-    )
+    ensemble_result = compute_ensemble(london_ensemble, target_date="2026-06-15")
     distribution = fit_normal(ensemble_result)
     buckets = [19.0, 20.0, 21.0, 22.0, 23.0]
     bucket_probs = map_to_buckets(distribution, buckets)
@@ -202,7 +187,7 @@ def test_pipeline_with_high_disagreement_skipped() -> None:
         },
     )
 
-    result = compute_ensemble(ensemble, target_date="2026-06-15", settings=_mock_settings())
+    result = compute_ensemble(ensemble, target_date="2026-06-15")
     assert result.std > 5.0  # Very high disagreement
     assert result.confidence == "low"
 

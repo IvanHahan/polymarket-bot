@@ -43,7 +43,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.db import queries_async
 from weather_forecast.db.async_connection import get_async_connection
-from weather_forecast.engine.fees import compute_taker_fee, resolve_fee_rate
+from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import get_bus
 from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
@@ -51,7 +51,6 @@ from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
     from weather_forecast.db.async_connection import AsyncConnection
-    from weather_forecast.engine.fees import FeesConfig
     from weather_forecast.trader.clob import ClobClientWrapper
 
 logger = logging.getLogger(__name__)
@@ -189,6 +188,7 @@ class TradingServiceConfig(BaseSettings):
     stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
     position_budget: float = Field(default=50.0, gt=0.0)
     max_open_positions: int = Field(default=5, gt=0)
+    fees: FeesConfig = Field(default_factory=FeesConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -213,18 +213,16 @@ class TradingService(Service):
         self,
         config: TradingServiceConfig,
         clob: ClobClientWrapper,
-        fees: FeesConfig | None = None,
     ) -> None:
         super().__init__("trading", "Trading Service")
         self._config = config
         self._bus = get_bus()
         self._clob = clob
-        # When fees is ``None`` (the default for tests that do not
-        # care about fee accounting) every order is placed without a
-        # fee rate and the leg rows will have NULL fee columns. The
-        # real wiring in :mod:`weather_forecast.main` always passes
-        # ``settings.fees``.
-        self._fees = fees
+        # The fee schedule is owned by ``TradingServiceConfig.fees``.
+        # When unset (the default for tests that do not care about fee
+        # accounting) every order is placed without a fee rate and
+        # the leg rows will have NULL fee columns.
+        self._fees = config.fees
         self._pending_tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
