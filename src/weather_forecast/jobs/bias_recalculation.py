@@ -160,7 +160,7 @@ class BiasRecalculationJob(Job):
                     )
 
                 except Exception as exc:  # noqa: BLE001
-                    logger.exception("Bias recalculation failed for %s", city_name)
+                    logger.exception("Bias recalculation failed for {}", city_name)
                     results.append(
                         {
                             "city": city_name,

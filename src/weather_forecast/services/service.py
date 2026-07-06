@@ -268,7 +268,7 @@ class Service(ABC):
             return
         exc = task.exception()
         if exc is not None:
-            logger.exception("Service %s crashed", self.service_id, exc_info=exc)
+            logger.exception("Service {} crashed", self.service_id, exc_info=exc)
             self._mark_failed(str(exc))
         else:
             self._mark_stopped()

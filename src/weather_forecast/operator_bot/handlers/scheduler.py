@@ -131,7 +131,7 @@ async def on_pause_job(
     try:
         scheduler.pause_job(job_id)
     except Exception:  # noqa: BLE001
-        logger.exception("pause_job failed for %s", job_id)
+        logger.exception("pause_job failed for {}", job_id)
         await callback.answer("Pause failed", show_alert=True)
         return
     text, keyboard = _render_scheduler(scheduler)
@@ -150,7 +150,7 @@ async def on_resume_job(
     try:
         scheduler.resume_job(job_id)
     except Exception:  # noqa: BLE001
-        logger.exception("resume_job failed for %s", job_id)
+        logger.exception("resume_job failed for {}", job_id)
         await callback.answer("Resume failed", show_alert=True)
         return
     text, keyboard = _render_scheduler(scheduler)
@@ -176,7 +176,7 @@ async def on_run_job_now(
     try:
         await asyncio.to_thread(scheduler.run_job_now, job_id)
     except Exception:  # noqa: BLE001
-        logger.exception("run_job_now failed for %s", job_id)
+        logger.exception("run_job_now failed for {}", job_id)
         await callback.answer("Run failed", show_alert=True)
         return
     text, keyboard = _render_scheduler(scheduler)

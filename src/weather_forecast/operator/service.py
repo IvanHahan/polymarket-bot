@@ -389,7 +389,7 @@ class OperatorService:
             try:
                 results.append(await self.close_position_manual(p.id))
             except Exception as exc:  # noqa: BLE001
-                logger.exception("Operator: close_all swallowed exception for %d", p.id)
+                logger.exception("Operator: close_all swallowed exception for {}", p.id)
                 results.append(
                     CloseResult(
                         position_id=p.id,
@@ -423,7 +423,7 @@ class OperatorService:
             try:
                 results.append(await self.close_position_manual(p.id))
             except Exception as exc:  # noqa: BLE001
-                logger.exception("Operator: close_profitable swallowed exception for %d", p.id)
+                logger.exception("Operator: close_profitable swallowed exception for {}", p.id)
                 results.append(
                     CloseResult(
                         position_id=p.id,

@@ -81,7 +81,7 @@ class ServiceRegistry:
             raise ValueError(f"Service {service.service_id} already registered")
         self._services[service.service_id] = service
         self._order.append(service.service_id)
-        logger.debug("Service %s registered", service.service_id)
+        logger.debug("Service {} registered", service.service_id)
 
     def unregister(self, service_id: str) -> None:
         """Remove a service from the registry.
@@ -148,16 +148,16 @@ class ServiceRegistry:
         for sid in self._order:
             svc = self._services[sid]
             if svc.status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
-                logger.debug("Service %s already running; skipping", sid)
+                logger.debug("Service {} already running; skipping", sid)
                 continue
             if svc.status == ServiceStatus.PAUSED:
-                logger.info("Service %s is paused; skipping start", sid)
+                logger.info("Service {} is paused; skipping start", sid)
                 continue
-            logger.info("Starting service %s", sid)
+            logger.info("Starting service {}", sid)
             try:
                 await svc.start()
             except Exception as exc:  # noqa: BLE001
-                logger.exception("Service %s raised on start", sid)
+                logger.exception("Service {} raised on start", sid)
                 svc._mark_failed(str(exc))
 
     async def stop_all(self) -> None:
@@ -175,11 +175,11 @@ class ServiceRegistry:
             svc = self._services[sid]
             if svc.status in (ServiceStatus.STOPPED, ServiceStatus.PAUSED):
                 continue
-            logger.info("Stopping service %s", sid)
+            logger.info("Stopping service {}", sid)
             try:
                 await svc.stop()
             except Exception:  # noqa: BLE001
-                logger.exception("Service %s raised on stop", sid)
+                logger.exception("Service {} raised on stop", sid)
 
     # ------------------------------------------------------------------
     # Per-service lifecycle
@@ -201,7 +201,7 @@ class ServiceRegistry:
         if svc.status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
             return
         if svc.status == ServiceStatus.PAUSED:
-            logger.info("Service %s is paused; use resume() to start", service_id)
+            logger.info("Service {} is paused; use resume() to start", service_id)
             return
         await svc.start()
 

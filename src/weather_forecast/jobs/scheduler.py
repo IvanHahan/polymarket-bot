@@ -154,7 +154,7 @@ class GlobalScheduler(Service):
         for job in self._jobs.values():
             self._update_next_run(job)
         self._mark_running()
-        logger.info("GlobalScheduler started with %d job(s)", len(self._jobs))
+        logger.info("GlobalScheduler started with {} job(s)", len(self._jobs))
 
     async def stop(self) -> None:
         """Stop the scheduler gracefully.
@@ -186,7 +186,7 @@ class GlobalScheduler(Service):
             self._apscheduler.shutdown(wait=wait)
             self._apscheduler = None
         self._mark_stopped()
-        logger.info("GlobalScheduler shut down (wait=%s)", wait)
+        logger.info("GlobalScheduler shut down (wait={})", wait)
 
     def run_job_now(self, job_id: str) -> None:
         """Trigger a job immediately.
@@ -217,7 +217,7 @@ class GlobalScheduler(Service):
         job.pause()
         self._remove_triggers(job_id)
         job.set_next_run(None)
-        logger.info("Job %s paused", job_id)
+        logger.info("Job {} paused", job_id)
 
     def resume_job(self, job_id: str) -> None:
         """Resume a paused job.
@@ -234,7 +234,7 @@ class GlobalScheduler(Service):
         job.resume()
         if self._apscheduler is not None and self._apscheduler.running:
             self._schedule_job(job)
-        logger.info("Job %s resumed", job_id)
+        logger.info("Job {} resumed", job_id)
 
     def get_status(self) -> list[JobSnapshot]:
         """Return a snapshot of every registered job's scheduler state."""
@@ -311,7 +311,7 @@ class GlobalScheduler(Service):
         def runner() -> None:
             if self._shutdown_event.is_set() or job.is_paused:
                 return
-            logger.info("Triggering job %s", job.job_id)
+            logger.info("Triggering job {}", job.job_id)
             import asyncio
 
             asyncio.run(job.run(JobContext()))

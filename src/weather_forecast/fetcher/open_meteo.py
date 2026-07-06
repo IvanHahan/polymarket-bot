@@ -546,14 +546,14 @@ def _parse_archive_response(
             temps = daily.get(f"temperature_2m_max_{archive_name}")
 
         if not isinstance(temps, list) or not temps:
-            logger.warning("No temperature data for model %s in archive response", model)
+            logger.warning("No temperature data for model {} in archive response", model)
             continue
         if not dates:
             logger.warning("No date data in archive response")
             continue
         if len(temps) != len(dates):
             logger.warning(
-                "Mismatched lengths for model %s: dates=%d, temps=%d",
+                "Mismatched lengths for model {}: dates={}, temps={}",
                 model,
                 len(dates),
                 len(temps),
@@ -572,7 +572,7 @@ def _parse_archive_response(
                 )
             )
         except (ValueError, TypeError) as exc:
-            logger.warning("Failed to parse archive data for model %s: %s", model, exc)
+            logger.warning("Failed to parse archive data for model {}: {}", model, exc)
             continue
 
     if not forecasts:

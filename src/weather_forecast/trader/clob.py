@@ -150,12 +150,12 @@ class ClobClientWrapper:
         try:
             self._client.set_api_creds(self._client.create_or_derive_api_creds())
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to derive API credentials: %s", exc)
+            logger.warning("Failed to derive API credentials: {}", exc)
 
         wallet_addr = getattr(self._client, "get_address", lambda: "unknown")()
         safe_addr = self._truncate_address(wallet_addr)
         logger.info(
-            "ClobClientWrapper initialised (wallet=%s, dry_run=%s)",
+            "ClobClientWrapper initialised (wallet={}, dry_run={})",
             safe_addr,
             self._dry_run,
         )
@@ -329,7 +329,7 @@ class ClobClientWrapper:
             )
             resp = self._client.post_order(order)
         except Exception as exc:  # noqa: BLE001
-            logger.error("Order placement failed: %s", exc)
+            logger.error("Order placement failed: {}", exc)
             return OrderResult(
                 order_id="",
                 status=f"failed: {exc!s}",
@@ -467,7 +467,7 @@ class ClobClientWrapper:
             # market price (worst-case limit for slippage protection).
             resp = self._client.post_order(signed, orderType=OrderType(order_type))
         except Exception as exc:
-            logger.error("Market order placement failed: %s", exc)
+            logger.error("Market order placement failed: {}", exc)
             return OrderResult(
                 order_id="",
                 status=f"failed: {exc!s}",

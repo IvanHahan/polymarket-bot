@@ -338,7 +338,7 @@ class PositionMonitorService(Service):
         elif not self._positions and self._ws_task is not None and not self._ws_task.done():
             await self._stop_ws_loop()
 
-        logger.info("PositionMonitor: refresh -> %d position(s)", len(self._positions))
+        logger.info("PositionMonitor: refresh -> {} position(s)", len(self._positions))
 
     @property
     def has_positions(self) -> bool:

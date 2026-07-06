@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import sys
 from typing import TYPE_CHECKING
 
 from weather_forecast.config import get_settings
@@ -92,7 +93,7 @@ async def amain() -> None:
     shutdown_event = asyncio.Event()
 
     def _on_signal(signum: int) -> None:
-        logger.info("Received %s — shutting down", signal.Signals(signum).name)
+        logger.info("Received {} — shutting down", signal.Signals(signum).name)
         shutdown_event.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -109,6 +110,37 @@ async def amain() -> None:
             logger.exception("Error during service shutdown")
 
 
+def configure_loguru(settings: Settings) -> None:
+    """Configure loguru sinks per settings.
+
+    Removes the default handler and adds one formatted per
+    ``settings.log_format`` (``"text"`` for colorised terminal output,
+    ``"json"`` for structured JSON lines).  Log level is read from
+    ``settings.log_level``.
+    """
+    logger.remove()
+    level = settings.log_level
+    if settings.log_format == "json":
+        logger.add(
+            sys.stderr,
+            format="{time} | {level} | {name}:{function}:{line} - {message}",
+            level=level,
+            serialize=True,
+        )
+    else:
+        logger.add(
+            sys.stderr,
+            format=(
+                "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | "
+                "<level>{level:<7}</level> | "
+                "<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - "
+                "<level>{message}</level>"
+            ),
+            level=level,
+            colorize=True,
+        )
+
+
 def main() -> None:
     """Run the bot as a standalone process.
 
@@ -119,4 +151,6 @@ def main() -> None:
     that ``amain`` awaits; on signal, ``amain`` enters its ``finally``
     block to stop all services.
     """
+    settings = get_settings()
+    configure_loguru(settings)
     asyncio.run(amain())

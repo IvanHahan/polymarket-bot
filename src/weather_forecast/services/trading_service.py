@@ -261,7 +261,7 @@ class TradingService(Service):
         try:
             req = OpenRequest(**payload)
         except Exception as exc:
-            logger.warning("TradingService: invalid open request: %s", exc)
+            logger.warning("TradingService: invalid open request: {}", exc)
             return
         await self._handle_open(req)
 
@@ -270,7 +270,7 @@ class TradingService(Service):
         try:
             req = CloseRequest(**payload)
         except Exception as exc:
-            logger.warning("TradingService: invalid close request: %s", exc)
+            logger.warning("TradingService: invalid close request: {}", exc)
             return
         await self._handle_close(req)
 
@@ -294,7 +294,7 @@ class TradingService(Service):
         """
         ratio_sum = sum(leg.ratio for leg in req.legs)
         if ratio_sum <= 0:
-            logger.info("TradingService: skip open run=%s (all ratios <= 0)", req.run_id[:8])
+            logger.info("TradingService: skip open run={} (all ratios <= 0)", req.run_id[:8])
             return
 
         conn = await get_async_connection()
@@ -393,11 +393,11 @@ class TradingService(Service):
                     legs=legs_data,
                 )
             except Exception:
-                logger.exception("TradingService: DB insert failed for open run=%s", req.run_id[:8])
+                logger.exception("TradingService: DB insert failed for open run={}", req.run_id[:8])
                 return
 
             logger.info(
-                "TradingService: opened position id=%d run=%s legs=%d",
+                "TradingService: opened position id={} run={} legs={}",
                 position.id,
                 req.run_id[:8],
                 len(legs_data),

@@ -132,7 +132,7 @@ class Job(ABC):
         try:
             result = await self.execute(context)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("Job %s failed", self.job_id)
+            logger.exception("Job {} failed", self.job_id)
             result = JobResult(success=False, error=str(exc))
         finally:
             self._mark_done(result)

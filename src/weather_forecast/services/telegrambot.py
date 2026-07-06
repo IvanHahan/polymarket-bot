@@ -118,7 +118,7 @@ class OperatorBotService(Service):
             try:
                 await bot.stop()
             except Exception:  # noqa: BLE001
-                logger.exception("Error stopping bot %s", self.service_id)
+                logger.exception("Error stopping bot {}", self.service_id)
         await super().stop()
 
 

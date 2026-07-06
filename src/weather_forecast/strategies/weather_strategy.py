@@ -201,7 +201,7 @@ class WeatherStrategy(Strategy):
             return []
 
         run_id = str(uuid.uuid4())
-        logger.info("[%s] Starting strategy run for %d city(s)", run_id, len(cities))
+        logger.info("[{}] Starting strategy run for {} city(s)", run_id, len(cities))
 
         clob_wrapper = ClobClientWrapper(cfg.clob)
         gamma_client = GammaClient(min_liquidity=cfg.min_liquidity)
@@ -221,7 +221,7 @@ class WeatherStrategy(Strategy):
                     results.append(result)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception(
-                        "[%s] Unhandled error in %s strategy",
+                        "[{}] Unhandled error in {} strategy",
                         run_id,
                         city_cfg.name,
                     )
@@ -236,7 +236,7 @@ class WeatherStrategy(Strategy):
 
         total_signals = sum(r.signals_found for r in results)
         logger.info(
-            "[%s] Strategy run complete: %d cities, %d signals",
+            "[{}] Strategy run complete: {} cities, {} signals",
             run_id,
             len(results),
             total_signals,
@@ -257,7 +257,7 @@ class WeatherStrategy(Strategy):
         clob_wrapper: ClobClientWrapper,
         gamma_client: GammaClient,
     ) -> CityResult:
-        logger.info("[%s] Processing %s", run_id, city_cfg.name)
+        logger.info("[{}] Processing {}", run_id, city_cfg.name)
 
         # -- Fetch + bias-correct --
         ensemble = await self._fetch_and_correct(city_key, city_cfg, run_id, http_client)
@@ -269,10 +269,10 @@ class WeatherStrategy(Strategy):
         # -- Discover markets --
         markets = await self._find_markets(city_cfg, run_id, gamma_client)
         if not markets:
-            logger.info("[%s] No markets found for %s", run_id, city_cfg.name)
+            logger.info("[{}] No markets found for {}", run_id, city_cfg.name)
             return CityResult(city=city_cfg.name, run_id=run_id)
 
-        logger.info("[%s] Found %d market(s) for %s", run_id, len(markets), city_cfg.name)
+        logger.info("[{}] Found {} market(s) for {}", run_id, len(markets), city_cfg.name)
 
         # -- Process each market (concurrently) --
         tasks = [
@@ -294,7 +294,7 @@ class WeatherStrategy(Strategy):
         run_id: str,
         http_client: httpx.AsyncClient,
     ) -> EnsembleForecast | None:
-        logger.info("[%s] Fetching forecasts for %s", run_id, city_cfg.name)
+        logger.info("[{}] Fetching forecasts for {}", run_id, city_cfg.name)
 
         cfg = self._config
         try:
@@ -307,7 +307,7 @@ class WeatherStrategy(Strategy):
                 days=2,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.error("[%s] Forecast fetch failed for %s: %s", run_id, city_cfg.name, exc)
+            logger.error("[{}] Forecast fetch failed for {}: {}", run_id, city_cfg.name, exc)
             return None
 
         bias_factors = load_bias_factors_for_city(city_cfg.name)
@@ -447,7 +447,7 @@ class WeatherStrategy(Strategy):
 
         yes_token_id = market.token_ids.get("Yes")
         if not yes_token_id:
-            logger.debug("[%s] No YES token for market %s", run_id, market.condition_id[:8])
+            logger.debug("[{}] No YES token for market {}", run_id, market.condition_id[:8])
             return False
         no_token_id = market.token_ids.get("No")
 
@@ -456,7 +456,7 @@ class WeatherStrategy(Strategy):
             yes_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, yes_token_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "[%s] Failed to get YES price for %s: %s",
+                "[{}] Failed to get YES price for {}: {}",
                 run_id,
                 market.condition_id[:8],
                 exc,
@@ -468,7 +468,7 @@ class WeatherStrategy(Strategy):
         # than a 100%-edge opportunity.
         if not (0.0 < yes_price < 1.0):
             logger.info(
-                "[%s] Skipping %s: degenerate YES midpoint %.4f",
+                "[{}] Skipping {}: degenerate YES midpoint {:.4f}",
                 run_id,
                 market.condition_id[:8],
                 yes_price,
@@ -479,7 +479,7 @@ class WeatherStrategy(Strategy):
         signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
         if signal is None:
             logger.debug(
-                "[%s] No edge for %s: forecast=%.4f yes=%.4f",
+                "[{}] No edge for {}: forecast={:.4f} yes={:.4f}",
                 run_id,
                 market.condition_id[:8],
                 forecast_prob,
@@ -499,7 +499,7 @@ class WeatherStrategy(Strategy):
             token_id = yes_token_id
         else:  # BUY_NO
             if not no_token_id:
-                logger.debug("[%s] No NO token for market %s", run_id, market.condition_id[:8])
+                logger.debug("[{}] No NO token for market {}", run_id, market.condition_id[:8])
                 return False
             try:
                 no_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, no_token_id)

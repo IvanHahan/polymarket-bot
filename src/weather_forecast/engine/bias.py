@@ -357,12 +357,12 @@ def recalculate_bias_for_city(
     Returns:
         List of computed (and stored) bias factors.
     """
-    logger.info("Recalculating bias for city=%s", city)
+    logger.info("Recalculating bias for city={}", city)
     factors = compute_bias_for_ensemble(station_data, forecasts)
     for factor in factors:
         store_bias_factor(factor)
         logger.info(
-            "Stored bias: city=%s model=%s bias=%.3f°C n=%d std=%.3f",
+            "Stored bias: city={} model={} bias={:.3f}°C n={} std={:.3f}",
             factor.city,
             factor.model_name,
             factor.bias,

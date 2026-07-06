@@ -16,11 +16,12 @@ operators who want to force a cycle outside the cron windows.
 from __future__ import annotations
 
 import asyncio
-import logging
 import sys
 
 # Allow import of ``weather_forecast`` when running from repo root.
 sys.path.insert(0, "src")
+
+from loguru import logger
 
 from weather_forecast.strategies import WeatherStrategy
 
@@ -33,10 +34,7 @@ def main() -> int:
         the process; the strategy is designed so one city's failure does not
         fail the run — see ``AGENTS.md`` -> "One-city failure").
     """
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    logger.info("Starting single pipeline run (run-once)")
     strategy = WeatherStrategy()
     asyncio.run(strategy.run_cities())
     return 0

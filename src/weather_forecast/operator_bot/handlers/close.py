@@ -87,7 +87,7 @@ async def on_close_position(
         text = format_close_result(result)
         await callback.message.edit_text(text)  # type: ignore[union-attr]
     except Exception:  # noqa: BLE001
-        logger.exception("on_close_position failed for id=%d", callback_data.id)
+        logger.exception("on_close_position failed for id={}", callback_data.id)
         await callback.answer("Operation failed: internal error", show_alert=True)
         return
     await callback.answer()
