@@ -26,7 +26,6 @@ def _mock_settings():
             min_edge=0.08,
             kelly_fraction=0.25,
             max_position_size=100.0,
-            max_daily_exposure=50.0,
         ),
     )
 
@@ -58,15 +57,9 @@ def patch_settings(monkeypatch):
         "weather_forecast.config.get_settings",
         lambda: mock,
     )
-    # Each module imports get_settings into its own namespace
-    monkeypatch.setattr(
-        "weather_forecast.engine.ensemble.get_settings",
-        lambda: mock,
-    )
-    monkeypatch.setattr(
-        "weather_forecast.engine.edge.get_settings",
-        lambda: mock,
-    )
+    # trader.sizing still imports get_settings into its own namespace;
+    # engine.ensemble and engine.edge are config-agnostic and take
+    # their config via parameters (see A1/A2 of the refactor plan).
     monkeypatch.setattr(
         "weather_forecast.trader.sizing.get_settings",
         lambda: mock,

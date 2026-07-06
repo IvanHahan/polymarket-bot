@@ -90,7 +90,7 @@ def format_positions(positions: list[Position]) -> str:
                 f"{idx}\\. {side_marker} *#{escape_md2(str(p.id))}* "
                 f"\\({escape_md2(leg.direction)}\\) "
                 f"\\| entry `{leg.entry_price:.4f}` {current} "
-                f"\\| size `{leg.size:g}`"
+                f"\\| cost `{leg.cost_usdc:g}`"
             )
             lines.append(f"   {escape_md2(condition)}")
     lines.append("")

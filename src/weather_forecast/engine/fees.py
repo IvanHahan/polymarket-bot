@@ -11,14 +11,94 @@ This module is the single source of truth for fee math. The CLOB SDK
 handles the on-protocol side; we model fees client-side so they show
 up in the PnL aggregate surfaced by the operator bot and recorded on
 each trade row.
+
+The fee schedule itself lives here (:class:`FeesConfig`) so this
+module is self-contained and does not import from
+:mod:`weather_forecast.config`. The aggregator re-imports
+:class:`FeesConfig` to assemble the ``Settings`` model.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pydantic import BaseModel, Field, field_validator
 
-if TYPE_CHECKING:
-    from weather_forecast.config import FeesConfig
+
+class FeesConfig(BaseModel):
+    """Per-market-category Polymarket taker fee rates.
+
+    Polymarket charges a taker fee on matched orders using the formula
+    ``fee = C * feeRate * p * (1 - p)`` where ``C`` is share count and
+    ``p`` is the share price. Makers pay nothing. The fee is applied
+    at match time by the CLOB; we model it on the client side for PnL
+    tracking. Categories follow the Polymarket fee schedule as of
+    2026-Q3 (https://docs.polymarket.com/trading/fees):
+
+    ============ =====================
+    Category     Taker fee rate
+    ============ =====================
+    crypto       0.07
+    sports       0.03
+    finance      0.04
+    politics     0.04
+    economics    0.05
+    culture      0.05
+    weather      0.05
+    other        0.05
+    mentions     0.04
+    tech         0.04
+    geopolitics  0.0
+    ============ =====================
+
+    Attributes:
+        by_category: Mapping from category key to fee rate. Categories
+            not present here use :attr:`default`.
+        default: Fallback fee rate when a market's category is not in
+            :attr:`by_category` (e.g. a new category not yet listed in
+            Polymarket's schedule, or a market whose category we have
+            not cached).
+        conservative_taker: If ``True`` (default), every order's
+            filled size is treated as a taker fill for fee purposes.
+            The real CLOB only charges fees on taker matches — a
+            resting limit order that matches later as a maker is free
+            — but the bot does not know at placement time which side
+            it will be. The conservative model overstates fees on
+            orders that ultimately rest on the book; it understates
+            them only if the operator is paying FOK / IOC fees that
+            they should not be.
+        apply_to_realized_pnl: If ``True`` (default), accumulated fees
+            are subtracted from realized PnL. When ``False``, fees are
+            still tracked and displayed but do not move the PnL
+            totals (useful for comparing gross vs net PnL in the
+            statistics view).
+    """
+
+    by_category: dict[str, float] = Field(
+        default_factory=lambda: {
+            "crypto": 0.07,
+            "sports": 0.03,
+            "finance": 0.04,
+            "politics": 0.04,
+            "economics": 0.05,
+            "culture": 0.05,
+            "weather": 0.05,
+            "other": 0.05,
+            "mentions": 0.04,
+            "tech": 0.04,
+            "geopolitics": 0.0,
+        }
+    )
+    default: float = Field(ge=0.0, le=1.0, default=0.05)
+    conservative_taker: bool = True
+    apply_to_realized_pnl: bool = True
+
+    @field_validator("by_category", mode="after")
+    @classmethod
+    def _validate_rates(cls, v: dict[str, float]) -> dict[str, float]:
+        """Reject negative or out-of-range fee rates on the category map."""
+        for cat, rate in v.items():
+            if not (0.0 <= rate <= 1.0):
+                raise ValueError(f"Fee rate for category {cat!r} must be in [0.0, 1.0], got {rate}")
+        return v
 
 
 def compute_taker_fee(size: float, price: float, fee_rate: float) -> float:
@@ -72,6 +152,7 @@ def resolve_fee_rate(category: str | None, fees_config: FeesConfig) -> float:
 
 
 __all__ = [
+    "FeesConfig",
     "compute_taker_fee",
     "resolve_fee_rate",
 ]

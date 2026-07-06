@@ -21,7 +21,7 @@ def _settings(
     stop_loss_delta: float = 0.20,
 ) -> SimpleNamespace:
     """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
-    from weather_forecast.config import FeesConfig
+    from weather_forecast.engine.fees import FeesConfig
     from weather_forecast.services.operator_bot_config import OperatorBotConfig
 
     return SimpleNamespace(
@@ -35,10 +35,14 @@ def _settings(
             stop_loss_delta=stop_loss_delta,
         ),
         fees=FeesConfig(),
-        operator_bot_config=OperatorBotConfig(
+        operator_bot=OperatorBotConfig(
             telegram_bot_token="test-token",
             telegram_chat_id=111,
             price_target_delta=price_target_delta,
+        ),
+        position_monitor=SimpleNamespace(
+            price_target_delta=price_target_delta,
+            stop_loss_delta=stop_loss_delta,
         ),
     )
 

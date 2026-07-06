@@ -39,6 +39,7 @@ def mock_settings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
         models=SimpleNamespace(weights={"ecmwf": 0.5, "gfs": 0.5}),
         schedule=SimpleNamespace(frequency_hours=6, pipeline_delay_minutes=15),
+        ensemble=SimpleNamespace(max_std=2.0, min_std=1.0),
         dry_run=True,
         polymarket_private_key="0x" + "ab" * 32,
         polygon_rpc_url="https://polygon-rpc.com",
@@ -476,11 +477,15 @@ class TestEvaluateMarket:
         args = bus.emit.call_args[0]
         assert args[0] == "position_open_request"
         payload = args[1]
-        assert payload["kelly_fraction"] == 0.10
-        assert payload["side"] == "BUY_YES"
-        assert payload["forecast_prob"] == 0.70
-        assert payload["market_price"] == 0.20
-        assert payload["price"] == pytest.approx(0.21)
+        assert payload["run_id"] == "r1"
+        legs = payload["legs"]
+        assert len(legs) == 1
+        leg = legs[0]
+        assert leg["side"] == "BUY_YES"
+        assert leg["ratio"] == 0.10
+        assert leg["price"] == pytest.approx(0.21)
+        assert leg["forecast_prob"] == pytest.approx(0.70)
+        assert leg["market_price"] == pytest.approx(0.20)
 
     @pytest.mark.asyncio
     async def test_emits_buy_no_signal(
@@ -533,8 +538,13 @@ class TestEvaluateMarket:
             )
         assert result is True
         payload = bus.emit.call_args[0][1]
-        assert payload["side"] == "BUY_NO"
-        assert payload["price"] == pytest.approx(0.79)
+        legs = payload["legs"]
+        assert len(legs) == 1
+        leg = legs[0]
+        assert leg["side"] == "BUY_NO"
+        # BUY_NO trades the NO token; target price = NO mid + 0.01.
+        assert leg["price"] == pytest.approx(0.81)
+        assert leg["ratio"] == 0.15
 
     @pytest.mark.asyncio
     async def test_zero_kelly_does_not_emit(

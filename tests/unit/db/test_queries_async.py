@@ -98,7 +98,8 @@ class TestInsertPositionLegAsync:
                 "direction": "YES",
                 "entry_price": 0.50,
                 "current_price": 0.55,
-                "size": 100.0,
+                "cost_usdc": 100.0,
+                "shares": 200.0,
                 "fee_rate": 0.05,
                 "fees_paid": 1.25,
                 "order_id": "order-1",
@@ -129,7 +130,8 @@ class TestGetOpenPositionsWithLegs:
                 "direction": "YES",
                 "entry_price": 0.50,
                 "current_price": 0.55,
-                "size": 1.0,
+                "cost_usdc": 1.0,
+                "shares": 2.0,
                 "order_id": "order-1",
             },
         )
@@ -157,7 +159,8 @@ class TestGetClosedPositionsWithLegs:
                 "direction": "YES",
                 "entry_price": 0.50,
                 "exit_price": 0.55,
-                "size": 1.0,
+                "cost_usdc": 1.0,
+                "shares": 2.0,
                 "status": "closed",
                 "order_id": "order-1",
             },
@@ -172,12 +175,6 @@ class TestCountOpenPositionsAsync:
         assert await queries_async.count_open_positions_async(conn) == 0
 
 
-class TestGetOpenPositionForMarketAsync:
-    async def test_no_match(self, conn: Any) -> None:
-        result = await queries_async.get_open_position_for_market_async(conn, "c1", "tok1")
-        assert result is None
-
-
 class TestCloseLegAsync:
     async def test_marks_leg_closed(self, conn: Any) -> None:
         pos_id = await queries_async.insert_position_async(conn, {"run_id": "r1"})
@@ -189,7 +186,8 @@ class TestCloseLegAsync:
                 "token_id": "tok1",
                 "direction": "YES",
                 "entry_price": 0.50,
-                "size": 1.0,
+                "cost_usdc": 1.0,
+                "shares": 2.0,
                 "order_id": "order-1",
             },
         )
@@ -213,7 +211,8 @@ class TestMaybeClosePositionAsync:
                 "token_id": "tok1",
                 "direction": "YES",
                 "entry_price": 0.50,
-                "size": 1.0,
+                "cost_usdc": 1.0,
+                "shares": 2.0,
                 "order_id": "order-1",
             },
         )
@@ -234,7 +233,8 @@ class TestUpdateLegCurrentPrice:
                 "token_id": "tok1",
                 "direction": "YES",
                 "entry_price": 0.50,
-                "size": 1.0,
+                "cost_usdc": 1.0,
+                "shares": 2.0,
                 "order_id": "order-1",
             },
         )

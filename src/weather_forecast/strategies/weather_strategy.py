@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from weather_forecast.config import get_cities, get_settings
+from weather_forecast.cities import get_cities
+from weather_forecast.config import get_settings
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
 from weather_forecast.engine.edge import SignalDirection, detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
@@ -34,7 +35,8 @@ from weather_forecast.trader.clob import ClobClientWrapper
 from weather_forecast.trader.sizing import compute_kelly_fraction
 
 if TYPE_CHECKING:
-    from weather_forecast.config import CityConfig, Settings
+    from weather_forecast.cities import CityConfig
+    from weather_forecast.config import Settings
     from weather_forecast.models.market import Market
 
 logger = logging.getLogger(__name__)
@@ -364,7 +366,9 @@ class WeatherStrategy(Strategy):
             return False
 
         try:
-            ensemble_result = compute_ensemble(ensemble, target_date=target_date)
+            ensemble_result = compute_ensemble(
+                ensemble, target_date=target_date, settings=settings,
+            )
         except ValueError as exc:
             logger.warning(
                 "[%s] Ensemble computation failed for %s: %s",
@@ -383,7 +387,7 @@ class WeatherStrategy(Strategy):
             )
             return False
 
-        distribution = fit_normal(ensemble_result)
+        distribution = fit_normal(ensemble_result, min_std=settings.ensemble.min_std)
 
         bucket_low = market.bucket_temp - 1.0
         bucket_high = market.bucket_temp + 1.0
@@ -418,88 +422,128 @@ class WeatherStrategy(Strategy):
             return False
         no_token_id = market.token_ids.get("No")
 
+        # ---- Fetch the YES midpoint (the reference price for edge detection) ----
         try:
-            market_price = await asyncio.to_thread(
+            yes_price = await asyncio.to_thread(
                 clob_wrapper.get_midpoint_price, yes_token_id
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "[%s] Failed to get market price for %s: %s",
+                "[%s] Failed to get YES price for %s: %s",
                 run_id,
                 market.condition_id[:8],
                 exc,
             )
             return False
 
-        # ---- Edge detection ----
-        signal = detect_edge(forecast_prob, market_price, settings.trading.min_edge)
+        # A degenerate midpoint (0.0 or >=1.0) means the book is one-sided or
+        # empty — there is no tradeable price. Treat it as "no price" rather
+        # than a 100%-edge opportunity.
+        if not (0.0 < yes_price < 1.0):
+            logger.info(
+                "[%s] Skipping %s: degenerate YES midpoint %.4f",
+                run_id,
+                market.condition_id[:8],
+                yes_price,
+            )
+            return False
+
+        # ---- Edge detection (forecast vs the YES price) ----
+        signal = detect_edge(forecast_prob, yes_price, settings.trading.min_edge)
         if signal is None:
             logger.debug(
-                "[%s] No edge for %s: forecast=%.4f market=%.4f",
+                "[%s] No edge for %s: forecast=%.4f yes=%.4f",
                 run_id,
                 market.condition_id[:8],
                 forecast_prob,
-                market_price,
+                yes_price,
             )
             return False
 
-        # ---- Kelly computation (side-aware) ----
-        if signal == SignalDirection.BUY_YES:
-            f_kelly = compute_kelly_fraction(
-                forecast_prob,
-                market_price,
-                fraction=settings.trading.kelly_fraction,
-            )
-        else:  # BUY_NO
-            f_kelly = compute_kelly_fraction(
-                1.0 - forecast_prob,
-                1.0 - market_price,
-                fraction=settings.trading.kelly_fraction,
-            )
-        if f_kelly <= 0:
-            logger.debug(
-                "[%s] Kelly <= 0 for %s: forecast=%.4f market=%.4f",
-                run_id,
-                market.condition_id[:8],
-                forecast_prob,
-                market_price,
-            )
-            return False
-
+        # ---- Resolve the side-relevant price, probability, and target token ----
+        # BUY_YES trades the YES token; BUY_NO trades the NO token. The order
+        # price, the recorded entry price, and Kelly must all be computed
+        # against the *side being traded*, not the YES price.
         side = signal.value
         if side == "BUY_YES":
-            target_price = min(market_price + 0.01, 0.99)
+            side_price = yes_price
+            side_prob = forecast_prob
+            target_price = min(yes_price + 0.01, 0.99)
             token_id = yes_token_id
-        else:
+        else:  # BUY_NO
             if not no_token_id:
                 logger.debug(
                     "[%s] No NO token for market %s", run_id, market.condition_id[:8]
                 )
                 return False
-            target_price = max(market_price - 0.01, 0.01)
+            try:
+                no_price = await asyncio.to_thread(
+                    clob_wrapper.get_midpoint_price, no_token_id
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[%s] Failed to get NO price for %s: %s",
+                    run_id,
+                    market.condition_id[:8],
+                    exc,
+                )
+                return False
+            if not (0.0 < no_price < 1.0):
+                logger.info(
+                    "[%s] Skipping %s: degenerate NO midpoint %.4f",
+                    run_id,
+                    market.condition_id[:8],
+                    no_price,
+                )
+                return False
+            side_price = no_price
+            side_prob = 1.0 - forecast_prob
+            # Buy NO eagerly: pay a cent above the NO midpoint.
+            target_price = min(no_price + 0.01, 0.99)
             token_id = no_token_id
+
+        # ---- Kelly computation (side-aware: side_prob vs side_price) ----
+        f_kelly = compute_kelly_fraction(
+            side_prob,
+            side_price,
+            fraction=settings.trading.kelly_fraction,
+        )
+        if f_kelly <= 0:
+            logger.debug(
+                "[%s] Kelly <= 0 for %s: prob=%.4f price=%.4f",
+                run_id,
+                market.condition_id[:8],
+                side_prob,
+                side_price,
+            )
+            return False
 
         # ---- Emit signal ----
         get_bus().emit(
             "position_open_request",
             {
                 "run_id": run_id,
-                "condition_id": market.condition_id,
-                "token_id": token_id,
-                "side": side,
-                "price": target_price,
-                "forecast_prob": forecast_prob,
-                "market_price": market_price,
-                "kelly_fraction": f_kelly,
+                "legs": [
+                    {
+                        "condition_id": market.condition_id,
+                        "token_id": token_id,
+                        "side": side,
+                        "price": target_price,
+                        "ratio": f_kelly,
+                        "forecast_prob": side_prob,
+                        "market_price": side_price,
+                    }
+                ],
+                "category": None,
             },
         )
         logger.info(
-            "[%s] Signal emitted for %s: %s forecast=%.4f market=%.4f kelly=%.4f",
+            "[%s] Signal emitted for %s: %s prob=%.4f price=%.4f kelly=%.4f",
             run_id,
             market.condition_id[:8],
             signal,
-            forecast_prob,
-            market_price,
+            side_prob,
+            side_price,
             f_kelly,
         )
         return True
@@ -510,13 +554,12 @@ class WeatherStrategy(Strategy):
 
         Polymarket weather markets typically resolve the day after the
         weather event.  The forecast target date is therefore
-        ``expiration_date - 1 day``.  Falls back to the first forecast
-        date if the resolved date is not present in any model.
+        ``expiration_date - 1 day``. Returns ``None`` when the resolved
+        date is not present in any model forecast — skipping the market
+        rather than silently evaluating the wrong day.
         """
         market_event_date = (market.expiration_date.date() - timedelta(days=1)).isoformat()
         for fc in ensemble.model_forecasts.values():
             if market_event_date in fc.dates:
                 return market_event_date
-        # Fallback: first date from first model
-        first_fc = next(iter(ensemble.model_forecasts.values()))
-        return first_fc.dates[0] if first_fc.dates else None
+        return None

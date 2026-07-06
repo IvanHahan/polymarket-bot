@@ -61,7 +61,6 @@ from weather_forecast.db import async_connection, queries_async
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import get_bus
 from weather_forecast.models.position import Position, PositionLeg
-from weather_forecast.operator.service import _row_to_position
 from weather_forecast.services.service import Service, ServiceStatus
 
 logger = logging.getLogger(__name__)
@@ -157,13 +156,14 @@ class ExitSignal:
 def _leg_gross_pnl(leg: PositionLeg, current_price: float) -> float:
     """Compute the gross (pre-fee) mark-to-market P&L for a leg.
 
-    Positive when the price has moved in our favour; negative when
-    against us. ``YES``: profit when current > entry. ``NO``: profit
-    when current < entry.
+    Money-only: no persisted token count. For a YES leg, profit when
+    the price rises; for a NO leg, profit when it falls.
     """
+    if leg.entry_price <= 0:
+        return 0.0
     if leg.direction == "YES":
-        return (current_price - leg.entry_price) * leg.size
-    return (leg.entry_price - current_price) * leg.size
+        return leg.cost_usdc * (current_price / leg.entry_price - 1.0)
+    return leg.cost_usdc * (1.0 - current_price / leg.entry_price)
 
 
 def _position_estimated_net_pnl(position: Position) -> float | None:
@@ -186,18 +186,19 @@ def _position_estimated_net_pnl(position: Position) -> float | None:
             price = leg.exit_price
         else:
             price = leg.current_price
-        if price is None:
+        if price is None or leg.entry_price <= 0:
             return None
         if leg.direction == "YES":
-            gross = (price - leg.entry_price) * leg.size
+            gross = leg.cost_usdc * (price / leg.entry_price - 1.0)
         else:
-            gross = (leg.entry_price - price) * leg.size
+            gross = leg.cost_usdc * (1.0 - price / leg.entry_price)
         # Leg's net contribution: gross minus its cumulative fees_paid
         # (which is open-fee for open legs, open+close for closed).
         total += gross - leg.fees_paid
-        # Add the estimated close fee for still-open legs
+        # Subtract the estimated close fee for still-open legs. The fee
+        # formula is share-based; the share count is on the leg.
         if leg.status == "open" and leg.fee_rate is not None:
-            total -= compute_taker_fee(leg.size, price, leg.fee_rate)
+            total -= compute_taker_fee(leg.shares, price, leg.fee_rate)
     return total
 
 
@@ -324,7 +325,7 @@ class PositionMonitorService(Service):
 
         new_positions: dict[int, Position] = {}
         for row in rows:
-            pos = _row_to_position(row["position"], row["legs"])
+            pos = Position.from_db_rows(row["position"], row["legs"])
             # Subscribe any newly-added condition on an active connection.
             if pos.id not in self._positions and self._ws is not None:
                 for leg in pos.legs:
@@ -509,15 +510,14 @@ class PositionMonitorService(Service):
         return None, None
 
     def _on_exit(self, signal: ExitSignal) -> None:
-        """Emit ``position_exit`` on the bus for the ``TradingService``."""
+        """Emit ``position_close`` on the bus for the ``TradingService``.
+
+        The close handler closes every open leg of the position at the
+        current midpoint, so only the ``position_id`` is needed.
+        """
         self._bus.emit(
-            "position_exit",
-            {
-                "position_id": signal.position_id,
-                "leg_id": signal.leg_id,
-                "token_id": signal.token_id,
-                "exit_price": signal.current_price,
-            },
+            "position_close",
+            {"position_id": signal.position_id},
         )
 
 

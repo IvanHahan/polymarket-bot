@@ -212,32 +212,27 @@ async def get_leg_with_position_async(
     return {"leg": leg, "position": position}
 
 
-async def get_open_position_for_market_async(
+async def has_open_leg_for_token_async(
     conn: AsyncConnection,
     condition_id: str,
     token_id: str,
-) -> dict[str, Any] | None:
-    """Return the first open leg for a (condition, token) pair, or None.
+) -> bool:
+    """True if an open leg already exists for the (condition, token) pair.
 
-    Used for idempotency checks before opening a new position — if an
-    open leg already exists for this market+token, the open request
-    is skipped.
+    Boolean existence check used by the trading service's idempotency
+    guard on the open path.
     """
     cursor = await _execute_async(
         conn,
         """
-        SELECT id, position_id FROM position_legs
+        SELECT 1 FROM position_legs
         WHERE condition_id = ? AND token_id = ? AND status = 'open'
         LIMIT 1
         """,
         (condition_id, token_id),
     )
     row = await cursor.fetchone()
-    if row is None:
-        return None
-    if isinstance(row, dict):
-        return row
-    return dict(row)
+    return row is not None
 
 
 async def update_leg_current_price(
@@ -399,7 +394,7 @@ async def insert_position_leg_async(
             """
             INSERT INTO position_legs
                 (position_id, condition_id, token_id, direction,
-                 entry_price, current_price, size, status, opened_at,
+                 entry_price, current_price, cost_usdc, shares, status, opened_at,
                  fee_rate, fees_paid, order_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
@@ -411,7 +406,8 @@ async def insert_position_leg_async(
                 leg["direction"],
                 leg["entry_price"],
                 current_price,
-                leg["size"],
+                leg["cost_usdc"],
+                leg["shares"],
                 leg.get("status", "open"),
                 opened_at,
                 fee_rate,
@@ -425,9 +421,9 @@ async def insert_position_leg_async(
             """
             INSERT INTO position_legs
                 (position_id, condition_id, token_id, direction,
-                 entry_price, current_price, size, status,
+                 entry_price, current_price, cost_usdc, shares, status,
                  fee_rate, fees_paid, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
             (
@@ -437,7 +433,8 @@ async def insert_position_leg_async(
                 leg["direction"],
                 leg["entry_price"],
                 current_price,
-                leg["size"],
+                leg["cost_usdc"],
+                leg["shares"],
                 leg.get("status", "open"),
                 fee_rate,
                 fees_paid,
@@ -454,9 +451,9 @@ __all__ = [
     "count_open_positions_async",
     "get_closed_positions_with_legs",
     "get_leg_with_position_async",
-    "get_open_position_for_market_async",
     "get_open_positions_with_legs",
     "get_position_with_legs_async",
+    "has_open_leg_for_token_async",
     "insert_position_async",
     "insert_position_leg_async",
     "maybe_close_position_async",

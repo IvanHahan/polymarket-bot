@@ -49,22 +49,28 @@ class BucketProbabilities:
         )
 
 
-def fit_normal(ensemble_result: EnsembleResult) -> stats.rv_continuous:
+def fit_normal(ensemble_result: EnsembleResult, min_std: float = 1.0) -> stats.rv_continuous:
     """Fit a normal distribution to ensemble statistics.
 
-    Uses the ensemble mean as the distribution mean and the ensemble
-    standard deviation as the scale. If std is zero (single model or
-    perfect agreement), falls back to a small default std of 1.0 to
-    avoid a degenerate distribution.
+    Uses the ensemble mean as the distribution mean. The scale (sigma) is
+    the ensemble standard deviation, but never smaller than ``min_std`` —
+    a zero or tiny model-disagreement std (single surviving model, or
+    near-perfect agreement) must not collapse into a degenerate spike,
+    which would assign extreme probabilities to a single 1°C bucket and
+    manufacture phantom edges. The default floor of 1.0 °C reflects
+    typical next-day forecast error.
 
     Args:
         ensemble_result: The computed ensemble result.
+        min_std: Minimum sigma floor (°C). Defaults to 1.0.
 
     Returns:
         A frozen scipy.stats.norm distribution.
     """
     mu = ensemble_result.mean
-    sigma = ensemble_result.std if ensemble_result.std > 0 else 1.0
+    sigma = ensemble_result.std
+    if sigma < min_std:
+        sigma = min_std
     return stats.norm(loc=mu, scale=sigma)
 
 

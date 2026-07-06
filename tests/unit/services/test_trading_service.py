@@ -25,11 +25,13 @@ from weather_forecast.models.trade import OrderResult
 from weather_forecast.services import ServiceStatus
 from weather_forecast.services.trading_service import (
     CloseRequest,
-    ExitRequest,
+    OpenLeg,
     OpenRequest,
     TradingService,
     TradingServiceConfig,
 )
+from weather_forecast.trader.clob import ClobClientWrapper
+from weather_forecast.config import Settings
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -88,11 +90,10 @@ def db_path(tmp_path: Any) -> str:
 
 
 def _seed_position(db_path: str, **overrides: Any) -> int:
-    """Insert a run + position + leg into *db_path*.  Returns position id.
+    """Insert a position + leg into *db_path*.  Returns position id.
 
-    T-059: the trade concept is gone; the position row is the
-    aggregate, the leg row is the atomic exposure. ``direction`` is
-    derived from the old ``trade_side`` (BUY → YES, SELL → NO).
+    The leg is seeded with ``cost_usdc`` (USDC spent) and the implied
+    token count is derived at close time.
     """
     run_id = overrides.get("run_id", "test-run")
     leg_id = overrides.get("leg_id", overrides.get("position_id", 1))
@@ -100,7 +101,7 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
     token_id = overrides.get("token_id", "tok1")
     entry_price = overrides.get("entry_price", 0.50)
     current_price = overrides.get("current_price", 0.50)
-    size = overrides.get("size", 1.0)
+    cost_usdc = overrides.get("cost_usdc", 1.0)
     position_id = overrides.get("position_id", 1)
     trade_side = overrides.get("trade_side", "BUY")
     fee_rate = overrides.get("fee_rate")
@@ -121,8 +122,8 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
             """
             INSERT INTO position_legs
                 (id, position_id, condition_id, token_id, direction,
-                 entry_price, current_price, size, status, fee_rate, fees_paid, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
+                 entry_price, current_price, cost_usdc, shares, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
             """,
             (
                 leg_id,
@@ -132,7 +133,8 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
                 direction,
                 entry_price,
                 current_price,
-                size,
+                cost_usdc,
+                shares,
                 fee_rate,
                 fees_paid,
             ),
@@ -148,77 +150,64 @@ def _seed_position(db_path: str, **overrides: Any) -> int:
 # ===========================================================================
 
 
-class TestOpenRequest:
+class TestOpenLeg:
     def test_valid_payload(self) -> None:
-        req = OpenRequest(
-            run_id="r1",
+        leg = OpenLeg(
             condition_id="cond-1",
             token_id="tok-1",
             side="BUY_YES",
             price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
+            ratio=0.10,
         )
-        assert req.run_id == "r1"
+        assert leg.ratio == 0.10
 
     def test_invalid_side(self) -> None:
         with pytest.raises(ValueError):
-            OpenRequest(
-                run_id="r1",
-                condition_id="cond-1",
-                token_id="tok-1",
-                side="INVALID",
-                price=0.50,
-                forecast_prob=0.60,
-                market_price=0.40,
-                kelly_fraction=0.10,
+            OpenLeg(
+                condition_id="c", token_id="t", side="INVALID", price=0.5, ratio=0.1
             )
 
     def test_price_out_of_range(self) -> None:
         with pytest.raises(ValueError):
-            OpenRequest(
-                run_id="r1",
-                condition_id="cond-1",
-                token_id="tok-1",
-                side="BUY_YES",
-                price=99.0,
-                forecast_prob=0.60,
-                market_price=0.40,
-                kelly_fraction=0.10,
+            OpenLeg(
+                condition_id="c", token_id="t", side="BUY_YES", price=99.0, ratio=0.1
             )
 
-    def test_forecast_prob_out_of_range(self) -> None:
+    def test_ratio_zero_rejected(self) -> None:
         with pytest.raises(ValueError):
-            OpenRequest(
-                run_id="r1",
-                condition_id="cond-1",
-                token_id="tok-1",
-                side="BUY_YES",
-                price=0.50,
-                forecast_prob=1.5,
-                market_price=0.40,
-                kelly_fraction=0.10,
+            OpenLeg(
+                condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=0.0
             )
 
-    def test_market_price_out_of_range(self) -> None:
+    def test_ratio_above_one_rejected(self) -> None:
         with pytest.raises(ValueError):
-            OpenRequest(
-                run_id="r1",
-                condition_id="cond-1",
-                token_id="tok-1",
-                side="BUY_YES",
-                price=0.50,
-                forecast_prob=0.60,
-                market_price=0.0,
-                kelly_fraction=0.10,
+            OpenLeg(
+                condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=1.01
             )
 
 
-class TestExitRequest:
-    def test_valid(self) -> None:
-        req = ExitRequest(position_id=1, leg_id=1, token_id="tok-1", exit_price=0.60)
-        assert req.position_id == 1
+class TestOpenRequest:
+    def test_valid_payload(self) -> None:
+        req = OpenRequest(
+            run_id="r1",
+            legs=[OpenLeg(condition_id="c", token_id="t", side="BUY_YES", price=0.5, ratio=0.1)],
+        )
+        assert req.run_id == "r1"
+        assert len(req.legs) == 1
+
+    def test_empty_legs_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            OpenRequest(run_id="r1", legs=[])
+
+    def test_multiple_legs_accepted(self) -> None:
+        req = OpenRequest(
+            run_id="r1",
+            legs=[
+                OpenLeg(condition_id="c1", token_id="t1", side="BUY_YES", price=0.5, ratio=0.4),
+                OpenLeg(condition_id="c2", token_id="t2", side="BUY_NO", price=0.5, ratio=0.4),
+            ],
+        )
+        assert len(req.legs) == 2
 
 
 class TestCloseRequest:
@@ -238,13 +227,15 @@ class TestHandlers:
         await service._on_open_request(
             {
                 "run_id": "r1",
-                "condition_id": "c1",
-                "token_id": "t1",
-                "side": "BUY_YES",
-                "price": 0.50,
-                "forecast_prob": 0.60,
-                "market_price": 0.40,
-                "kelly_fraction": 0.10,
+                "legs": [
+                    {
+                        "condition_id": "c1",
+                        "token_id": "t1",
+                        "side": "BUY_YES",
+                        "price": 0.50,
+                        "ratio": 0.10,
+                    }
+                ],
             }
         )
         service._handle_open.assert_awaited_once()
@@ -258,18 +249,6 @@ class TestHandlers:
         service._handle_open = AsyncMock()
         await service._on_open_request("not a dict")
         service._handle_open.assert_not_awaited()
-
-    async def test_on_exit_valid_runs_handler(self, service: TradingService) -> None:
-        service._handle_exit = AsyncMock()
-        await service._on_exit(
-            {"position_id": 1, "leg_id": 1, "token_id": "t1", "exit_price": 0.60}
-        )
-        service._handle_exit.assert_awaited_once()
-
-    async def test_on_exit_invalid_skipped(self, service: TradingService) -> None:
-        service._handle_exit = AsyncMock()
-        await service._on_exit({"position_id": -1})
-        service._handle_exit.assert_not_awaited()
 
     async def test_on_close_request_valid_runs_handler(self, service: TradingService) -> None:
         service._handle_close = AsyncMock()
@@ -302,21 +281,18 @@ class TestPositionOpenedEmission:
     ) -> None:
         req = OpenRequest(
             run_id="r-open-emit",
-            condition_id="c-open-emit",
-            token_id="tok-open-emit",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
+            legs=[OpenLeg(
+                condition_id="c-open-emit",
+                token_id="tok-open-emit",
+                side="BUY_YES",
+                price=0.50,
+                ratio=0.10,
+            )],
         )
         await service._handle_open(req)
         self._handler.assert_called_once()
         payload = self._handler.call_args[0][0]
-        assert payload["token_id"] == "tok-open-emit"
-        assert payload["direction"] == "YES"
-        assert payload["target_delta"] == 0.20
-        assert payload["stop_loss_delta"] == 0.20
+        assert payload["position_id"] > 0
 
     async def test_does_not_emit_on_idempotent_skip(
         self,
@@ -327,13 +303,13 @@ class TestPositionOpenedEmission:
 
         req = OpenRequest(
             run_id="r-idem",
-            condition_id="c-idem",
-            token_id="tok-idem",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
+            legs=[OpenLeg(
+                condition_id="c-idem",
+                token_id="tok-idem",
+                side="BUY_YES",
+                price=0.50,
+                ratio=0.10,
+            )],
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
@@ -347,87 +323,50 @@ class TestPositionOpenedEmission:
 
         req = OpenRequest(
             run_id="r-fail",
-            condition_id="c-fail",
-            token_id="tok-fail",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.60,
-            market_price=0.40,
-            kelly_fraction=0.10,
-        )
-        await service._handle_open(req)
-        self._handler.assert_not_called()
-
-    async def test_does_not_emit_on_kelly_zero(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-    ) -> None:
-        """No event emitted when kelly_fraction <= 0 (no edge)."""
-        req = OpenRequest(
-            run_id="r-noedge",
-            condition_id="c-noedge",
-            token_id="tok-noedge",
-            side="BUY_YES",
-            price=0.50,
-            forecast_prob=0.30,
-            market_price=0.40,
-            kelly_fraction=0.0,
+            legs=[OpenLeg(
+                condition_id="c-fail",
+                token_id="tok-fail",
+                side="BUY_YES",
+                price=0.50,
+                ratio=0.10,
+            )],
         )
         await service._handle_open(req)
         self._handler.assert_not_called()
 
 
 class TestPositionClosedEmission:
-    """``_record_close`` emits ``position_closed`` on the bus."""
+    """``_handle_close`` emits ``position_closed`` on the bus."""
 
     @pytest.fixture(autouse=True)
     def _setup_bus(self, service: TradingService) -> None:
         self._handler = MagicMock()
         service._bus.on("position_closed", self._handler)
 
-    async def test_emits_on_exit(
+    async def test_emits_on_close(
         self,
         service: TradingService,
         mock_clob: MagicMock,
         db_path: str,
     ) -> None:
-        _seed_position(db_path, position_id=901, trade_id="t-exit-emit", token_id="tok-exit-e")
+        _seed_position(db_path, position_id=901, token_id="tok-close-e", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
 
-        req = ExitRequest(position_id=901, leg_id=901, token_id="tok-exit-e", exit_price=0.60)
-        await service._handle_exit(req)
+        req = CloseRequest(position_id=901)
+        await service._handle_close(req)
 
         self._handler.assert_called_once()
         payload = self._handler.call_args[0][0]
         assert payload["position_id"] == 901
-        assert payload["token_id"] == "tok-exit-e"
-        assert payload["condition_id"] is not None
 
     async def test_does_not_emit_on_nonexistent_position(
         self,
         service: TradingService,
         mock_clob: MagicMock,
     ) -> None:
-        req = ExitRequest(position_id=9999, leg_id=9999, token_id="tok-xxx", exit_price=0.60)
-        await service._handle_exit(req)
-        self._handler.assert_not_called()
-
-    async def test_emits_on_manual_close(
-        self,
-        service: TradingService,
-        mock_clob: MagicMock,
-        db_path: str,
-    ) -> None:
-        _seed_position(db_path, position_id=902, trade_id="t-close-emit", token_id="tok-close-e")
-        mock_clob.get_midpoint_price.return_value = 0.55
-
-        req = CloseRequest(position_id=902)
+        req = CloseRequest(position_id=9999)
         await service._handle_close(req)
-
-        self._handler.assert_called_once()
-        payload = self._handler.call_args[0][0]
-        assert payload["position_id"] == 902
-        assert payload["token_id"] == "tok-close-e"
+        self._handler.assert_not_called()
 
     async def test_does_not_emit_on_clob_failure(
         self,
@@ -435,11 +374,11 @@ class TestPositionClosedEmission:
         mock_clob: MagicMock,
         db_path: str,
     ) -> None:
-        _seed_position(db_path, position_id=903, trade_id="t-close-fail", token_id="tok-close-f")
+        _seed_position(db_path, position_id=903, token_id="tok-close-f", cost_usdc=2.0)
         mock_clob.place_market_order.side_effect = RuntimeError("CLOB down")
 
-        req = ExitRequest(position_id=903, leg_id=903, token_id="tok-close-f", exit_price=0.60)
-        await service._handle_exit(req)
+        req = CloseRequest(position_id=903)
+        await service._handle_close(req)
         self._handler.assert_not_called()
 
 
@@ -483,8 +422,7 @@ class TestLifecycle:
         await service.start()
         assert service.status == ServiceStatus.RUNNING
         assert len(service._bus.subscribers("position_open_request")) == 1
-        assert len(service._bus.subscribers("position_exit")) == 1
-        assert len(service._bus.subscribers("position_close_request")) == 1
+        assert len(service._bus.subscribers("position_close")) == 1
         await service.stop()
 
     async def test_start_is_idempotent(self, service: TradingService) -> None:

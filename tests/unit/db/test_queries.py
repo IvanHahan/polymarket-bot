@@ -70,7 +70,7 @@ def _insert_position_with_leg(
     sample_run_id: str,
     *,
     entry_price: float = 0.32,
-    size: float = 2.5,
+    cost_usdc: float = 2.5,
     current_price: float | None = None,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
@@ -97,7 +97,8 @@ def _insert_position_with_leg(
             "direction": direction,
             "entry_price": entry_price,
             "current_price": current_price,
-            "size": size,
+            "cost_usdc": cost_usdc,
+            "shares": cost_usdc,
             "fee_rate": fee_rate,
             "fees_paid": fees_paid,
             "order_id": "order-1",
@@ -121,14 +122,14 @@ def test_insert_position_leg_with_fees(conn: sqlite3.Connection, sample_run_id: 
         conn,
         sample_run_id,
         entry_price=0.50,
-        size=100.0,
+        cost_usdc=100.0,
         current_price=0.50,
         fee_rate=0.05,
         fees_paid=1.25,
     )
     row = conn.execute("SELECT * FROM position_legs WHERE id = ?", (leg_id,)).fetchone()
     assert row["entry_price"] == 0.50
-    assert row["size"] == 100.0
+    assert row["cost_usdc"] == 100.0
     assert row["fee_rate"] == 0.05
     assert row["fees_paid"] == 1.25
     assert row["order_id"] == "order-1"
@@ -219,7 +220,8 @@ def test_parameterized_query_prevents_injection_in_position_legs(
             "token_id": malicious_token,
             "direction": "YES",
             "entry_price": 0.32,
-            "size": 2.5,
+            "cost_usdc": 2.5,
+            "shares": 7.8,
         }
     )
     row = conn.execute(

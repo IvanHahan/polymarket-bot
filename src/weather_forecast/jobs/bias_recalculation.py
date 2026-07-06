@@ -5,21 +5,27 @@ forecasts for every active city, recomputes bias factors per model, and
 persists them to the ``bias_factors`` table.
 
 Per-city isolation: one city failure does not affect others.
+
+The job is config-agnostic: it takes a :class:`BiasRecalculationJobConfig`
+in its constructor. The caller (``jobs.scheduler``) is responsible for
+resolving the config — that module owns the deferred imports of
+:mod:`weather_forecast.config` so this file does not drag the config
+aggregator into the import graph of operator_bot or strategies.
+
+City data is owned by :mod:`weather_forecast.cities` and is passed
+through :attr:`BiasRecalculationJobConfig.cities` rather than looked up
+here. The job module never touches the file system on its own.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, timedelta
 
 import httpx
+from pydantic import BaseModel, Field
 
-from typing import TYPE_CHECKING
-
-from weather_forecast.config import get_cities, get_settings
-
-if TYPE_CHECKING:
-    from weather_forecast.config import Settings
+from weather_forecast.cities import CityConfig
 from weather_forecast.engine.bias import recalculate_bias_for_city
 from weather_forecast.fetcher.noaa import fetch_station_data_async
 from weather_forecast.fetcher.open_meteo import fetch_historical_ensemble
@@ -30,10 +36,22 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [(3, 0)]
 _DEFAULT_SCHEDULE = Schedule(trigger_times=_DEFAULT_TRIGGER_TIMES)
 
-# Number of days of historical data to fetch for bias computation.
-# 60 days provides a 30-day overlap buffer after accounting for
-# archive data latency and station data gaps.
-_HISTORICAL_DAYS = 60
+
+class BiasRecalculationJobConfig(BaseModel):
+    """Configuration for the daily bias-recalculation job.
+
+    Attributes:
+        cities: Mapping of city_key -> CityConfig. Only cities with
+            ``active=True`` are processed by the job.
+        historical_days: Number of days of historical data to fetch
+            for bias computation. 60 days provides a 30-day overlap
+            buffer after accounting for archive data latency and
+            station data gaps. The default matches the value the job
+            used before the config split (see ADR-013).
+    """
+
+    cities: dict[str, CityConfig] = Field(default_factory=dict)
+    historical_days: int = Field(default=60, gt=0, le=365)
 
 
 class BiasRecalculationJob(Job):
@@ -41,12 +59,25 @@ class BiasRecalculationJob(Job):
 
     Runs at 03:00 UTC by default, after the daily forecast pipeline
     has completed and NOAA station data is available.
+
+    The job receives a :class:`BiasRecalculationJobConfig` in its
+    constructor — it does not look up cities or settings itself, so
+    it can be imported during package bootstrap without circular
+    imports.
     """
 
-    def __init__(self, schedule: Schedule | None = None) -> None:
+    def __init__(
+        self,
+        config: BiasRecalculationJobConfig | None = None,
+        schedule: Schedule | None = None,
+    ) -> None:
         """Initialize the bias recalculation job.
 
         Args:
+            config: Job configuration (cities + historical window).
+                Defaults to a blank config (no cities, default window).
+                The scheduler's ``start_scheduler`` always builds a
+                config that includes the loaded city map.
             schedule: Custom schedule. Defaults to daily at 03:00 UTC.
         """
         super().__init__(
@@ -54,19 +85,14 @@ class BiasRecalculationJob(Job):
             name="Bias Recalculation",
             schedule=schedule or _DEFAULT_SCHEDULE,
         )
-        self._settings: Settings | None = None
-
-    @property
-    def _resolved_settings(self) -> Settings:
-        if self._settings is None:
-            self._settings = get_settings()
-        return self._settings
+        self._config = config or BiasRecalculationJobConfig()
 
     async def execute(self, context: JobContext) -> JobResult:
         """Run bias recalculation for all active cities.
 
         For each city:
-          1. Fetch NOAA station observations for the last 60 days.
+          1. Fetch NOAA station observations for the last
+             ``config.historical_days`` days.
           2. Fetch Open-Meteo archive forecasts for the same period.
           3. Recompute and store bias factors per model.
 
@@ -76,13 +102,13 @@ class BiasRecalculationJob(Job):
         Returns:
             JobResult with per-city detail in ``data["cities"]``.
         """
-        cities = {k: v for k, v in get_cities().items() if v.active}
+        cities = {k: v for k, v in self._config.cities.items() if v.active}
         if not cities:
             logger.warning("No active cities configured — skipping bias recalculation")
             return JobResult(success=True, data={"cities": [], "total": 0})
 
         end_date = date.today()
-        start_date = end_date - timedelta(days=_HISTORICAL_DAYS)
+        start_date = end_date - timedelta(days=self._config.historical_days)
         logger.info(
             "Starting bias recalculation for %d city(s) over %s to %s",
             len(cities),
@@ -152,3 +178,9 @@ class BiasRecalculationJob(Job):
             success=any_success,
             data={"cities": results, "total": len(results)},
         )
+
+
+__all__ = [
+    "BiasRecalculationJob",
+    "BiasRecalculationJobConfig",
+]

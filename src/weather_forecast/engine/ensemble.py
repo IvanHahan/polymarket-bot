@@ -7,10 +7,58 @@ forecasts, producing an EnsembleResult with confidence classification.
 from __future__ import annotations
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from weather_forecast.config import get_settings
 from weather_forecast.models.forecast import EnsembleForecast
+
+
+class ModelsConfig(BaseModel):
+    """Forecast model weights sub-config.
+
+    Lives in this module (not in :mod:`weather_forecast.config`) so that
+    ``engine.ensemble`` can be imported without dragging in the
+    ``config`` aggregator. The aggregator re-imports this class to
+    assemble the ``Settings`` model.
+    """
+
+    weights: dict[str, float] = Field(default_factory=dict)
+
+    @field_validator("weights", mode="after")
+    @classmethod
+    def _validate_weights(cls, v: dict[str, float]) -> dict[str, float]:
+        if not v:
+            return v
+        total = sum(v.values())
+        if not (0.99 <= total <= 1.01):
+            raise ValueError(f"Model weights must sum to ~1.0, got {total}")
+        for w in v.values():
+            if w < 0:
+                raise ValueError("Model weights must be non-negative")
+        return v
+
+
+class EnsembleConfig(BaseModel):
+    """Ensemble parameter sub-config.
+
+    Lives in this module (not in :mod:`weather_forecast.config`) so that
+    ``engine.ensemble`` can be imported without dragging in the
+    ``config`` aggregator. The aggregator re-imports this class to
+    assemble the ``Settings`` model.
+    """
+
+    max_std: float = Field(gt=0.0, default=2.0)
+    # Minimum sigma floor applied when fitting the probability
+    # distribution (see ``fit_normal``). Prevents a zero/tiny
+    # model-disagreement std from collapsing into a degenerate spike.
+    min_std: float = Field(gt=0.0, default=1.0)
+
+
+__all__ = [
+    "EnsembleConfig",
+    "EnsembleResult",
+    "ModelsConfig",
+    "compute_ensemble",
+]
 
 
 class EnsembleResult(BaseModel):
@@ -48,7 +96,12 @@ def compute_ensemble(
         target_date: ISO date string (YYYY-MM-DD) to compute ensemble for.
             If None, uses the first date present in the first model's
             forecast (all models are expected to share the same dates).
-        settings: Optional Settings instance. If None, loads from config.
+        settings: Settings-like object exposing ``.models.weights``
+            (dict[str, float]) and ``.ensemble.max_std`` (float). The
+            caller owns construction — ``compute_ensemble`` does not
+            import or look up the global :func:`get_settings` (the
+            ensemble module is config-agnostic; see the module
+            docstring on :mod:`weather_forecast.config`).
 
     Returns:
         EnsembleResult with mean, std, model count, names, and confidence.
@@ -57,6 +110,11 @@ def compute_ensemble(
         ValueError: If no models have data for the target date, or if the
             ensemble forecast contains no models.
     """
+    if settings is None:
+        raise ValueError(
+            "compute_ensemble requires `settings`; pass an object with "
+            ".models.weights and .ensemble.max_std"
+        )
     if not ensemble_forecast.model_forecasts:
         raise ValueError("ensemble_forecast must contain at least one model")
 
@@ -80,8 +138,6 @@ def compute_ensemble(
     if not temps:
         raise ValueError(f"date {target_date!r} not found in any model forecast")
 
-    if settings is None:
-        settings = get_settings()
     weights_config = settings.models.weights
 
     weights = np.array([weights_config.get(name, 1.0) for name in model_names])

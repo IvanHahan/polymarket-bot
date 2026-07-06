@@ -15,8 +15,7 @@ import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.config import FeesConfig
-from weather_forecast.engine.fees import compute_taker_fee, resolve_fee_rate
+from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
 
 # ---------------------------------------------------------------------------
 # compute_taker_fee

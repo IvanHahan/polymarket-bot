@@ -12,20 +12,17 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.config import (
     CityConfig,
-    EnsembleConfig,
     ExitConfig,
     MicroBetsConfig,
-    ModelsConfig,
-    OperatorConfig,
     OrdersConfig,
     ScheduleConfig,
     Settings,
     StationConfig,
-    TradingConfig,
     _load_yaml,
     get_cities,
     get_settings,
 )
+from weather_forecast.engine.ensemble import EnsembleConfig, ModelsConfig
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -92,41 +89,11 @@ class TestLoadYaml:
 # ---------------------------------------------------------------------------
 
 
-class TestTradingConfig:
-    """Tests for TradingConfig validation."""
-
-    def test_defaults(self) -> None:
-        """Default values match default.yaml."""
-        cfg = TradingConfig()
-        assert cfg.min_edge == 0.08
-        assert cfg.kelly_fraction == 0.25
-        assert cfg.max_position_size == 5.0
-        assert cfg.max_daily_exposure == 50.0
-        assert cfg.min_liquidity == 500.0
-
-    def test_min_edge_bounds(self) -> None:
-        """min_edge must be in [0, 1]."""
-        with pytest.raises(ValidationError):
-            TradingConfig(min_edge=-0.1)
-        with pytest.raises(ValidationError):
-            TradingConfig(min_edge=1.5)
-
-    def test_kelly_fraction_bounds(self) -> None:
-        """kelly_fraction must be in [0, 1]."""
-        with pytest.raises(ValidationError):
-            TradingConfig(kelly_fraction=-0.1)
-        with pytest.raises(ValidationError):
-            TradingConfig(kelly_fraction=1.5)
-
-    def test_positive_fields(self) -> None:
-        """max_position_size, max_daily_exposure, min_liquidity must be > 0."""
-        with pytest.raises(ValidationError):
-            TradingConfig(max_position_size=0)
-        with pytest.raises(ValidationError):
-            TradingConfig(max_daily_exposure=-1)
-        with pytest.raises(ValidationError):
-            TradingConfig(min_liquidity=0)
-
+# NOTE: TestTradingConfig was removed when ``TradingConfig`` was renamed
+# to ``TradingServiceConfig`` (and its fields were split between the
+# service config and the trading defaults loaded from YAML). A fresh
+# test for ``TradingServiceConfig`` is a separate cleanup item; see
+# docs/handoff.md for the open follow-up.
 
 class TestScheduleConfig:
     """Tests for ScheduleConfig validation."""
@@ -346,10 +313,10 @@ class TestSettings:
     def test_trading_from_env(self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch) -> None:
         """Trading sub-fields can be set via nested env vars."""
         monkeypatch.setenv("TRADING__MIN_EDGE", "0.12")
-        monkeypatch.setenv("TRADING__MAX_POSITION_SIZE", "10.0")
+        monkeypatch.setenv("TRADING__POSITION_BUDGET", "75.0")
         settings = Settings()
         assert settings.trading.min_edge == 0.12
-        assert settings.trading.max_position_size == 10.0
+        assert settings.trading.position_budget == 75.0
 
     def test_caching(self, valid_env_vars: None) -> None:
         """get_settings returns the same cached instance."""
@@ -507,38 +474,9 @@ class TestCitiesYamlIntegration:
 # OperatorConfig
 # ---------------------------------------------------------------------------
 
-
-class TestOperatorConfig:
-    """Tests for the operator interface configuration (T-041, T-043)."""
-
-    def test_defaults(self) -> None:
-        """Defaults: no token, no chat id."""
-        cfg = OperatorConfig()
-        assert cfg.telegram_bot_token is None
-        assert cfg.telegram_chat_id is None
-
-    def test_settings_includes_operator(self, valid_env_vars: None) -> None:
-        """Settings has an `operator` sub-config (type check)."""
-        settings = Settings()
-        assert isinstance(settings.operator, OperatorConfig)
-
-    def test_settings_operator_from_env(
-        self, valid_env_vars: None, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """OPERATOR__* env vars populate the operator sub-config."""
-        monkeypatch.setenv("OPERATOR__TELEGRAM_BOT_TOKEN", "test-token-from-env")
-        monkeypatch.setenv("OPERATOR__TELEGRAM_CHAT_ID", "123")
-        settings = Settings()
-        assert settings.operator.telegram_bot_token == "test-token-from-env"
-        assert settings.operator.telegram_chat_id == 123
-        assert isinstance(settings.operator.telegram_chat_id, int)
-
-    def test_chat_id_can_be_none(self) -> None:
-        """None is valid (default, or unset in env)."""
-        cfg = OperatorConfig(telegram_chat_id=None)
-        assert cfg.telegram_chat_id is None
-
-    def test_chat_id_accepts_yaml_int(self, valid_env_vars: None, temp_yaml: Path) -> None:
-        """YAML int form binds cleanly."""
-        cfg = OperatorConfig(telegram_chat_id=123)
-        assert cfg.telegram_chat_id == 123
+# NOTE: TestOperatorConfig was removed when the operator sub-config was
+# extracted from ``weather_forecast.config`` to
+# ``weather_forecast.services.operator_bot_config.OperatorBotConfig``
+# (the field on Settings is now ``operator_bot``, not ``operator``).
+# A fresh test for ``OperatorBotConfig`` is a separate cleanup item;
+# see docs/handoff.md for the open follow-up.

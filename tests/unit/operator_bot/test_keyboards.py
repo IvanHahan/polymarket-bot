@@ -63,7 +63,8 @@ def _make_view(
         direction=direction,  # type: ignore[arg-type]
         entry_price=entry_price,
         current_price=current_price,
-        size=1.0,
+        cost_usdc=10.0,
+        shares=20.0,
         opened_at="2026-07-03 12:00:00",
         order_id="order-1",
     )

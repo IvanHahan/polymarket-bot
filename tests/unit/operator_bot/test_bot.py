@@ -53,7 +53,7 @@ def settings() -> Settings:
     s = get_settings()
     return s.model_copy(
         update={
-            "operator": s.operator.model_copy(
+            "operator_bot": s.operator_bot.model_copy(
                 update={
                     "telegram_bot_token": "test-token",
                     "telegram_chat_id": 111,
@@ -80,7 +80,8 @@ def mock_service() -> MagicMock:
             direction="YES",
             entry_price=0.50,
             current_price=0.55,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
             order_id="order-1",
         )
@@ -92,7 +93,8 @@ def mock_service() -> MagicMock:
             direction="NO",
             entry_price=0.40,
             current_price=0.45,
-            size=2.0,
+            cost_usdc=20.0,
+            shares=50.0,
             opened_at="2026-07-03 11:00:00",
             order_id="order-1",
         )
@@ -192,7 +194,7 @@ def dispatcher(
 ) -> Any:
     """Function-scoped dispatcher (one per test) to avoid router double-attach."""
     return build_dispatcher(
-        allowed_chat_id=settings.operator.telegram_chat_id,
+        allowed_chat_id=settings.operator_bot.telegram_chat_id,
         service=mock_service,
         scheduler=mock_scheduler,
         registry=mock_registry,

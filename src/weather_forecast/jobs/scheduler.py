@@ -20,11 +20,9 @@ from apscheduler.triggers.cron import CronTrigger
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from weather_forecast.config import get_settings
 from weather_forecast.jobs.bias_recalculation import BiasRecalculationJob
 from weather_forecast.jobs.job import Job, JobContext, Schedule
 from weather_forecast.services.service import Service
-from weather_forecast.strategies import WeatherStrategy
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -349,7 +347,18 @@ def start_scheduler() -> GlobalScheduler:
     Returns:
         A configured GlobalScheduler instance (not yet running).
     """
+    # Deferred imports: jobs.scheduler is imported by services.telegrambot
+    # (via operator_bot.bot), and the strategies package transitively
+    # imports config — pulling config in at module load would create a
+    # cycle. The lookups run at start_scheduler() call time, by which
+    # point the process is fully bootstrapped.
+    from weather_forecast.cities import get_cities
+    from weather_forecast.config import get_settings
+    from weather_forecast.jobs.bias_recalculation import BiasRecalculationJobConfig
+    from weather_forecast.strategies import WeatherStrategy
+
     settings = get_settings()
+    cities = get_cities()
     schedule_cfg = settings.schedule
     trigger_times = [
         (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
@@ -357,7 +366,8 @@ def start_scheduler() -> GlobalScheduler:
     weather_job = WeatherStrategy(
         schedule=Schedule(trigger_times=trigger_times),
     )
-    bias_job = BiasRecalculationJob()
+    bias_config = BiasRecalculationJobConfig(cities=cities)
+    bias_job = BiasRecalculationJob(config=bias_config)
     config = SchedulerConfig(timezone="UTC")
     scheduler = GlobalScheduler(config)
     scheduler.register(weather_job)

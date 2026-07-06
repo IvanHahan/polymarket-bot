@@ -82,7 +82,7 @@ async def _seed_open_position(
     entry_price: float = 0.50,
     current_price: float | None = None,
     exit_price: float | None = None,
-    size: float = 1.0,
+    cost_usdc: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
@@ -115,8 +115,8 @@ async def _seed_open_position(
                 """
             INSERT INTO position_legs
                 (id, position_id, condition_id, token_id, direction,
-                 entry_price, size, status, fee_rate, fees_paid, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
+                 entry_price, cost_usdc, shares, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
             """,
                 (
                     leg_id,
@@ -125,7 +125,8 @@ async def _seed_open_position(
                     token_id,
                     direction,
                     entry_price,
-                    size,
+                    cost_usdc,
+                    2.0,
                     fee_rate,
                     fees_paid,
                 ),
@@ -137,8 +138,8 @@ async def _seed_open_position(
                 """
             INSERT INTO position_legs
                 (id, position_id, condition_id, token_id, direction,
-                 entry_price, current_price, size, status, fee_rate, fees_paid, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
+                 entry_price, current_price, cost_usdc, shares, status, fee_rate, fees_paid, order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, 'order-1')
             """,
                 (
                     leg_id,
@@ -148,7 +149,8 @@ async def _seed_open_position(
                     direction,
                     entry_price,
                     current_price,
-                    size,
+                    cost_usdc,
+                    2.0,
                     fee_rate,
                     fees_paid,
                 ),
@@ -167,7 +169,7 @@ async def _seed_closed_position(
     direction: str = "YES",
     entry_price: float = 0.50,
     exit_price: float = 0.55,
-    size: float = 1.0,
+    cost_usdc: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
@@ -192,7 +194,7 @@ async def _seed_closed_position(
             """
             INSERT INTO position_legs
                 (id, position_id, condition_id, token_id, direction,
-                 entry_price, exit_price, size, status, fee_rate, fees_paid,
+                 entry_price, exit_price, cost_usdc, shares, status, fee_rate, fees_paid,
                  opened_at, closed_at, order_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
                     '2026-07-03 00:00:00', '2026-07-03 12:00:00', 'order-1')
@@ -205,7 +207,8 @@ async def _seed_closed_position(
                 direction,
                 entry_price,
                 exit_price,
-                size,
+                cost_usdc,
+                2.0,
                 fee_rate,
                 fees_paid,
             ),
@@ -230,7 +233,8 @@ class TestIsLegProfitable:
             direction="YES",
             entry_price=0.50,
             current_price=0.60,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
@@ -247,7 +251,8 @@ class TestIsLegProfitable:
             direction="NO",
             entry_price=0.50,
             current_price=0.40,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
@@ -264,7 +269,8 @@ class TestIsLegProfitable:
             direction="YES",
             entry_price=0.50,
             current_price=None,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
@@ -281,7 +287,8 @@ class TestIsLegProfitable:
             direction="YES",
             entry_price=0.50,
             current_price=0.55,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
@@ -463,8 +470,8 @@ class TestCloseWithSharedDb:
         call = mock_clob.place_market_order.call_args
         # Service calls place_market_order as (token_id, amount, side, *, price=...)
         assert call.args[0] == "tok1"
-        assert call.args[1] == 1.0  # amount = leg.size
-        assert call.args[2] == "BUY_NO"
+        assert call.args[1] == 1.0  # amount = leg.size (shares)
+        assert call.args[2] == "SELL"  # close = sell held shares
         assert call.kwargs["price"] == 0.50
 
     async def test_order_failure_leaves_position_open(
@@ -479,7 +486,8 @@ class TestCloseWithSharedDb:
             status="failed",
             filled_amount=0.0,
             price=0.50,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
         )
         seed = await async_connection.get_async_connection(temp_db)
         await _seed_open_position(seed, position_id=2, current_price=0.50)
@@ -674,7 +682,7 @@ async def _seed_closed_position(
     direction: str = "YES",
     entry_price: float,
     exit_price: float,
-    size: float = 1.0,
+    cost_usdc: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
@@ -703,7 +711,7 @@ async def _seed_closed_position(
             """
             INSERT INTO position_legs
                 (id, position_id, condition_id, token_id, direction,
-                 entry_price, exit_price, size, status, fee_rate, fees_paid,
+                 entry_price, exit_price, cost_usdc, shares, status, fee_rate, fees_paid,
                  opened_at, closed_at, order_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
                     '2026-07-01 12:00:00', '2026-07-02 12:00:00', 'order-1')
@@ -716,7 +724,8 @@ async def _seed_closed_position(
                 direction,
                 entry_price,
                 exit_price,
-                size,
+                cost_usdc,
+                2.0,
                 fee_rate,
                 fees_paid,
             ),
@@ -744,7 +753,7 @@ class TestComputeStatistics:
         seed = await async_connection.get_async_connection(temp_db)
         # YES entry 0.50 size 2, current 0.70 -> profit = (0.70-0.50)*2 = 0.40
         await _seed_open_position(
-            seed, position_id=1, current_price=0.70, entry_price=0.50, size=2.0
+            seed, position_id=1, current_price=0.70, entry_price=0.50, cost_usdc=2.0
         )
         await seed.close()
 
@@ -824,7 +833,7 @@ class TestComputeStatistics:
             direction="YES",
             entry_price=0.50,
             exit_price=0.80,
-            size=2.0,
+            cost_usdc=2.0,
         )
         await seed.close()
 
@@ -855,7 +864,7 @@ class TestComputeStatistics:
             direction="YES",
             entry_price=0.50,
             exit_price=0.30,
-            size=2.0,
+            cost_usdc=2.0,
         )
         await seed.close()
 
@@ -885,7 +894,8 @@ class TestComputeStatistics:
             direction="NO",
             entry_price=0.50,
             exit_price=0.20,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
         )
         await seed.close()
 
@@ -916,7 +926,7 @@ class TestComputeStatistics:
             direction="YES",
             entry_price=0.50,
             exit_price=0.70,
-            size=2.0,
+            cost_usdc=2.0,
         )
         await _seed_closed_position(
             seed,
@@ -925,7 +935,8 @@ class TestComputeStatistics:
             direction="YES",
             entry_price=0.50,
             exit_price=0.40,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
         )
         await seed.close()
 
@@ -961,7 +972,8 @@ class TestComputeStatistics:
             direction="YES",
             entry_price=0.50,
             exit_price=0.70,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
         )
         await _seed_closed_position(
             seed,
@@ -970,7 +982,8 @@ class TestComputeStatistics:
             direction="YES",
             entry_price=0.50,
             exit_price=0.30,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
         )
         await seed.close()
 
@@ -1012,7 +1025,7 @@ class TestComputeStatisticsFees:
             position_id=1,
             current_price=0.60,
             entry_price=0.50,
-            size=2.0,
+            cost_usdc=2.0,
             fee_rate=0.05,
             fees_paid=0.025,
         )
@@ -1047,7 +1060,8 @@ class TestComputeStatisticsFees:
             direction="YES",
             entry_price=0.50,
             exit_price=0.80,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             fee_rate=0.05,
             fees_paid=0.0205,
         )
@@ -1079,7 +1093,8 @@ class TestComputeStatisticsFees:
             direction="YES",
             entry_price=0.50,
             exit_price=0.70,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             # fee_rate / fees_paid default to None / 0
         )
         await seed.close()
@@ -1109,7 +1124,8 @@ class TestComputeStatisticsFees:
             position_id=1,
             current_price=0.80,
             entry_price=0.50,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             fee_rate=0.05,
             fees_paid=0.0125,
         )
@@ -1121,7 +1137,7 @@ class TestComputeStatisticsFees:
             direction="YES",
             entry_price=0.50,
             exit_price=0.70,
-            size=2.0,
+            cost_usdc=2.0,
             fee_rate=0.05,
             fees_paid=0.046,  # 0.025 open + 0.021 close
         )
@@ -1133,7 +1149,8 @@ class TestComputeStatisticsFees:
             direction="YES",
             entry_price=0.50,
             exit_price=0.30,
-            size=1.0,
+            cost_usdc=1.0,
+            shares=2.0,
             fee_rate=0.05,
             fees_paid=0.023,  # 0.0125 open + 0.0105 close
         )

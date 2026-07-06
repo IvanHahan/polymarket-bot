@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS positions (
 --   * ``direction`` is YES or NO — which token of the market we hold.
 --   * ``entry_price`` is the fill price at open; ``current_price`` is
 --     the live midpoint; ``exit_price`` is set on close.
+--   * ``cost_usdc`` is the USDC spent to open the leg. ``shares`` is
+--     the number of tokens held and is persisted (see below) so the
+--     close path can size the SELL order without re-deriving the count.
 --   * ``fees_paid`` is the cumulative Polymarket taker fee (open leg
 --     at insert time, close leg added at close time).
 --   * ``order_id`` is the CLOB-assigned order id from the open.
@@ -82,7 +85,12 @@ CREATE TABLE IF NOT EXISTS position_legs (
     entry_price REAL NOT NULL,
     current_price REAL,
     exit_price REAL,
-    size REAL NOT NULL,
+    cost_usdc REAL NOT NULL,
+    -- Number of tokens held (the SELL amount at close). Set from the
+    -- open fill when the exchange reports it; otherwise estimated as
+    -- ``cost_usdc / entry_price`` in dry-run. Persisted so the close
+    -- path can size the SELL order without re-deriving the count.
+    shares REAL NOT NULL,
     fee_rate REAL,
     fees_paid REAL NOT NULL DEFAULT 0.0,
     order_id TEXT,

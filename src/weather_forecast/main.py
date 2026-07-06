@@ -58,7 +58,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     )
     from weather_forecast.services.position_watcher import PositionWatcher
     from weather_forecast.services.telegrambot import OperatorBotService
-    from weather_forecast.services.trading_service import TradingService, TradingServiceConfig
+    from weather_forecast.services.trading_service import TradingService
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
@@ -67,22 +67,13 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     clob = ClobClientWrapper(settings)
     services.register(
         TradingService(
-            TradingServiceConfig(
-                target_delta=settings.exit_.price_target_delta,
-                stop_loss_delta=settings.exit_.stop_loss_delta,
-                position_budget=settings.trading.position_budget,
-                max_open_positions=settings.trading.max_open_positions,
-            ),
+            settings.trading,
             clob,
             fees=settings.fees,
         )
     )
-    services.register(OperatorBotService(settings.operator_bot_config, clob, services))
-    price_monitor_config = PriceMonitorConfig(
-        price_target_delta=settings.exit_.price_target_delta,
-        stop_loss_delta=settings.exit_.stop_loss_delta,
-    )
-    monitor = PositionMonitorService(price_monitor_config)
+    services.register(OperatorBotService(settings.operator_bot, clob, services))
+    monitor = PositionMonitorService(settings.position_monitor)
     services.register(monitor)
     services.register(PositionWatcher(monitor))
     return services

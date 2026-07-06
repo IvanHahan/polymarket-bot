@@ -5,8 +5,6 @@
 trading:
   min_edge: 0.08
   kelly_fraction: 0.25
-  max_position_size: 5.0
-  max_daily_exposure: 50.0
   position_budget: 50.0
   max_open_positions: 5
   min_liquidity: 500
@@ -17,16 +15,22 @@ schedule:
   pipeline_delay_minutes: 15
 
 # Forecast model weights for ensemble
-# Higher weight = more trust in that model
+# Higher weight = more trust in that model. These must be models the
+# fetcher actually supports (best_match, ecmwf, gfs) — see
+# fetcher/open_meteo.py. ``hrrr`` is NOT supported by the Open-Meteo
+# forecast endpoints and is silently dropped if listed here.
 models:
   weights:
+    best_match: 0.35
     ecmwf: 0.4
-    gfs: 0.35
-    hrrr: 0.25
+    gfs: 0.25
 
 # Disagreement filter: skip if ensemble std > this value (Celsius)
 ensemble:
   max_std: 2.0
+  # Minimum sigma floor for the fitted distribution (avoids degenerate
+  # spikes on single-model / near-perfect-agreement ensembles).
+  min_std: 1.0
 
 # Order configuration
 orders:
@@ -72,9 +76,11 @@ fees:
   conservative_taker: true
   apply_to_realized_pnl: true
 
-# Operator interface (Telegram bot, T-043; see ADR-006)
-# Off by default — must be enabled explicitly in the environment.
-operator:
-  enabled: false
-  # telegram_bot_token: <set in .env as OPERATOR__TELEGRAM_BOT_TOKEN>
-  # telegram_chat_id: <set in .env as OPERATOR__TELEGRAM_CHAT_ID>
+# Operator interface (Telegram bot, T-043; see ADR-006).
+# The bot is always-on when the process is running and the
+# token/chat id are set via env vars:
+#   OPERATOR_BOT__TELEGRAM_BOT_TOKEN
+#   OPERATOR_BOT__TELEGRAM_CHAT_ID
+# (see OperatorBotConfig.env_prefix). The Settings field name is
+# `operator_bot`; no defaults are loaded from YAML — the empty block
+# is omitted so pydantic-settings does not pass `None` to the field.

@@ -77,23 +77,6 @@ class TestDetectEdge:
 
         assert result is None
 
-    def test_uses_default_min_edge_from_settings(self, monkeypatch):
-        """When min_edge is omitted, uses settings.trading.min_edge."""
-        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
-
-        mock_settings = SimpleNamespace(
-            trading=SimpleNamespace(min_edge=0.08),
-        )
-        monkeypatch.setattr(
-            "weather_forecast.engine.edge.get_settings",
-            lambda: mock_settings,
-        )
-
-        # Default min_edge is 0.08; 0.20 - 0.10 = 0.10 > 0.08
-        result = detect_edge(forecast_prob=0.20, market_price=0.10)
-
-        assert result is SignalDirection.BUY_YES
-
     def test_custom_min_edge(self, monkeypatch):
         """Custom min_edge overrides default."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
@@ -113,20 +96,20 @@ class TestDetectEdge:
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
 
         with pytest.raises(ValueError, match="forecast_prob"):
-            detect_edge(forecast_prob=-0.1, market_price=0.5)
+            detect_edge(forecast_prob=-0.1, market_price=0.5, min_edge=0.08)
 
         with pytest.raises(ValueError, match="forecast_prob"):
-            detect_edge(forecast_prob=1.1, market_price=0.5)
+            detect_edge(forecast_prob=1.1, market_price=0.5, min_edge=0.08)
 
     def test_invalid_market_price_raises(self, monkeypatch):
         """market_price outside [0, 1] raises ValueError."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
 
         with pytest.raises(ValueError, match="market_price"):
-            detect_edge(forecast_prob=0.5, market_price=-0.1)
+            detect_edge(forecast_prob=0.5, market_price=-0.1, min_edge=0.08)
 
         with pytest.raises(ValueError, match="market_price"):
-            detect_edge(forecast_prob=0.5, market_price=1.1)
+            detect_edge(forecast_prob=0.5, market_price=1.1, min_edge=0.08)
 
     def test_boundary_values_valid(self, monkeypatch):
         """Prices at boundaries 0.0 and 1.0 are valid."""
@@ -175,7 +158,7 @@ class TestDetectEdgesForBuckets:
         bucket_probs = {"18–19°C": 0.20}
         market_prices = {}
 
-        results = detect_edges_for_buckets(bucket_probs, market_prices)
+        results = detect_edges_for_buckets(bucket_probs, market_prices, min_edge=0.08)
 
         assert results["18–19°C"] is None
 
@@ -183,6 +166,6 @@ class TestDetectEdgesForBuckets:
         """Empty inputs produce empty results."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
 
-        results = detect_edges_for_buckets({}, {})
+        results = detect_edges_for_buckets({}, {}, min_edge=0.08)
 
         assert results == {}

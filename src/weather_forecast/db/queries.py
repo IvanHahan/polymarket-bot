@@ -140,7 +140,7 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
     Args:
         leg: Dictionary with required keys: ``"position_id"``,
             ``"condition_id"``, ``"token_id"``, ``"direction"``,
-            ``"entry_price"``, ``"size"``. Optional: ``"current_price"``,
+            ``"entry_price"``, ``"cost_usdc"``. Optional: ``"current_price"``,
             ``"status"`` (default ``"open"``), ``"opened_at"``,
             ``"fee_rate"`` (Polymarket taker fee rate for the leg),
             ``"fees_paid"`` (cumulative USDC fees on the leg — open leg
@@ -162,9 +162,9 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
                 """
                 INSERT INTO position_legs
                     (position_id, condition_id, token_id, direction,
-                     entry_price, current_price, size, status, opened_at,
+                     entry_price, current_price, cost_usdc, shares, status, opened_at,
                      fee_rate, fees_paid, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """,
                 (
@@ -174,7 +174,8 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
                     leg["direction"],
                     leg["entry_price"],
                     current_price,
-                    leg["size"],
+                    leg["cost_usdc"],
+                    leg["shares"],
                     leg.get("status", "open"),
                     opened_at,
                     fee_rate,
@@ -188,9 +189,9 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
                 """
                 INSERT INTO position_legs
                     (position_id, condition_id, token_id, direction,
-                     entry_price, current_price, size, status,
+                     entry_price, current_price, cost_usdc, shares, status,
                      fee_rate, fees_paid, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """,
                 (
@@ -200,7 +201,8 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
                     leg["direction"],
                     leg["entry_price"],
                     current_price,
-                    leg["size"],
+                    leg["cost_usdc"],
+                    leg["shares"],
                     leg.get("status", "open"),
                     fee_rate,
                     fees_paid,

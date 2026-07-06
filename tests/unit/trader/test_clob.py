@@ -421,6 +421,47 @@ def test_rate_limit_window_rolls_off(wrapper: ClobClientWrapper) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_place_market_order_accepts_sell_in_dry_run(wrapper: ClobClientWrapper) -> None:
+    """SELL (closing an open long) must be accepted, not rejected.
+
+    Regression: ``place_market_order`` used to reject any side not in
+    {BUY_YES, BUY_NO}, which silently broke every position exit
+    (the WS monitor emits ``position_exit`` -> TradingService calls
+    ``place_market_order(..., "SELL", ...)``). With SELL accepted, a
+    dry-run close returns a normal dry-run result instead of raising
+    ``OrderValidationError``.
+    """
+    result = wrapper.place_market_order(
+        token_id="tk",
+        amount=10.0,  # shares to sell
+        side="SELL",
+        price=0.40,
+    )
+    assert result.status == "dry_run"
+    assert result.size == 10.0
+
+
+def test_place_market_order_sell_fee_uses_share_formula(
+    wrapper: ClobClientWrapper,
+) -> None:
+    """SELL fee uses the share-based formula (C * rate * p * (1-p))."""
+    result = wrapper.place_market_order(
+        token_id="tk",
+        amount=100.0,  # shares
+        side="SELL",
+        price=0.40,
+        fee_rate=0.05,
+    )
+    # compute_taker_fee(100, 0.40, 0.05) = 100 * 0.05 * 0.4 * 0.6 = 1.2
+    assert result.fee_amount == pytest.approx(1.2)
+
+
+def test_place_market_order_rejects_unknown_side(wrapper: ClobClientWrapper) -> None:
+    """Genuinely invalid sides are still rejected."""
+    with pytest.raises(OrderValidationError):
+        wrapper.place_market_order(token_id="tk", amount=1.0, side="HOLD", price=0.40)
+
+
 def test_place_order_from_signal(wrapper: ClobClientWrapper) -> None:
     """Convenience method should delegate to place_limit_order."""
     signal = TradeSignal(

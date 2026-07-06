@@ -187,8 +187,8 @@ def _get_metrics(
     pnl_query = f"""
         SELECT COALESCE(SUM(
             CASE
-                WHEN l.direction = 'YES' THEN (l.exit_price - l.entry_price) * l.size
-                WHEN l.direction = 'NO' THEN (l.entry_price - l.exit_price) * l.size
+                WHEN l.direction = 'YES' THEN l.cost_usdc * (l.exit_price / l.entry_price - 1.0)
+                WHEN l.direction = 'NO'  THEN l.cost_usdc * (1.0 - l.exit_price / l.entry_price)
                 ELSE 0
             END
         ), 0)

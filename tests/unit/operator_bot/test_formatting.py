@@ -99,7 +99,8 @@ class TestFormatPositions:
             direction="YES",
             entry_price=0.50,
             current_price=0.55,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(
@@ -125,7 +126,8 @@ class TestFormatPositions:
             direction="NO",
             entry_price=0.50,
             current_price=0.40,
-            size=2.0,
+            cost_usdc=20.0,
+            shares=50.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(
@@ -148,7 +150,8 @@ class TestFormatPositions:
             direction="YES",
             entry_price=0.50,
             current_price=None,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(
@@ -171,7 +174,8 @@ class TestFormatPositions:
             direction="YES",
             entry_price=0.50,
             current_price=0.50,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(
@@ -193,7 +197,8 @@ class TestFormatPositions:
             direction="YES",
             entry_price=0.50,
             current_price=0.50,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
         p1 = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg1])
@@ -209,7 +214,8 @@ class TestFormatPositions:
             direction="NO",
             entry_price=0.50,
             current_price=0.50,
-            size=1.0,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
         p2 = Position(id=2, run_id="r2", opened_at="2026-07-03 12:00:00", legs=[leg2])
@@ -227,7 +233,8 @@ class TestFormatPositions:
             direction="YES",
             entry_price=0.30,
             current_price=0.35,
-            size=10.0,
+            cost_usdc=10.0,
+            shares=33.0,
             opened_at="2026-07-03 12:00:00",
         )
         leg2 = PositionLeg(
@@ -238,7 +245,8 @@ class TestFormatPositions:
             direction="NO",
             entry_price=0.70,
             current_price=0.65,
-            size=10.0,
+            cost_usdc=10.0,
+            shares=14.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=5, run_id="r5", opened_at="2026-07-03 12:00:00", legs=[leg1, leg2])

@@ -29,6 +29,12 @@ LegDirection = Literal["YES", "NO"]
 class PositionLeg(BaseModel):
     """One token we hold — a single (token_id, direction) exposure.
 
+    The leg is recorded in **money terms**: ``cost_usdc`` is what we spent
+    to open it and ``entry_price`` is the per-share fill price. The number
+    of tokens ("shares") is only ever needed at close time to size the
+    SELL order, where it is derived as ``cost_usdc / entry_price`` — it is
+    not persisted.
+
     Attributes:
         id: Position leg row id.
         position_id: Foreign key to the aggregate :class:`Position`.
@@ -40,7 +46,8 @@ class PositionLeg(BaseModel):
         current_price: Latest CLOB midpoint, or ``None`` if not yet fetched.
             Set to ``exit_price`` on close.
         exit_price: Fill price at close, or ``None`` while the leg is open.
-        size: Number of shares.
+        cost_usdc: USDC spent to open this leg. P&L is derived from this
+            and the entry/mark prices (no persisted share count).
         fee_rate: Polymarket taker fee rate at open time (denormalized
             from the order so the close path can compute the close-leg
             fee). ``None`` for pre-fee-tracking legs.
@@ -62,7 +69,11 @@ class PositionLeg(BaseModel):
     entry_price: float
     current_price: float | None = None
     exit_price: float | None = None
-    size: float
+    cost_usdc: float
+    # Number of tokens held (the SELL amount). Set from the open fill
+    # (``OrderResult.filled_amount``) when the exchange reports it;
+    # otherwise estimated as ``cost_usdc / entry_price`` in dry-run.
+    shares: float
     fee_rate: float | None = None
     fees_paid: float = 0.0
     order_id: str | None = None
@@ -83,17 +94,24 @@ class PositionLeg(BaseModel):
     def gross_pnl(self) -> float | None:
         """The mark-to-market P&L for this leg (signed by direction).
 
-        Returns ``None`` if there is no mark price (no current_price
-        for an open leg, no exit_price for a closed leg — the latter
-        should not happen in practice but the type permits it).
-        Sign convention: positive = profit, negative = loss.
+        Computed purely from money and prices — no persisted share count.
+        For a YES leg (bought at ``entry``, now worth ``mark``)::
+
+            gross = cost_usdc * (mark / entry - 1)
+
+        For a NO leg (profit when the price falls)::
+
+            gross = cost_usdc * (1 - mark / entry)
+
+        Returns ``None`` if there is no mark price or the entry price is
+        non-positive. Sign convention: positive = profit, negative = loss.
         """
         price = self.mark_price
-        if price is None:
+        if price is None or self.entry_price <= 0:
             return None
         if self.direction == "YES":
-            return (price - self.entry_price) * self.size
-        return (self.entry_price - price) * self.size
+            return self.cost_usdc * (price / self.entry_price - 1.0)
+        return self.cost_usdc * (1.0 - price / self.entry_price)
 
     @property
     def net_pnl(self) -> float | None:
@@ -146,10 +164,60 @@ class Position(BaseModel):
 
     model_config = {"frozen": False}  # legs list may be replaced on refresh
 
+    @classmethod
+    def from_db_rows(
+        cls,
+        position_row: dict[str, Any],
+        leg_rows: list[dict[str, Any]],
+    ) -> Position:
+        """Build a :class:`Position` from an aggregate row + its leg rows.
+
+        The single entry point for constructing a Position from the DB;
+        the trading service, the operator service, and the position
+        monitor all use this so there is exactly one loader.
+        """
+        legs = [
+            PositionLeg(
+                id=int(lr["id"]),
+                position_id=int(lr["position_id"]),
+                condition_id=str(lr["condition_id"]),
+                token_id=str(lr["token_id"]),
+                direction=lr["direction"],
+                entry_price=float(lr["entry_price"]),
+                current_price=(
+                    float(lr["current_price"]) if lr.get("current_price") is not None else None
+                ),
+                exit_price=(float(lr["exit_price"]) if lr.get("exit_price") is not None else None),
+                cost_usdc=float(lr["cost_usdc"]),
+                shares=float(lr["shares"]),
+                fee_rate=float(lr["fee_rate"]) if lr.get("fee_rate") is not None else None,
+                fees_paid=float(lr.get("fees_paid") or 0.0),
+                order_id=lr.get("order_id"),
+                status=lr.get("status", "open"),
+                opened_at=str(lr["opened_at"]),
+                closed_at=(str(lr["closed_at"]) if lr.get("closed_at") is not None else None),
+            )
+            for lr in leg_rows
+        ]
+        return cls(
+            id=int(position_row["id"]),
+            run_id=str(position_row["run_id"]),
+            status=position_row.get("status", "open"),
+            opened_at=str(position_row["opened_at"]),
+            closed_at=(
+                str(position_row["closed_at"])
+                if position_row.get("closed_at") is not None
+                else None
+            ),
+            target_delta=float(position_row.get("target_delta") or 0.20),
+            stop_loss_delta=float(position_row.get("stop_loss_delta") or 0.20),
+            legs=legs,
+        )
+
     @property
-    def total_size(self) -> float:
-        """Sum of leg sizes (shares across all legs)."""
-        return sum(leg.size for leg in self.legs)
+    def total_cost(self) -> float:
+        """Total USDC deployed across all legs (sum of ``cost_usdc``)."""
+        return sum(leg.cost_usdc for leg in self.legs)
 
     @property
     def total_fees_paid(self) -> float:

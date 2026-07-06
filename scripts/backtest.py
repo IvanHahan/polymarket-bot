@@ -21,6 +21,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -198,7 +199,14 @@ def _simulate_trade(
     date_str = target_date.isoformat()
 
     try:
-        result = compute_ensemble(ensemble, target_date=date_str)
+        result = compute_ensemble(
+            ensemble,
+            target_date=date_str,
+            settings=SimpleNamespace(
+                models=SimpleNamespace(weights={}),
+                ensemble=SimpleNamespace(max_std=2.0),
+            ),
+        )
     except ValueError:
         return None
 

@@ -2,14 +2,18 @@
 
 Compares forecast probability to market price and emits a trade direction
 signal when the mispricing exceeds a configurable threshold.
+
+This module is config-agnostic: the minimum edge threshold must be
+passed in by the caller (typically the strategy that already holds a
+resolved :class:`Settings`). Edge detection does not import
+:mod:`weather_forecast.config` so it can be loaded during
+``config`` package initialization without circular imports.
 """
 
 from __future__ import annotations
 
 import logging
 from enum import Enum
-
-from weather_forecast.config import get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +28,7 @@ class SignalDirection(str, Enum):
 def detect_edge(
     forecast_prob: float,
     market_price: float,
-    min_edge: float | None = None,
+    min_edge: float,
 ) -> SignalDirection | None:
     """Compare forecast probability to market price and return a trade signal.
 
@@ -34,8 +38,8 @@ def detect_edge(
     Args:
         forecast_prob: Model's estimated probability (0.0–1.0).
         market_price: Current market price for the outcome (0.01–0.99).
-        min_edge: Minimum edge required to trade. If None, reads from
-            settings.trading.min_edge.
+        min_edge: Minimum edge required to trade. Required — the caller
+            (which already holds a resolved ``Settings``) supplies it.
 
     Returns:
         ``BUY_YES`` if the market underprices YES (forecast > market + edge).
@@ -49,9 +53,6 @@ def detect_edge(
         raise ValueError(f"forecast_prob must be in [0, 1], got {forecast_prob}")
     if not (0.0 <= market_price <= 1.0):
         raise ValueError(f"market_price must be in [0, 1], got {market_price}")
-
-    if min_edge is None:
-        min_edge = get_settings().trading.min_edge
 
     diff = forecast_prob - market_price
 
@@ -86,7 +87,7 @@ def detect_edge(
 def detect_edges_for_buckets(
     bucket_probs: dict[str, float],
     market_prices: dict[str, float],
-    min_edge: float | None = None,
+    min_edge: float,
 ) -> dict[str, SignalDirection | None]:
     """Run edge detection across multiple market buckets.
 
@@ -94,7 +95,8 @@ def detect_edges_for_buckets(
         bucket_probs: Mapping from bucket label (e.g. "18–19°C") to model
             probability.
         market_prices: Mapping from bucket label to current market price.
-        min_edge: Minimum edge threshold (default from settings).
+        min_edge: Minimum edge threshold. Required — supplied by the
+            caller (which already holds a resolved ``Settings``).
 
     Returns:
         Mapping from bucket label to signal direction or None.

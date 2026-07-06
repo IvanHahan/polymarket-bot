@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.position import Position, PositionLeg
-from weather_forecast.models.trade import CLOSE_SIDE_MAP, SUCCESS_ORDER_STATUSES
+from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.operator.models import (
     CloseResult,
     CloseResults,
@@ -36,53 +36,6 @@ if TYPE_CHECKING:
     from weather_forecast.trader.clob import ClobClientWrapper
 
 logger = logging.getLogger(__name__)
-
-
-def _row_to_position(position_row: dict[str, Any], leg_rows: list[dict[str, Any]]) -> Position:
-    """Build a :class:`Position` from the aggregate row + its leg rows.
-
-    Args:
-        position_row: The aggregate ``positions`` row.
-        leg_rows: The ``position_legs`` rows for this position,
-            ordered by id ASC.
-
-    Returns:
-        A populated :class:`Position` with legs.
-    """
-    legs = [
-        PositionLeg(
-            id=int(lr["id"]),
-            position_id=int(lr["position_id"]),
-            condition_id=str(lr["condition_id"]),
-            token_id=str(lr["token_id"]),
-            direction=lr["direction"],
-            entry_price=float(lr["entry_price"]),
-            current_price=(
-                float(lr["current_price"]) if lr.get("current_price") is not None else None
-            ),
-            exit_price=(float(lr["exit_price"]) if lr.get("exit_price") is not None else None),
-            size=float(lr["size"]),
-            fee_rate=float(lr["fee_rate"]) if lr.get("fee_rate") is not None else None,
-            fees_paid=float(lr.get("fees_paid") or 0.0),
-            order_id=lr.get("order_id"),
-            status=lr.get("status", "open"),
-            opened_at=str(lr["opened_at"]),
-            closed_at=(str(lr["closed_at"]) if lr.get("closed_at") is not None else None),
-        )
-        for lr in leg_rows
-    ]
-    return Position(
-        id=int(position_row["id"]),
-        run_id=str(position_row["run_id"]),
-        status=position_row.get("status", "open"),
-        opened_at=str(position_row["opened_at"]),
-        closed_at=(
-            str(position_row["closed_at"]) if position_row.get("closed_at") is not None else None
-        ),
-        target_delta=float(position_row.get("target_delta") or 0.20),
-        stop_loss_delta=float(position_row.get("stop_loss_delta") or 0.20),
-        legs=legs,
-    )
 
 
 class OperatorService:
@@ -150,7 +103,7 @@ class OperatorService:
         finally:
             await conn.close()
 
-        return [_row_to_position(r["position"], r["legs"]) for r in rows]
+        return [Position.from_db_rows(r["position"], r["legs"]) for r in rows]
 
     async def get_position(self, position_id: int) -> Position | None:
         """Return a single position by id (any status), or ``None`` if not found."""
@@ -161,7 +114,7 @@ class OperatorService:
             await conn.close()
         if row is None:
             return None
-        return _row_to_position(row["position"], row["legs"])
+        return Position.from_db_rows(row["position"], row["legs"])
 
     # ------------------------------------------------------------------
     # Statistics
@@ -188,10 +141,14 @@ class OperatorService:
 
     @staticmethod
     def _close_fee_for_leg(leg: PositionLeg, exit_price: float) -> float:
-        """Compute the close-leg fee (USDC) for a leg close."""
+        """Compute the close-leg fee (USDC) for a leg close.
+
+        The fee formula is share-based (``C * rate * p * (1-p)``); the
+        share count is read from the leg (recorded at open).
+        """
         if leg.fee_rate is None:
             return 0.0
-        return compute_taker_fee(leg.size, exit_price, leg.fee_rate)
+        return compute_taker_fee(leg.shares, exit_price, leg.fee_rate)
 
     async def compute_statistics(self) -> StatisticsView:
         """Compute P&L statistics across every open and closed position.
@@ -220,7 +177,7 @@ class OperatorService:
         unrealized = 0.0
         open_fees = 0.0
         for r in open_rows:
-            pos = _row_to_position(r["position"], r["legs"])
+            pos = Position.from_db_rows(r["position"], r["legs"])
             for leg in pos.open_legs:
                 pnl = self._leg_pnl(leg)
                 if pnl is not None:
@@ -376,18 +333,16 @@ class OperatorService:
                 ),
             )
 
-        # Close side is the opposite of the entry direction. The CLOB
-        # wrapper's CLOSE_SIDE_MAP uses 'SELL' for both BUY_YES and
-        # BUY_NO positions (a "close" is always a SELL on the CLOB
-        # side). The trader's vocabulary (BUY_YES / BUY_NO) is
-        # collapsed to SELL here for the CLOB call.
+        # Closing a long = SELL the held tokens for USDC. The SELL amount
+        # is the share count recorded at open.
         try:
             order_result = await asyncio.to_thread(
                 self._clob.place_market_order,
                 leg.token_id,
-                leg.size,
-                CLOSE_SIDE_MAP["BUY"],  # all opens are BUY in our bot
+                leg.shares,
+                "SELL",
                 price=exit_price,
+                fee_rate=leg.fee_rate,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -480,4 +435,4 @@ class OperatorService:
         return CloseResults(results=results)
 
 
-__all__ = ["OperatorService", "_row_to_position"]
+__all__ = ["OperatorService"]

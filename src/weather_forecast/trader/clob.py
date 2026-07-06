@@ -347,7 +347,9 @@ class ClobClientWrapper:
         Args:
             token_id: Polymarket token ID.
             amount: USDC for BUY, shares for SELL.
-            side: ``BUY_YES`` or ``BUY_NO``. Both map to BUY (USDC).
+            side: ``BUY_YES`` or ``BUY_NO`` (both map to a CLOB ``BUY``;
+                ``amount`` is USDC to spend) or ``SELL`` (close an existing
+                long; ``amount`` is the number of shares to sell).
             order_type: Market order type — ``FOK`` or ``FAK``.
                 Defaults to ``FOK``.
             fee_rate: Polymarket taker fee rate. When provided the
@@ -364,8 +366,13 @@ class ClobClientWrapper:
             httpx.HTTPStatusError: On non-2xx response from the CLOB API.
             httpx.RequestError: On network failure.
         """
-        if side not in {"BUY_YES", "BUY_NO"}:
-            raise OrderValidationError(f"side must be BUY_YES or BUY_NO, got {side}")
+        # ``SELL`` closes an existing long: ``amount`` is the number of shares
+        # to sell (see docstring). ``BUY_YES`` / ``BUY_NO`` both map to a CLOB
+        # ``BUY`` (``amount`` is USDC to spend).
+        if side not in {"BUY_YES", "BUY_NO", "SELL"}:
+            raise OrderValidationError(
+                f"side must be BUY_YES, BUY_NO, or SELL, got {side}"
+            )
         if amount <= 0:
             raise OrderValidationError(f"amount must be > 0, got {amount}")
         if not token_id or not isinstance(token_id, str):
