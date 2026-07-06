@@ -43,7 +43,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
-from weather_forecast.events import get_bus
+from weather_forecast.events import EventType, Listener, get_bus
 from weather_forecast.models.position import PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.services.service import Service, ServiceStatus
@@ -109,16 +109,6 @@ class CloseRequest(BaseModel):
     """
 
     position_id: int = Field(gt=0)
-
-
-# ---------------------------------------------------------------------------
-# Event type constants
-# ---------------------------------------------------------------------------
-
-_EVENT_OPEN = "position_open_request"
-_EVENT_CLOSE = "position_close"
-_EVENT_OPENED = "position_opened"
-_EVENT_CLOSED = "position_closed"
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +211,7 @@ class TradingService(Service):
         # accounting) every order is placed without a fee rate and
         # the leg rows will have NULL fee columns.
         self._fees = config.fees
+        self._listeners: list[Listener] = []
         self._pending_tasks: set[asyncio.Task[None]] = set()
 
     # ------------------------------------------------------------------
@@ -233,8 +224,10 @@ class TradingService(Service):
             return
         self._mark_starting()
         self._bus.set_loop()
-        self._bus.on(_EVENT_OPEN, self._on_open_request)
-        self._bus.on(_EVENT_CLOSE, self._on_close_request)
+        self._listeners = [
+            self._bus.add_listener("Trading Service", EventType.POSITION_OPEN_REQUEST, self._on_open_request),
+            self._bus.add_listener("Trading Service", EventType.POSITION_CLOSE, self._on_close_request),
+        ]
         self._mark_running()
         logger.info("TradingService: subscribed and running")
 
@@ -242,8 +235,9 @@ class TradingService(Service):
         """Unsubscribe from bus events and cancel in-flight handlers."""
         if self._status in (ServiceStatus.STOPPED, ServiceStatus.PAUSED):
             return
-        self._bus.off(_EVENT_OPEN, self._on_open_request)
-        self._bus.off(_EVENT_CLOSE, self._on_close_request)
+        for listener in self._listeners:
+            self._bus.remove_listener(listener)
+        self._listeners.clear()
         await self._cancel_pending()
         self._mark_stopped()
         logger.info("TradingService: stopped")
@@ -402,7 +396,7 @@ class TradingService(Service):
                 req.run_id[:8],
                 len(legs_data),
             )
-            self._bus.emit(_EVENT_OPENED, {"position_id": position.id})
+            self._bus.emit(EventType.POSITION_OPENED, {"position_id": position.id})
         finally:
             await conn.close()
 
@@ -576,7 +570,7 @@ class TradingService(Service):
             close_fee,
         )
         self._bus.emit(
-            _EVENT_CLOSED,
+            EventType.POSITION_CLOSED,
             {
                 "position_id": position_id,
                 "token_id": token_id,

@@ -52,7 +52,10 @@ Example
 from __future__ import annotations
 
 import asyncio
+import enum
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
@@ -60,6 +63,54 @@ from loguru import logger
 # Type alias for event handlers. Supports both sync (returns None) and
 # async (returns a Coroutine) callables.
 EventHandler = Callable[[Any], Any]
+
+
+# ---------------------------------------------------------------------------
+# Event type constants (single source of truth for the entire process)
+# ---------------------------------------------------------------------------
+
+
+class EventType(enum.StrEnum):
+    """Well-known event type strings used across services.
+
+    Values are usable as plain strings (``str`` mixin), so they can be
+    passed directly to :meth:`EventBus.on` / :meth:`EventBus.emit` /
+    :func:`get_bus`.
+    """
+
+    POSITION_OPEN_REQUEST = "position_open_request"
+    POSITION_CLOSE = "position_close"
+    POSITION_OPENED = "position_opened"
+    POSITION_CLOSED = "position_closed"
+
+
+# ---------------------------------------------------------------------------
+# Listener abstraction
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Listener:
+    """A registered event-bus subscriber with introspection metadata.
+
+    One listener represents a single ``(name, event_type, handler)``
+    triple. A service that subscribes to multiple events creates one
+    :class:`Listener` per event.
+
+    Attributes:
+        name: Human-readable subscriber name (e.g. ``"Trading Service"``).
+        event_type: The event type string this listener subscribes to.
+        handler: The callable invoked when *event_type* is emitted.
+        created_at: When this listener was registered (UTC).
+        last_received_at: When *handler* was last called, or ``None``
+            if it has never been invoked.
+    """
+
+    name: str
+    event_type: str
+    handler: EventHandler
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    last_received_at: datetime | None = None
 
 
 class EventBus:
@@ -81,6 +132,7 @@ class EventBus:
 
     def __init__(self) -> None:
         self._subscribers: dict[str, list[EventHandler]] = {}
+        self._listeners: dict[str, list[Listener]] = {}
         self._failed_emits: int = 0
         self._main_loop: asyncio.AbstractEventLoop | None = None
 
@@ -118,6 +170,55 @@ class EventBus:
         if handlers is not None and handler in handlers:
             handlers.remove(handler)
 
+    def add_listener(
+        self,
+        name: str,
+        event_type: str,
+        handler: EventHandler,
+    ) -> Listener:
+        """Register a named listener and subscribe its handler.
+
+        Combines subscription (:meth:`on`) with metadata tracking for
+        the Telegram listeners status view.
+
+        Args:
+            name: Human-readable subscriber name (e.g. ``"Trading Service"``).
+            event_type: Event type string to subscribe to.
+            handler: Callable to invoke when *event_type* is emitted.
+
+        Returns:
+            The created :class:`Listener` instance (the caller does not
+            need to hold a reference; :meth:`remove_listener` matches
+            by identity).
+        """
+        listener = Listener(name=name, event_type=event_type, handler=handler)
+        self._listeners.setdefault(event_type, []).append(listener)
+        self.on(event_type, handler)
+        return listener
+
+    def remove_listener(self, listener: Listener) -> None:
+        """Unsubscribe a previously registered listener.
+
+        Matches by identity (the exact :class:`Listener` instance
+        returned by :meth:`add_listener`). Idempotent: calling
+        ``remove_listener`` twice for the same listener is a no-op.
+        """
+        listeners = self._listeners.get(listener.event_type)
+        if listeners is not None and listener in listeners:
+            listeners.remove(listener)
+        self.off(listener.event_type, listener.handler)
+
+    def get_listeners(self) -> list[Listener]:
+        """Return a flat list of all registered listeners.
+
+        The returned list is a snapshot — mutating it does not affect
+        the bus's internal state.
+        """
+        result: list[Listener] = []
+        for ll in self._listeners.values():
+            result.extend(ll)
+        return result
+
     def emit(self, event_type: str, payload: Any) -> None:
         """Fire *payload* to all subscribers of *event_type*.
 
@@ -128,6 +229,7 @@ class EventBus:
         A handler that raises is caught and logged; the next handler
         is still called. The publisher never sees subscriber errors.
         """
+        now = datetime.now(UTC)
         for handler in list(self._subscribers.get(event_type, ())):
             try:
                 if asyncio.iscoroutinefunction(handler):
@@ -140,6 +242,8 @@ class EventBus:
                     "EventBus: handler for %r raised",
                     event_type,
                 )
+        for listener in self._listeners.get(event_type, ()):
+            listener.last_received_at = now
 
     def _emit_async(self, handler: EventHandler, payload: Any) -> None:
         """Schedule an async handler on the appropriate event loop."""
@@ -165,13 +269,14 @@ class EventBus:
             asyncio.run_coroutine_threadsafe(handler(payload), loop)
 
     def clear(self) -> None:
-        """Remove all subscribers.
+        """Remove all subscribers and listeners.
 
         Defensive cleanup. Called on shutdown so the bus does not
         hold references to dead handlers if a service fails to
         unsubscribe in its ``finally`` block.
         """
         self._subscribers.clear()
+        self._listeners.clear()
 
     def subscribers(self, event_type: str) -> list[EventHandler]:
         """Return a copy of the subscriber list for *event_type*.
@@ -230,4 +335,4 @@ def reset_bus() -> None:
     _bus_instance = None
 
 
-__all__ = ["EventBus", "EventHandler", "get_bus", "reset_bus"]
+__all__ = ["EventBus", "EventHandler", "EventType", "Listener", "get_bus", "reset_bus"]

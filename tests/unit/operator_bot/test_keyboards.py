@@ -341,11 +341,11 @@ def _make_snapshot(
 
 
 class TestStatusMenuKeyboard:
-    """The Status submenu: Jobs + Services + back to the main menu."""
+    """The Status submenu: Jobs + Services + Listeners + back to the main menu."""
 
-    def test_three_rows(self) -> None:
+    def test_four_rows(self) -> None:
         kb = status_menu_keyboard()
-        assert len(kb.inline_keyboard) == 3
+        assert len(kb.inline_keyboard) == 4
         for row in kb.inline_keyboard:
             assert len(row) == 1
 
@@ -362,10 +362,17 @@ class TestStatusMenuKeyboard:
         cb = StatusCallback.unpack(kb.inline_keyboard[1][0].callback_data)
         assert cb.action == "services"
 
+    def test_listeners_button(self) -> None:
+        """A 'Listeners' button opens the listeners view."""
+        kb = status_menu_keyboard()
+        assert "Listeners" in kb.inline_keyboard[2][0].text
+        cb = StatusCallback.unpack(kb.inline_keyboard[2][0].callback_data)
+        assert cb.action == "listeners"
+
     def test_back_button(self) -> None:
         kb = status_menu_keyboard()
-        assert "Main menu" in kb.inline_keyboard[2][0].text
-        cb = StatusCallback.unpack(kb.inline_keyboard[2][0].callback_data)
+        assert "Main menu" in kb.inline_keyboard[3][0].text
+        cb = StatusCallback.unpack(kb.inline_keyboard[3][0].callback_data)
         assert cb.action == "main"
 
     def test_all_callback_data_under_64_bytes(self) -> None:

@@ -184,6 +184,12 @@ def status_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text="🎧 Listeners",
+                    callback_data=StatusCallback(action="listeners").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="↩️ Main menu",
                     callback_data=StatusCallback(action="main").pack(),
                 )
@@ -287,6 +293,37 @@ def services_keyboard(services: list[ServiceSnapshot]) -> InlineKeyboardMarkup:
     )
 
 
+def listeners_keyboard() -> InlineKeyboardMarkup:
+    """Build the listeners status keyboard.
+
+    The listeners view is **read-only** — it shows which services are
+    subscribed to which event-bus events and when the last event was
+    received. The keyboard carries only navigation:
+
+    - one row: "🔁 Refresh"
+    - one row: "↩️ Status menu"
+
+    Returns:
+        An :class:`InlineKeyboardMarkup` with two rows.
+    """
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔁 Refresh",
+                    callback_data=StatusCallback(action="listeners").pack(),
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="↩️ Status menu",
+                    callback_data=StatusCallback(action="menu").pack(),
+                )
+            ],
+        ]
+    )
+
+
 def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
     """Confirmation keyboard for destructive batch actions.
 
@@ -345,6 +382,7 @@ def statistics_keyboard() -> InlineKeyboardMarkup:
 
 __all__ = [
     "confirm_keyboard",
+    "listeners_keyboard",
     "main_menu_keyboard",
     "positions_keyboard",
     "scheduler_keyboard",

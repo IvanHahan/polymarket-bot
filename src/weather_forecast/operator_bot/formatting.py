@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from weather_forecast.events import Listener
 from weather_forecast.jobs import JobSnapshot
 from weather_forecast.models.position import Position
 from weather_forecast.operator.models import (
@@ -232,6 +233,42 @@ def format_services(services: list[ServiceSnapshot]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Listeners status
+# ---------------------------------------------------------------------------
+
+
+def format_listeners(listeners: list[Listener]) -> str:
+    """Render the live event-bus listeners as a MarkdownV2 message.
+
+    Listeners are grouped by service name.  Each group shows the
+    event type(s) the service subscribes to and the last time each
+    event was received.
+
+    Args:
+        listeners: Flat list of :class:`Listener` from
+            ``EventBus.get_listeners()``.
+
+    Returns:
+        A MarkdownV2-safe string. An empty list yields a "no listeners"
+        stub so the keyboard still renders.
+    """
+    if not listeners:
+        return "*Listeners*\n\n_No registered listeners\\._"
+
+    grouped: dict[str, list[Listener]] = {}
+    for listener in listeners:
+        grouped.setdefault(listener.name, []).append(listener)
+
+    lines: list[str] = ["*Listeners*", ""]
+    for name in sorted(grouped, key=str.casefold):
+        lines.append(f"*{escape_md2(name)}*")
+        for listener in grouped[name]:
+            last = _fmt_dt(listener.last_received_at)
+            lines.append(f"   `{escape_md2(listener.event_type)}` · last: {last}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Statistics
 # ---------------------------------------------------------------------------
 
@@ -312,6 +349,7 @@ __all__ = [
     "escape_md2",
     "format_close_result",
     "format_close_results",
+    "format_listeners",
     "format_positions",
     "format_scheduler",
     "format_services",

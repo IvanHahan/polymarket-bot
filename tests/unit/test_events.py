@@ -7,7 +7,7 @@ from typing import Any
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.events import EventBus
+from weather_forecast.events import EventBus, Listener
 
 
 def _noop(_payload: Any) -> None:
@@ -333,3 +333,99 @@ class TestContains:
     def test_event_type_absent_before_subscribe(self) -> None:
         bus = EventBus()
         assert "never_subscribed" not in bus
+
+
+# ---------------------------------------------------------------------------
+# add_listener / remove_listener / get_listeners
+# ---------------------------------------------------------------------------
+
+
+class TestListeners:
+    def test_add_listener_returns_listener(self) -> None:
+        bus = EventBus()
+        listener = bus.add_listener("Test Service", "test_event", _noop)
+        assert isinstance(listener, Listener)
+        assert listener.name == "Test Service"
+        assert listener.event_type == "test_event"
+        assert listener.handler is _noop
+        assert listener.last_received_at is None
+
+    def test_add_listener_also_creates_subscriber(self) -> None:
+        bus = EventBus()
+        bus.add_listener("Test Service", "test_event", _noop)
+        assert bus.subscribers("test_event") == [_noop]
+        assert "test_event" in bus
+
+    def test_get_listeners_returns_flat_list(self) -> None:
+        bus = EventBus()
+        def a(_p: Any) -> None: ...
+        def b(_p: Any) -> None: ...
+        l1 = bus.add_listener("Svc1", "evt_a", a)
+        l2 = bus.add_listener("Svc2", "evt_b", b)
+        result = bus.get_listeners()
+        assert l1 in result
+        assert l2 in result
+        assert len(result) == 2
+
+    def test_get_listeners_returns_snapshot(self) -> None:
+        bus = EventBus()
+        bus.add_listener("Svc", "evt", _noop)
+        snapshot = bus.get_listeners()
+        snapshot.clear()
+        assert len(bus.get_listeners()) == 1
+
+    def test_remove_listener_unsubscribes_and_removes(self) -> None:
+        bus = EventBus()
+        listener = bus.add_listener("Svc", "evt", _noop)
+        bus.remove_listener(listener)
+        assert bus.subscribers("evt") == []
+        assert bus.get_listeners() == []
+
+    def test_remove_listener_is_idempotent(self) -> None:
+        bus = EventBus()
+        listener = bus.add_listener("Svc", "evt", _noop)
+        bus.remove_listener(listener)
+        bus.remove_listener(listener)  # second call should not raise
+
+    def test_multiple_listeners_same_service_different_events(self) -> None:
+        bus = EventBus()
+        def h1(_p: Any) -> None: ...
+        def h2(_p: Any) -> None: ...
+        l1 = bus.add_listener("Svc", "evt_a", h1)
+        l2 = bus.add_listener("Svc", "evt_b", h2)
+        assert len(bus.get_listeners()) == 2
+        bus.remove_listener(l1)
+        assert len(bus.get_listeners()) == 1
+        assert bus.get_listeners()[0] is l2
+
+    def test_two_listeners_same_event_same_service(self) -> None:
+        bus = EventBus()
+        def h1(_p: Any) -> None: ...
+        def h2(_p: Any) -> None: ...
+        bus.add_listener("Svc", "evt", h1)
+        bus.add_listener("Svc", "evt", h2)
+        assert len(bus.get_listeners()) == 2
+
+    def test_clear_also_clears_listeners(self) -> None:
+        bus = EventBus()
+        bus.add_listener("Svc", "evt", _noop)
+        bus.clear()
+        assert bus.get_listeners() == []
+        assert bus.subscribers("evt") == []
+
+    def test_last_received_at_is_none_initially(self) -> None:
+        bus = EventBus()
+        listener = bus.add_listener("Svc", "evt", _noop)
+        assert listener.last_received_at is None
+
+    def test_last_received_at_updated_on_emit(self) -> None:
+        bus = EventBus()
+        listener = bus.add_listener("Svc", "evt", _noop)
+        bus.emit("evt", None)
+        assert listener.last_received_at is not None
+
+    def test_last_received_at_not_updated_for_other_events(self) -> None:
+        bus = EventBus()
+        listener = bus.add_listener("Svc", "evt_a", _noop)
+        bus.emit("evt_b", None)
+        assert listener.last_received_at is None

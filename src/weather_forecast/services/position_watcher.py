@@ -22,21 +22,13 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from weather_forecast.events import get_bus
+from weather_forecast.events import EventType, Listener, get_bus
 from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
     from weather_forecast.services.position_monitor import PositionMonitorService
 
 from loguru import logger
-
-# ---------------------------------------------------------------------------
-# Event type constants
-# ---------------------------------------------------------------------------
-
-_EVENT_OPENED = "position_opened"
-_EVENT_CLOSED = "position_closed"
-
 
 # ---------------------------------------------------------------------------
 # Service
@@ -59,13 +51,16 @@ class PositionWatcher(Service):
         super().__init__("position_watcher", "Position Watcher")
         self._monitor = monitor
         self._bus = get_bus()
+        self._listeners: list[Listener] = []
         self._gate = asyncio.Event()
 
     async def _run(self) -> None:
         """Subscribe to position events and block until cancelled."""
         self._bus.set_loop()
-        self._bus.on(_EVENT_OPENED, self._on_change)
-        self._bus.on(_EVENT_CLOSED, self._on_change)
+        self._listeners = [
+            self._bus.add_listener("Position Watcher", EventType.POSITION_OPENED, self._on_change),
+            self._bus.add_listener("Position Watcher", EventType.POSITION_CLOSED, self._on_change),
+        ]
 
         self._mark_running()
         logger.info("PositionWatcher: subscribed and running")
@@ -73,8 +68,9 @@ class PositionWatcher(Service):
         try:
             await self._gate.wait()
         finally:
-            self._bus.off(_EVENT_OPENED, self._on_change)
-            self._bus.off(_EVENT_CLOSED, self._on_change)
+            for listener in self._listeners:
+                self._bus.remove_listener(listener)
+            self._listeners.clear()
             logger.info("PositionWatcher: stopped")
 
     async def _on_change(self, _payload: Any) -> None:

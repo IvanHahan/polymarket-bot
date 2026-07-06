@@ -24,7 +24,7 @@ from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
 from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
-from weather_forecast.events import get_bus
+from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import fetch_ensemble
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
@@ -543,7 +543,7 @@ class WeatherStrategy(Strategy):
 
         # ---- Emit signal ----
         get_bus().emit(
-            "position_open_request",
+            EventType.POSITION_OPEN_REQUEST,
             {
                 "run_id": run_id,
                 "legs": [

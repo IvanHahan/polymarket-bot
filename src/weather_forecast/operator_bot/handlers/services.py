@@ -19,21 +19,22 @@ the operator.
 
 from __future__ import annotations
 
-
 from aiogram import F, Router
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup
 from loguru import logger
 
+from weather_forecast.events import get_bus
 from weather_forecast.operator_bot.callbacks import StatusCallback
-from weather_forecast.operator_bot.formatting import format_services
-from weather_forecast.operator_bot.keyboards import services_keyboard
+from weather_forecast.operator_bot.formatting import format_listeners, format_services
+from weather_forecast.operator_bot.keyboards import listeners_keyboard, services_keyboard
 from weather_forecast.services.registry import ServiceRegistry
 
 
 def build_services_router() -> Router:
-    """Return a fresh Router with the services status handler."""
+    """Return a fresh Router with the services + listeners status handlers."""
     r = Router(name="operator.services")
     r.callback_query.register(on_services_view, StatusCallback.filter(F.action == "services"))
+    r.callback_query.register(on_listeners_view, StatusCallback.filter(F.action == "listeners"))
     return r
 
 
@@ -59,6 +60,27 @@ async def _safe_edit(callback: CallbackQuery, text: str, keyboard: InlineKeyboar
         await callback.message.answer(text, reply_markup=keyboard)  # type: ignore[union-attr]
 
 
+def _render_listeners() -> tuple[str, InlineKeyboardMarkup]:
+    """Build the (text, keyboard) pair for the listeners status view."""
+    listeners = get_bus().get_listeners()
+    return format_listeners(listeners), listeners_keyboard()
+
+
+async def on_listeners_view(callback: CallbackQuery) -> None:
+    """Open the listeners status view (``status:listeners`` / Refresh)."""
+    if callback.message is None:
+        await callback.answer()
+        return
+    try:
+        text, keyboard = _render_listeners()
+    except Exception:  # noqa: BLE001
+        logger.exception("on_listeners_view failed")
+        await callback.answer("Operation failed: internal error", show_alert=True)
+        return
+    await _safe_edit(callback, text, keyboard)
+    await callback.answer()
+
+
 async def on_services_view(callback: CallbackQuery, registry: ServiceRegistry) -> None:
     """Open the services status view (``status:services`` / Refresh)."""
     if callback.message is None:
@@ -74,4 +96,4 @@ async def on_services_view(callback: CallbackQuery, registry: ServiceRegistry) -
     await callback.answer()
 
 
-__all__ = ["build_services_router", "on_services_view"]
+__all__ = ["build_services_router", "on_listeners_view", "on_services_view"]

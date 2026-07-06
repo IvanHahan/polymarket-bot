@@ -60,7 +60,7 @@ from websockets.exceptions import ConnectionClosed
 from weather_forecast.db import async_connection
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.engine.fees import compute_taker_fee
-from weather_forecast.events import get_bus
+from weather_forecast.events import EventType, get_bus
 from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.services.service import Service, ServiceStatus
 
@@ -514,7 +514,7 @@ class PositionMonitorService(Service):
         current midpoint, so only the ``position_id`` is needed.
         """
         self._bus.emit(
-            "position_close",
+            EventType.POSITION_CLOSE,
             {"position_id": signal.position_id},
         )
 
