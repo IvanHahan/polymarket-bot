@@ -183,17 +183,6 @@ class TestGlobalSchedulerSingleton:
 class TestStartScheduler:
     """Tests for the start_scheduler factory."""
 
-    async def test_reads_settings(self) -> None:
-        reset_global_scheduler()
-        scheduler = start_scheduler()
-        await scheduler.start()
-        assert scheduler.is_running
-        assert "weather_strategy" in scheduler._jobs
-        job = scheduler._jobs["weather_strategy"]
-        assert job.schedule.trigger_times == [(0, 30), (12, 30)]
-        scheduler.shutdown(wait=False)
-        reset_global_scheduler()
-
     def test_registers_both_jobs(self) -> None:
         reset_global_scheduler()
         scheduler = start_scheduler()

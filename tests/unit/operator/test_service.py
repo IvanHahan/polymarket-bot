@@ -83,6 +83,7 @@ async def _seed_open_position(
     current_price: float | None = None,
     exit_price: float | None = None,
     cost_usdc: float = 1.0,
+    shares: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
@@ -126,7 +127,7 @@ async def _seed_open_position(
                     direction,
                     entry_price,
                     cost_usdc,
-                    2.0,
+                    shares,
                     fee_rate,
                     fees_paid,
                 ),
@@ -150,7 +151,7 @@ async def _seed_open_position(
                     entry_price,
                     current_price,
                     cost_usdc,
-                    2.0,
+                    shares,
                     fee_rate,
                     fees_paid,
                 ),
@@ -170,6 +171,7 @@ async def _seed_closed_position(
     entry_price: float = 0.50,
     exit_price: float = 0.55,
     cost_usdc: float = 1.0,
+    shares: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
@@ -196,7 +198,7 @@ async def _seed_closed_position(
                 (id, position_id, condition_id, token_id, direction,
                  entry_price, exit_price, cost_usdc, shares, status, fee_rate, fees_paid,
                  opened_at, closed_at, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
                     '2026-07-03 00:00:00', '2026-07-03 12:00:00', 'order-1')
             """,
             (
@@ -208,7 +210,7 @@ async def _seed_closed_position(
                 entry_price,
                 exit_price,
                 cost_usdc,
-                2.0,
+                shares,
                 fee_rate,
                 fees_paid,
             ),
@@ -683,6 +685,7 @@ async def _seed_closed_position(
     entry_price: float,
     exit_price: float,
     cost_usdc: float = 1.0,
+    shares: float = 1.0,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
 ) -> None:
@@ -713,7 +716,7 @@ async def _seed_closed_position(
                 (id, position_id, condition_id, token_id, direction,
                  entry_price, exit_price, cost_usdc, shares, status, fee_rate, fees_paid,
                  opened_at, closed_at, order_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?,
                     '2026-07-01 12:00:00', '2026-07-02 12:00:00', 'order-1')
             """,
             (
@@ -725,7 +728,7 @@ async def _seed_closed_position(
                 entry_price,
                 exit_price,
                 cost_usdc,
-                2.0,
+                shares,
                 fee_rate,
                 fees_paid,
             ),
@@ -751,7 +754,7 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # YES entry 0.50 size 2, current 0.70 -> profit = (0.70-0.50)*2 = 0.40
+        # YES cost 2.0, entry 0.50, current 0.70 -> profit = 2.0 * (0.70/0.50 - 1) = 0.80
         await _seed_open_position(
             seed, position_id=1, current_price=0.70, entry_price=0.50, cost_usdc=2.0
         )
@@ -766,8 +769,8 @@ class TestComputeStatistics:
         )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
-        assert view.unrealized_pnl == pytest.approx(0.40)
-        assert view.pnl == pytest.approx(0.40)
+        assert view.unrealized_pnl == pytest.approx(0.80)
+        assert view.pnl == pytest.approx(0.80)
         assert view.open_count == 1
         assert view.closed_count == 0
 
@@ -776,7 +779,7 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # NO direction: entry 0.50, current 0.30 -> profit = (0.50-0.30)*1 = 0.20
+        # NO cost 1.0, entry 0.50, current 0.30 -> profit = 1.0 * (1 - 0.30/0.50) = 0.40
         await _seed_open_position(
             seed,
             position_id=2,
@@ -796,8 +799,8 @@ class TestComputeStatistics:
         )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
-        assert view.unrealized_pnl == pytest.approx(0.20)
-        assert view.pnl == pytest.approx(0.20)
+        assert view.unrealized_pnl == pytest.approx(0.40)
+        assert view.pnl == pytest.approx(0.40)
 
     async def test_open_position_without_current_price_excluded(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -825,7 +828,7 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # BUY entry 0.50, exit 0.80, size 2 -> profit = (0.80-0.50)*2 = 0.60
+        # BUY cost 2.0, entry 0.50, exit 0.80 -> profit = 2.0 * (0.80/0.50 - 1) = 1.20
         await _seed_closed_position(
             seed,
             position_id=10,
@@ -846,9 +849,9 @@ class TestComputeStatistics:
         )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
-        assert view.realized_profit == pytest.approx(0.60)
+        assert view.realized_profit == pytest.approx(1.20)
         assert view.realized_loss == 0.0
-        assert view.pnl == pytest.approx(0.60)
+        assert view.pnl == pytest.approx(1.20)
         assert view.closed_count == 1
 
     async def test_closed_buy_loss_goes_to_realized_loss_negative(
@@ -856,7 +859,7 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # BUY entry 0.50, exit 0.30, size 2 -> loss = (0.30-0.50)*2 = -0.40
+        # BUY cost 2.0, entry 0.50, exit 0.30 -> loss = 2.0 * (0.30/0.50 - 1) = -0.80
         await _seed_closed_position(
             seed,
             position_id=11,
@@ -878,15 +881,15 @@ class TestComputeStatistics:
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
         assert view.realized_profit == 0.0
-        assert view.realized_loss == pytest.approx(-0.40)
-        assert view.pnl == pytest.approx(-0.40)
+        assert view.realized_loss == pytest.approx(-0.80)
+        assert view.pnl == pytest.approx(-0.80)
 
     async def test_closed_sell_profit_uses_inverse_formula(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # SELL entry 0.50, exit 0.20, size 1 -> profit = (0.50-0.20)*1 = 0.30
+        # SELL cost 1.0, entry 0.50, exit 0.20 -> profit = 1.0 * (1 - 0.20/0.50) = 0.60
         await _seed_closed_position(
             seed,
             position_id=12,
@@ -908,7 +911,7 @@ class TestComputeStatistics:
         )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
-        assert view.realized_profit == pytest.approx(0.30)
+        assert view.realized_profit == pytest.approx(0.60)
         assert view.realized_loss == 0.0
 
     async def test_pnl_equals_sum_of_components(
@@ -949,13 +952,13 @@ class TestComputeStatistics:
         )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
-        # unrealized = (0.80-0.50)*1 = 0.30
-        # realized_profit = (0.70-0.50)*2 = 0.40
-        # realized_loss = (0.40-0.50)*1 = -0.10
-        assert view.unrealized_pnl == pytest.approx(0.30)
-        assert view.realized_profit == pytest.approx(0.40)
-        assert view.realized_loss == pytest.approx(-0.10)
-        assert view.pnl == pytest.approx(0.60)
+        # unrealized = 1.0 * (0.80/0.50 - 1) = 0.60
+        # realized_profit = 2.0 * (0.70/0.50 - 1) = 0.80
+        # realized_loss = 1.0 * (0.40/0.50 - 1) = -0.20
+        assert view.unrealized_pnl == pytest.approx(0.60)
+        assert view.realized_profit == pytest.approx(0.80)
+        assert view.realized_loss == pytest.approx(-0.20)
+        assert view.pnl == pytest.approx(1.20)
         assert view.pnl == pytest.approx(
             view.unrealized_pnl + view.realized_profit + view.realized_loss
         )
@@ -1017,9 +1020,9 @@ class TestComputeStatisticsFees:
         """
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # unrealized (gross) = (0.60-0.50)*2 = 0.20
+        # unrealized (gross) = 2.0 * (0.60/0.50 - 1) = 0.40
         # open fee = 2 * 0.05 * 0.5 * 0.5 = 0.025
-        # unrealized (net) = 0.20 - 0.025 = 0.175
+        # unrealized (net) = 0.40 - 0.025 = 0.375
         await _seed_open_position(
             seed,
             position_id=1,
@@ -1040,9 +1043,9 @@ class TestComputeStatisticsFees:
         )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
-        assert view.unrealized_pnl == pytest.approx(0.175)
+        assert view.unrealized_pnl == pytest.approx(0.375)
         assert view.fees_paid == pytest.approx(0.025)
-        assert view.pnl == pytest.approx(0.175)
+        assert view.pnl == pytest.approx(0.375)
 
     async def test_closed_position_fees_are_cumulative(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -1050,9 +1053,9 @@ class TestComputeStatisticsFees:
         """A closed position's ``fees_paid`` is the cumulative open-leg + close-leg."""
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # realized (gross) = (0.80-0.50)*1 = 0.30
+        # realized (gross) = 1.0 * (0.80/0.50 - 1) = 0.60
         # total fee = 0.0125 + 0.008 = 0.0205
-        # realized (net) = 0.30 - 0.0205 = 0.2795
+        # realized (net) = 0.60 - 0.0205 = 0.5795
         await _seed_closed_position(
             seed,
             position_id=1,
@@ -1077,8 +1080,8 @@ class TestComputeStatisticsFees:
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
         assert view.fees_paid == pytest.approx(0.0205)
-        assert view.realized_profit == pytest.approx(0.2795)
-        assert view.pnl == pytest.approx(0.2795)
+        assert view.realized_profit == pytest.approx(0.5795)
+        assert view.pnl == pytest.approx(0.5795)
 
     async def test_pre_fee_trading_contributes_zero_to_fees_paid(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -1110,7 +1113,7 @@ class TestComputeStatisticsFees:
         view = await service.compute_statistics()
         assert view.fees_paid == 0.0
         # PnL is gross (no fees recorded pre-fee-tracking)
-        assert view.realized_profit == pytest.approx(0.20)
+        assert view.realized_profit == pytest.approx(0.40)
 
     async def test_additive_check_with_fees(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -1118,7 +1121,7 @@ class TestComputeStatisticsFees:
         """``pnl`` = sum of per-position net P&L components (already net of fees)."""
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # Open: BUY 0.50 -> 0.80, size 1, fees 0.0125 -> net 0.30-0.0125 = 0.2875
+        # Open: BUY 0.50 -> 0.80, cost 1.0, fees 0.0125 -> net 0.60-0.0125 = 0.5875
         await _seed_open_position(
             seed,
             position_id=1,
@@ -1129,7 +1132,7 @@ class TestComputeStatisticsFees:
             fee_rate=0.05,
             fees_paid=0.0125,
         )
-        # Closed winner: BUY 0.50 -> 0.70, size 2, total fees 0.046 -> net 0.40-0.046 = 0.354
+        # Closed winner: BUY 0.50 -> 0.70, cost 2.0, total fees 0.046 -> net 0.80-0.046 = 0.754
         await _seed_closed_position(
             seed,
             position_id=2,
@@ -1141,7 +1144,7 @@ class TestComputeStatisticsFees:
             fee_rate=0.05,
             fees_paid=0.046,  # 0.025 open + 0.021 close
         )
-        # Closed loser: BUY 0.50 -> 0.30, size 1, total fees 0.023 -> net -0.20-0.023 = -0.223
+        # Closed loser: BUY 0.50 -> 0.30, cost 1.0, total fees 0.023 -> net -0.40-0.023 = -0.423
         await _seed_closed_position(
             seed,
             position_id=3,
@@ -1166,9 +1169,9 @@ class TestComputeStatisticsFees:
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
         # Per-position P&L (already net of fees via _row_pnl)
-        assert view.unrealized_pnl == pytest.approx(0.2875)
-        assert view.realized_profit == pytest.approx(0.354)
-        assert view.realized_loss == pytest.approx(-0.223)
+        assert view.unrealized_pnl == pytest.approx(0.5875)
+        assert view.realized_profit == pytest.approx(0.754)
+        assert view.realized_loss == pytest.approx(-0.423)
         # Total fees across the three positions
         assert view.fees_paid == pytest.approx(0.0125 + 0.046 + 0.023)
         # PnL is the sum of the (already net) components — no

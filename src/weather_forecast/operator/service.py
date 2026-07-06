@@ -188,7 +188,7 @@ class OperatorService:
         realized_loss = 0.0
         closed_fees = 0.0
         for r in closed_rows:
-            pos = _row_to_position(r["position"], r["legs"])
+            pos = Position.from_db_rows(r["position"], r["legs"])
             for leg in pos.legs:
                 pnl = self._leg_pnl(leg)
                 if pnl is not None:
