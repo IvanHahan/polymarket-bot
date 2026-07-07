@@ -446,24 +446,55 @@ class TestServiceLifecycle:
                 await svc.stop()
         assert svc.status == ServiceStatus.STOPPED
 
-    async def test_start_with_no_positions_does_not_start_ws(self) -> None:
+    async def test_start_with_no_positions_stays_stopped(self) -> None:
         with _patched_db([]), _ws_cm([[]]):
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
-                assert svc.status == ServiceStatus.RUNNING
+                assert svc.status == ServiceStatus.STOPPED
                 assert svc.has_positions is False
                 # WS sub-task should not have been started
                 assert svc._ws_task is None
             finally:
                 await svc.stop()
 
-    async def test_db_error_during_refresh_keeps_running(self) -> None:
+    async def test_db_error_during_start_stays_stopped(self) -> None:
         with _patched_db_raising(), _ws_cm([[]]):
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
+                assert svc.status == ServiceStatus.STOPPED
+                assert svc.has_positions is False
+            finally:
+                await svc.stop()
+
+    async def test_refresh_transitions_to_running_when_positions_appear(self) -> None:
+        pos = _position(legs=[_leg(token_id="tk-1")])
+        with _patched_db([]), _ws_cm([[]]):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            assert svc.status == ServiceStatus.STOPPED
+            assert svc.has_positions is False
+        # Now positions appear — simulate a position_opened event.
+        with _patched_db([pos]), _ws_cm([[]]):
+            await svc.refresh()
+            try:
                 assert svc.status == ServiceStatus.RUNNING
+                assert svc.has_positions is True
+            finally:
+                await svc.stop()
+
+    async def test_refresh_transitions_to_stopped_when_positions_vanish(self) -> None:
+        pos = _position(legs=[_leg(token_id="tk-1")])
+        with _patched_db([pos]), _ws_cm([[]]):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            assert svc.status == ServiceStatus.RUNNING
+        # Now positions vanish — simulate a position_closed event.
+        with _patched_db([]), _ws_cm([[]]):
+            await svc.refresh()
+            try:
+                assert svc.status == ServiceStatus.STOPPED
                 assert svc.has_positions is False
             finally:
                 await svc.stop()
