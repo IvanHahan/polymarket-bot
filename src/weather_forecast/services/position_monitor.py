@@ -281,6 +281,7 @@ class PositionMonitorService(Service):
         self._bus = get_bus()
         self._ws: Any | None = None
         self._ws_task: asyncio.Task[None] | None = None
+        self._pending_price_persists: dict[int, asyncio.Task[None]] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle (overrides the base class — see ADR-008)
@@ -423,7 +424,7 @@ class PositionMonitorService(Service):
                         await ws.send(json.dumps({**_SUBSCRIBE_TEMPLATE, "market": cid}))
                     backoff = _INITIAL_BACKOFF_SECONDS
                     async for message in ws:
-                        self._handle_message(message)
+                        await self._handle_message(message)
             except ConnectionClosed as exc:
                 logger.warning(
                     "PositionMonitor: WS closed ({}); reconnecting in {:.1f}s",
@@ -445,7 +446,7 @@ class PositionMonitorService(Service):
     # Message handling
     # ------------------------------------------------------------------
 
-    def _handle_message(self, message: str | bytes) -> None:
+    async def _handle_message(self, message: str | bytes) -> None:
         """Parse a WebSocket message and check exit conditions.
 
         When an exit is detected, emits ``position_exit`` on the bus
@@ -453,6 +454,9 @@ class PositionMonitorService(Service):
         ``TradingService`` consumes ``position_exit``, closes the
         position, and emits ``position_closed`` — the watcher forwards
         it to :meth:`refresh`, which realigns the watch list with the DB.
+
+        The leg's ``current_price`` is persisted to the DB on every tick
+        so the operator Telegram UI sees live P&L on refresh.
         """
         if isinstance(message, bytes):
             try:
@@ -484,11 +488,19 @@ class PositionMonitorService(Service):
         # state is immutable), so we bypass the freeze with
         # ``object.__setattr__`` — this is the canonical Pydantic
         # idiom for in-place mutation of a frozen model and is safe
-        # because the model is local to this service. The DB is
-        # updated separately by the operator service's
-        # ``_fetch_and_update_current_price`` for UI display; the
-        # monitor's job is the in-memory tick state.
+        # because the model is local to this service.
         object.__setattr__(leg, "current_price", current_price)
+
+        # Persist to DB so the Telegram Refresh button shows live P&L.
+        # Fire-and-forget with a per-leg in-flight guard: skip if the
+        # previous write for this leg hasn't completed yet.
+        leg_id = leg.id
+        if leg_id not in self._pending_price_persists:
+            task = asyncio.create_task(self._persist_leg_price(leg_id, current_price))
+            self._pending_price_persists[leg_id] = task
+            def _on_persist_done(_task: asyncio.Task[None]) -> None:
+                self._pending_price_persists.pop(leg_id, None)
+            task.add_done_callback(_on_persist_done)
 
         if _should_take_profit(position):
             self._on_exit(
@@ -520,6 +532,18 @@ class PositionMonitorService(Service):
                 )
             )
             self._positions.pop(position.id, None)
+
+    async def _persist_leg_price(self, leg_id: int, price: float) -> None:
+        """Write the leg's current price to the DB (fire-and-forget)."""
+        try:
+            conn = await async_connection.get_async_connection()
+            try:
+                crud = PositionCrud(conn)
+                await crud.update_leg_price(leg_id, price)
+            finally:
+                await conn.close()
+        except Exception:
+            logger.exception("Persist leg price failed for leg {}", leg_id)
 
     def _find_by_token(
         self,

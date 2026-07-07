@@ -518,7 +518,7 @@ class TestMessageHandling:
             try:
                 # Tick at 0.45 (above target 0.40)
                 msg = json.dumps({"asset_id": "tk-1", "price": "0.45"})
-                svc._handle_message(msg)
+                await svc._handle_message(msg)
                 # Position should be removed from watch list
                 assert svc.has_positions is False
             finally:
@@ -531,7 +531,7 @@ class TestMessageHandling:
             await svc.start()
             try:
                 msg = json.dumps({"asset_id": "unknown-tk", "price": "0.99"})
-                svc._handle_message(msg)
+                await svc._handle_message(msg)
                 # Watch list unchanged
                 assert svc.has_positions is True
             finally:
@@ -543,9 +543,9 @@ class TestMessageHandling:
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
-                svc._handle_message("not json")
-                svc._handle_message(json.dumps({"asset_id": "tk-1"}))  # no price
-                svc._handle_message(json.dumps({"asset_id": "tk-1", "price": "not a number"}))
+                await svc._handle_message("not json")
+                await svc._handle_message(json.dumps({"asset_id": "tk-1"}))  # no price
+                await svc._handle_message(json.dumps({"asset_id": "tk-1", "price": "not a number"}))
                 assert svc.has_positions is True
             finally:
                 await svc.stop()
