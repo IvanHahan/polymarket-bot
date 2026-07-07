@@ -396,6 +396,7 @@ class TradingService(Service):
                 req.run_id[:8],
                 len(legs_data),
             )
+            await conn.commit()
             self._bus.emit(EventType.POSITION_OPENED, {"position_id": position.id})
         finally:
             await conn.close()
@@ -569,6 +570,7 @@ class TradingService(Service):
             exit_price,
             close_fee,
         )
+        await conn.commit()
         self._bus.emit(
             EventType.POSITION_CLOSED,
             {

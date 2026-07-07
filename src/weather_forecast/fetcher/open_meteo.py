@@ -643,6 +643,8 @@ class OpenMeteoClient:
             if archive_name not in archive_models:
                 archive_models.append(archive_name)
 
+        extra_models = [m for m in archive_models if m != "best_match"]
+
         params: dict[str, Any] = {
             "latitude": lat,
             "longitude": lon,
@@ -652,8 +654,8 @@ class OpenMeteoClient:
             "temperature_unit": DEFAULT_TEMPERATURE_UNIT,
             "timezone": DEFAULT_TIMEZONE,
         }
-        if archive_models:
-            params["models"] = ",".join(archive_models)
+        if extra_models:
+            params["models"] = ",".join(extra_models)
 
         raw: dict[str, Any] = await _http_get_with_retry(
             client,

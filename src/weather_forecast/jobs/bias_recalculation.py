@@ -119,7 +119,7 @@ class BiasRecalculationJob(Job):
         end_date = date.today()
         start_date = end_date - timedelta(days=self._config.historical_days)
         logger.info(
-            "Starting bias recalculation for %d city(s) over %s to %s",
+            "Starting bias recalculation for {} city(s) over {} to {}",
             len(cities),
             start_date.isoformat(),
             end_date.isoformat(),

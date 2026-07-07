@@ -19,7 +19,6 @@ See also:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import sqlite3
 from collections.abc import Sequence  # noqa: TC003  (used at runtime in execute)
 from pathlib import Path
@@ -120,6 +119,10 @@ class AsyncSqliteConnection:
         # on success, rollback on exception.
         await asyncio.to_thread(self._conn.__exit__, *exc_info)
 
+    async def commit(self) -> None:
+        """Commit any pending transaction."""
+        await asyncio.to_thread(self._conn.commit)
+
     async def close(self) -> None:
         """Commit any pending transaction, then close the connection.
 
@@ -127,11 +130,7 @@ class AsyncSqliteConnection:
         ``commit()`` so that callers who use ``close()`` directly
         (instead of ``async with``) do not silently lose writes.
         """
-        # Commit first; commit on a closed/clean connection is a no-op.
-        # ``ProgrammingError`` is raised when no transaction is active
-        # or autocommit is on; both are safe to ignore.
-        with contextlib.suppress(sqlite3.ProgrammingError):
-            await asyncio.to_thread(self._conn.commit)
+        await self.commit()
         await asyncio.to_thread(self._conn.close)
 
 
