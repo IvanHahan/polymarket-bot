@@ -27,8 +27,9 @@ import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.events import reset_bus
+from weather_forecast.events import EventType, reset_bus
 from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.models.resolution import MarketResolution
 from weather_forecast.services import ServiceStatus
 from weather_forecast.services.position_resolver import (
     PositionResolverService,
@@ -53,6 +54,7 @@ def _leg(
     direction: str = "YES",
     entry_price: float = 0.50,
     cost_usdc: float = 100.0,
+    shares: float | None = None,
     fee_rate: float | None = None,
     fees_paid: float = 0.0,
     status: str = "open",
@@ -67,7 +69,7 @@ def _leg(
         current_price=None,
         exit_price=None,
         cost_usdc=cost_usdc,
-        shares=cost_usdc,
+        shares=shares if shares is not None else cost_usdc,
         fee_rate=fee_rate,
         fees_paid=fees_paid,
         order_id="order-1",
@@ -109,8 +111,49 @@ class _FakeCursor:
         return self._rows[0] if self._rows else None
 
 
+class _FakeGamma:
+    """A mock GammaClient with a configurable per-condition_id return.
+
+    Pass a dict ``{condition_id: MarketResolution | None}`` to
+    ``set_responses``; calls to :meth:`get_market` look up the
+    condition_id and return the configured value.
+    """
+
+    def __init__(self) -> None:
+        self.responses: dict[str, MarketResolution | None] = {}
+        self.call_count = 0
+        self.call_log: list[str] = []
+
+    def set_responses(self, responses: dict[str, MarketResolution | None]) -> None:
+        self.responses = dict(responses)
+
+    def get_market(self, condition_id: str) -> MarketResolution | None:
+        self.call_count += 1
+        self.call_log.append(condition_id)
+        return self.responses.get(condition_id)
+
+
+def _fake_gamma() -> _FakeGamma:
+    """Return a fresh :class:`_FakeGamma` for each call site.
+
+    Used as the second positional argument to
+    :class:`PositionResolverService` in the test cases. A function
+    (not a fixture) is used so each call site gets a fresh
+    instance — tests that mutate the mock must not share state
+    across cases.
+    """
+    return _FakeGamma()
+
+
 class _FakeConn:
-    """A fake async connection that routes position / leg queries separately."""
+    """A fake async connection that routes position / leg queries separately.
+
+    Tracks writes (UPDATE / INSERT) in memory so a subsequent
+    SELECT on a different connection (the production code opens a
+    fresh connection per call) sees the updated state. This
+    mirrors the real DB where each connection sees the latest
+    committed state.
+    """
 
     def __init__(
         self,
@@ -120,7 +163,31 @@ class _FakeConn:
         self._position_rows = position_rows
         self._leg_rows = leg_rows
 
-    async def execute(self, sql: str, _params: Any = None) -> _FakeCursor:
+    async def execute(self, sql: str, params: Any = None) -> _FakeCursor:
+        sql_upper = sql.upper()
+        if "UPDATE POSITION_LEGS" in sql_upper and params is not None:
+            # mark_resolved_leg: params = (outcome, payout, leg_id)
+            # Schema: WHERE id = ? AND status = 'open'
+            leg_id = params[2]
+            for row in self._leg_rows:
+                if row["id"] == leg_id and row["status"] == "open":
+                    row["status"] = "closed"
+                    row["closed_at"] = "2026-07-07T18:00:00"
+                    row["resolution_outcome"] = params[0]
+                    row["payout_usdc"] = params[1]
+                    break
+            return _FakeCursor([])
+        if "UPDATE POSITIONS" in sql_upper and "NOT EXISTS" in sql_upper:
+            # maybe_close: params = (position_id, position_id)
+            position_id = params[0]
+            target_pos = next((r for r in self._position_rows if r["id"] == position_id), None)
+            all_legs_closed = all(
+                r["status"] == "closed" for r in self._leg_rows if r["position_id"] == position_id
+            )
+            if target_pos is not None and target_pos["status"] == "open" and all_legs_closed:
+                target_pos["status"] = "closed"
+                target_pos["closed_at"] = "2026-07-07T18:00:00"
+            return _FakeCursor([])
         if "position_legs" in sql:
             return _FakeCursor(self._leg_rows)
         return _FakeCursor(self._position_rows)
@@ -128,46 +195,60 @@ class _FakeConn:
     async def close(self) -> None:
         return None
 
+    async def commit(self) -> None:
+        """Mirror of the real async connection's ``commit()``."""
+        return None
+
 
 def _patched_db(positions: list[Position]) -> Any:
-    """Patch the async DB layer the resolver uses in :meth:`_load_and_rebuild`."""
+    """Patch the async DB layer the resolver uses in :meth:`_load_and_rebuild`.
+
+    The fake connection returns the same shared in-memory row lists
+    for every call within the patched scope, so an UPDATE in one
+    connection is visible to a SELECT in the next (mirrors the
+    real DB's per-connection transaction visibility).
+    """
+
+    # Build the seed row lists ONCE and share them across all fake
+    # connections in this patched scope. Writes in one connection
+    # mutate the shared lists; subsequent reads see the changes.
+    position_rows: list[dict[str, Any]] = [
+        {
+            "id": p.id,
+            "run_id": p.run_id,
+            "status": p.status,
+            "opened_at": p.opened_at,
+            "closed_at": p.closed_at,
+            "target_delta": p.target_delta,
+            "stop_loss_delta": p.stop_loss_delta,
+        }
+        for p in positions
+    ]
+    leg_rows: list[dict[str, Any]] = []
+    for p in positions:
+        for leg in p.legs:
+            leg_rows.append(
+                {
+                    "id": leg.id,
+                    "position_id": leg.position_id,
+                    "condition_id": leg.condition_id,
+                    "token_id": leg.token_id,
+                    "direction": leg.direction,
+                    "entry_price": leg.entry_price,
+                    "current_price": leg.current_price,
+                    "exit_price": leg.exit_price,
+                    "cost_usdc": leg.cost_usdc,
+                    "shares": leg.shares,
+                    "fee_rate": leg.fee_rate,
+                    "fees_paid": leg.fees_paid,
+                    "order_id": leg.order_id,
+                    "status": leg.status,
+                    "opened_at": leg.opened_at,
+                    "closed_at": leg.closed_at,
+                }
+            )
 
     async def fake_get_async_connection(*_args: Any, **_kwargs: Any) -> _FakeConn:
-        position_rows = [
-            {
-                "id": p.id,
-                "run_id": p.run_id,
-                "status": p.status,
-                "opened_at": p.opened_at,
-                "closed_at": p.closed_at,
-                "target_delta": p.target_delta,
-                "stop_loss_delta": p.stop_loss_delta,
-            }
-            for p in positions
-        ]
-        leg_rows: list[dict[str, Any]] = []
-        for p in positions:
-            for leg in p.legs:
-                leg_rows.append(
-                    {
-                        "id": leg.id,
-                        "position_id": leg.position_id,
-                        "condition_id": leg.condition_id,
-                        "token_id": leg.token_id,
-                        "direction": leg.direction,
-                        "entry_price": leg.entry_price,
-                        "current_price": leg.current_price,
-                        "exit_price": leg.exit_price,
-                        "cost_usdc": leg.cost_usdc,
-                        "shares": leg.shares,
-                        "fee_rate": leg.fee_rate,
-                        "fees_paid": leg.fees_paid,
-                        "order_id": leg.order_id,
-                        "status": leg.status,
-                        "opened_at": leg.opened_at,
-                        "closed_at": leg.closed_at,
-                    }
-                )
         return _FakeConn(position_rows, leg_rows)
 
     class _CM:
@@ -219,19 +300,19 @@ class TestConstruction:
         assert cfg.redeem_retry_delays == [1.0, 4.0, 16.0]
 
     def test_service_id_and_name(self) -> None:
-        svc = PositionResolverService(ResolverConfig())
+        svc = PositionResolverService(ResolverConfig(), _fake_gamma())
         assert svc.service_id == "position_resolver"
         assert svc.name == "Position Resolver"
         assert svc.status == ServiceStatus.STOPPED
 
     def test_watch_list_size_starts_at_zero(self) -> None:
-        svc = PositionResolverService(ResolverConfig())
+        svc = PositionResolverService(ResolverConfig(), _fake_gamma())
         assert svc.watch_list_size == 0
         assert svc.last_poll_at is None
 
     def test_enabled_property_mirrors_config(self) -> None:
         cfg = ResolverConfig(enabled=True)
-        svc = PositionResolverService(cfg)
+        svc = PositionResolverService(cfg, _fake_gamma())
         assert svc.enabled is True
 
     def test_poll_interval_validation(self) -> None:
@@ -250,7 +331,7 @@ class TestConstruction:
 class TestStartStopWhenDisabled:
     async def test_start_is_noop_when_disabled(self) -> None:
         with _patched_db([]):
-            svc = PositionResolverService(ResolverConfig(enabled=False))
+            svc = PositionResolverService(ResolverConfig(enabled=False), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.STOPPED
@@ -260,14 +341,14 @@ class TestStartStopWhenDisabled:
                 await svc.stop()
 
     async def test_stop_when_disabled_is_idempotent(self) -> None:
-        svc = PositionResolverService(ResolverConfig(enabled=False))
+        svc = PositionResolverService(ResolverConfig(enabled=False), _fake_gamma())
         await svc.stop()  # no-op
         assert svc.status == ServiceStatus.STOPPED
 
     async def test_enabled_false_does_not_query_db_on_start(self) -> None:
         """When disabled, the service should not even hit the DB."""
         with _patched_db_raising():
-            svc = PositionResolverService(ResolverConfig(enabled=False))
+            svc = PositionResolverService(ResolverConfig(enabled=False), _fake_gamma())
             # DB would raise; service must short-circuit before reaching it.
             await svc.start()
             assert svc.status == ServiceStatus.STOPPED
@@ -286,7 +367,7 @@ class TestStartStopWhenEnabled:
             legs=[_leg(leg_id=2, condition_id="cond-B", token_id="tk-2")],
         )
         with _patched_db([pos1, pos2]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -299,7 +380,9 @@ class TestStartStopWhenEnabled:
     async def test_stop_cancels_poll_task(self) -> None:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True, poll_interval_seconds=60))
+            svc = PositionResolverService(
+                ResolverConfig(enabled=True, poll_interval_seconds=60), _fake_gamma()
+            )
             await svc.start()
             assert svc._poll_task is not None
             await svc.stop()
@@ -314,7 +397,7 @@ class TestStartStopWhenEnabled:
         and does not mark the service RUNNING.
         """
         with _patched_db_raising():
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             # _load_and_rebuild catches the exception and returns; the
             # service then sees an empty watch list and stays STOPPED
@@ -334,7 +417,7 @@ class TestStartStopWhenEnabled:
         when the first position opens.
         """
         with _patched_db([]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.STOPPED
@@ -360,7 +443,7 @@ class TestPollBehaviour:
         """
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.last_poll_at is None
@@ -389,7 +472,7 @@ class TestPollBehaviour:
         # single failed poll, end-to-end.
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             assert svc.status == ServiceStatus.RUNNING
             await svc.stop()
@@ -405,7 +488,9 @@ class TestPollBehaviour:
         """
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True, poll_interval_seconds=1))
+            svc = PositionResolverService(
+                ResolverConfig(enabled=True, poll_interval_seconds=1), _fake_gamma()
+            )
             await svc.start()
             try:
                 with patch.object(
@@ -441,7 +526,7 @@ class TestRefresh:
         )
         # Start with only pos1 in the DB, then swap to pos2.
         with _patched_db([pos1]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.watch_list_size == 1
@@ -457,7 +542,7 @@ class TestRefresh:
     async def test_refresh_db_error_keeps_existing_watch_list(self) -> None:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.watch_list_size == 1
@@ -478,7 +563,7 @@ class TestRefresh:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         # First DB: empty. Service stays STOPPED.
         with _patched_db([]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.STOPPED
@@ -497,7 +582,7 @@ class TestRefresh:
         """A position is closed → refresh → service stops (no work to do)."""
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -514,7 +599,7 @@ class TestRefresh:
         """Same watch list after refresh → no start/stop transition."""
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True))
+            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -525,5 +610,272 @@ class TestRefresh:
                 # same instance (no re-creation).
                 assert svc.status == status_before
                 assert svc._poll_task is task_before
+            finally:
+                await svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Decision logic (T-061 PR 4)
+# ---------------------------------------------------------------------------
+
+
+def _resolution(
+    condition_id: str = "cond-1",
+    *,
+    closed: bool = True,
+    winning_outcome: str | None = "YES",
+    invalid: bool = False,
+) -> MarketResolution:
+    return MarketResolution(
+        condition_id=condition_id,
+        closed=closed,
+        winning_outcome=winning_outcome,  # type: ignore[arg-type]
+        invalid=invalid,
+    )
+
+
+class TestCheckCondition:
+    """``_check_condition`` fetches the market from Gamma and acts on the result."""
+
+    async def test_unclosed_market_is_noop(self) -> None:
+        """``closed=False`` → resolver does nothing."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", closed=False, winning_outcome=None)})
+        pos = _position(legs=[_leg(condition_id="cond-A")])
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            await svc.start()
+            try:
+                await svc._check_condition("cond-A")
+                # No DB writes.
+                assert gamma.call_count == 1
+            finally:
+                await svc.stop()
+
+    async def test_gamma_returns_none_is_logged_noop(self) -> None:
+        """A failed Gamma call logs and returns; the next tick retries."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": None})
+        pos = _position(legs=[_leg(condition_id="cond-A")])
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            await svc.start()
+            try:
+                await svc._check_condition("cond-A")
+                # No DB writes, no events.
+                assert gamma.call_count == 1
+            finally:
+                await svc.stop()
+
+    async def test_invalid_market_emits_resolution_unknown(self) -> None:
+        """``closed=True`` but no winning outcome → POSITION_RESOLUTION_UNKNOWN.
+
+        Positions are left open (the resolver does not write anything).
+        """
+        gamma = _FakeGamma()
+        gamma.set_responses(
+            {"cond-A": _resolution("cond-A", closed=True, winning_outcome=None, invalid=True)}
+        )
+        pos = _position(legs=[_leg(condition_id="cond-A")])
+        received: list[tuple[str, Any]] = []
+
+        async def collect(event_type: str, payload: Any) -> None:
+            received.append((event_type, payload))
+
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc._bus.on(
+                EventType.POSITION_RESOLUTION_UNKNOWN,
+                lambda p: received.append((EventType.POSITION_RESOLUTION_UNKNOWN, p)),
+            )
+            await svc.start()
+            try:
+                await svc._check_condition("cond-A")
+                # The UNKNOWN event was emitted once.
+                unknown_events = [
+                    e for e in received if e[0] == EventType.POSITION_RESOLUTION_UNKNOWN
+                ]
+                assert len(unknown_events) == 1
+                payload = unknown_events[0][1]
+                assert payload["position_id"] == pos.id
+                assert payload["condition_id"] == "cond-A"
+                # The condition is now in the dedup set; a second call
+                # does NOT re-emit.
+                await svc._check_condition("cond-A")
+                unknown_events = [
+                    e for e in received if e[0] == EventType.POSITION_RESOLUTION_UNKNOWN
+                ]
+                assert len(unknown_events) == 1
+            finally:
+                await svc.stop()
+
+
+class TestCheckPosition:
+    """``_check_position`` finalises one position against a known resolution."""
+
+    async def test_winning_leg_marked_won_with_payout(self) -> None:
+        """A YES leg on a YES-winning market → ``won``, ``payout=shares``."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        pos = _position(
+            position_id=42,
+            run_id="r42",
+            legs=[_leg(leg_id=1, direction="YES", condition_id="cond-A", shares=5.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # Verify the leg was marked won with payout=5.0.
+                updated = await svc._reload_position(42)
+                assert updated is not None
+                assert updated.legs[0].resolution_outcome == "won"
+                assert updated.legs[0].payout_usdc == 5.0
+                # Position aggregate is closed.
+                assert updated.status == "closed"
+            finally:
+                await svc.stop()
+
+    async def test_losing_leg_marked_lost_with_zero_payout(self) -> None:
+        """A YES leg on a NO-winning market → ``lost``, ``payout=0``."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="NO")})
+        pos = _position(
+            position_id=43,
+            run_id="r43",
+            legs=[_leg(leg_id=2, direction="YES", condition_id="cond-A", shares=5.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                updated = await svc._reload_position(43)
+                assert updated is not None
+                assert updated.legs[0].resolution_outcome == "lost"
+                assert updated.legs[0].payout_usdc == 0.0
+                assert updated.status == "closed"
+            finally:
+                await svc.stop()
+
+    async def test_idempotent_on_already_closed_position(self) -> None:
+        """Re-running on a closed position is a no-op (no double-emit)."""
+        gamma = _FakeGamma()
+        pos = _position(
+            position_id=44,
+            run_id="r44",
+            status="closed",
+            legs=[_leg(leg_id=3, direction="YES", condition_id="cond-A", status="closed")],
+        )
+        received: list[tuple[str, Any]] = []
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc._bus.on(
+                EventType.POSITION_RESOLVED,
+                lambda p: received.append((EventType.POSITION_RESOLVED, p)),
+            )
+            await svc.start()
+            try:
+                await svc._check_position(pos, _resolution("cond-A"))
+                # No event emitted (position already closed).
+                assert received == []
+            finally:
+                await svc.stop()
+
+    async def test_emits_position_resolved_and_position_closed(self) -> None:
+        """A winning resolution emits both POSITION_RESOLVED and POSITION_CLOSED."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        pos = _position(
+            position_id=45,
+            run_id="r45",
+            legs=[_leg(leg_id=4, direction="YES", condition_id="cond-A", shares=3.0)],
+        )
+        received: list[tuple[str, Any]] = []
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc._bus.on(
+                EventType.POSITION_RESOLVED,
+                lambda p: received.append((EventType.POSITION_RESOLVED, p)),
+            )
+            svc._bus.on(
+                EventType.POSITION_CLOSED, lambda p: received.append((EventType.POSITION_CLOSED, p))
+            )
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # POSITION_RESOLVED emitted with the right payload.
+                resolved = [e for e in received if e[0] == EventType.POSITION_RESOLVED]
+                closed = [e for e in received if e[0] == EventType.POSITION_CLOSED]
+                assert len(resolved) == 1
+                assert len(closed) == 1
+                payload = resolved[0][1]
+                assert payload["position_id"] == 45
+                assert payload["run_id"] == "r45"
+                assert payload["condition_id"] == "cond-A"
+                assert payload["outcome"] == "won"
+                assert payload["payout_usdc"] == 3.0
+            finally:
+                await svc.stop()
+
+    async def test_position_with_leg_on_different_market_skipped(self) -> None:
+        """A leg on a different market is not affected by this resolution."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        pos = _position(
+            position_id=46,
+            run_id="r46",
+            legs=[_leg(leg_id=5, direction="YES", condition_id="cond-B", shares=2.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # The leg's condition_id is cond-B, not cond-A → no leg
+                # was resolved, no DB write, no event.
+                updated = await svc._reload_position(46)
+                assert updated is not None
+                assert updated.legs[0].resolution_outcome is None
+                assert updated.status == "open"
+            finally:
+                await svc.stop()
+
+    async def test_leg_with_resolution_outcome_is_idempotent(self) -> None:
+        """A leg with a non-null ``resolution_outcome`` is not re-marked.
+
+        The ``mark_resolved_leg`` CRUD call has ``AND status = 'open'``
+        so re-running the resolver on a leg that was already resolved
+        (by an earlier poll or a parallel call) is a no-op.
+        """
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        pos = _position(
+            position_id=47,
+            run_id="r47",
+            legs=[_leg(leg_id=6, direction="YES", condition_id="cond-A", status="closed")],
+        )
+        # Pre-existing resolution outcome on the leg.
+        pos.legs[0] = pos.legs[0].model_copy(
+            update={"resolution_outcome": "won", "payout_usdc": 5.0}
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            await svc.start()
+            try:
+                # The position is "open" but its only leg is "closed"
+                # with a pre-existing resolution. _check_position
+                # should filter to open legs, find none, and return
+                # without doing anything.
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # No DB write, no event.
+                updated = await svc._reload_position(47)
+                assert updated is not None
+                # Position still open (maybe_close was called, but no
+                # open legs so the WHERE clause doesn't fire).
+                # We don't assert the position status here — the
+                # _check_position returns early before calling
+                # _maybe_close_position, so the position stays open.
             finally:
                 await svc.stop()

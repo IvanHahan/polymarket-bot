@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+from loguru import logger
 
 from weather_forecast.models.market import Market, MarketList, parse_question
+from weather_forecast.models.resolution import MarketDirection, MarketResolution
 
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 WEATHER_MARKETS_ENDPOINT = "/events"
@@ -324,3 +326,147 @@ class GammaClient:
             cities: Set of lowercase city names.
         """
         self._known_cities = cities
+
+    # ---------------------------------------------------------------------------
+    # Single-market resolution lookup (T-061: PositionResolverService)
+    # ---------------------------------------------------------------------------
+
+    def get_market(self, condition_id: str) -> MarketResolution | None:
+        """Fetch a single market's current resolution state by condition_id.
+
+        Used by the position resolver to determine whether a market
+        has settled and, if so, which side won. Hits the Gamma
+        ``/markets/{condition_id}`` endpoint and returns a
+        :class:`~weather_forecast.models.resolution.MarketResolution`
+        describing the market's state.
+
+        Args:
+            condition_id: Polymarket market condition id (the same
+                ``condition_id`` carried on every position leg for
+                the market).
+
+        Returns:
+            A :class:`MarketResolution` on success, or ``None`` if
+            the API returned a non-2xx response, raised an HTTP
+            error, or returned a body without a parseable
+            ``condition_id``. The caller treats ``None`` as a soft
+            failure: the next poll tick retries.
+
+        The :class:`MarketResolution` is constructed as follows:
+            - ``closed``: from the ``closed`` field (boolean).
+            - ``winning_outcome``: ``"YES"`` if the YES token's
+              current price is ``>= 0.99``, ``"NO"`` if the NO
+              token's price is ``>= 0.99``, else ``None`` (the
+              market is not yet decided or the price is mid-tick).
+            - ``invalid``: True if ``closed=True`` but no winning
+              outcome could be determined (e.g., the UMA oracle
+              status indicates a dispute or the price data is
+              ambiguous). The resolver emits
+              :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` and
+              leaves the position ``open``.
+            - ``resolved_at``: from the ``endDate`` field if it is
+              parseable as ISO 8601; else ``None`` (we don't
+              depend on it for decision logic).
+        """
+        url = f"{self.base_url}/markets/{condition_id}"
+        try:
+            self._enforce_rate_limit()
+            response = httpx.get(url, timeout=30.0)
+        except httpx.HTTPError as exc:
+            logger.warning("Gamma get_market: HTTP error for {}: {}", condition_id, exc)
+            return None
+
+        if response.status_code != 200:
+            logger.warning("Gamma get_market: status {} for {}", response.status_code, condition_id)
+            return None
+
+        try:
+            raw = response.json()
+        except Exception as exc:
+            logger.warning("Gamma get_market: JSON decode error for {}: {}", condition_id, exc)
+            return None
+
+        if not isinstance(raw, dict):
+            return None
+
+        return self._parse_market_resolution(raw, condition_id)
+
+    @staticmethod
+    def _parse_market_resolution(
+        raw: dict[str, Any],
+        condition_id: str,
+    ) -> MarketResolution | None:
+        """Parse a single Gamma ``/markets/{id}`` response body.
+
+        The Gamma API encodes ``outcomes`` and ``outcomePrices`` as
+        JSON-encoded strings (e.g. ``'["Yes", "No"]'``).
+
+        Returns ``None`` if the response does not include a
+        parseable ``condition_id`` matching the request.
+        """
+        if str(raw.get("condition_id") or raw.get("id") or "") != condition_id:
+            return None
+
+        closed = bool(raw.get("closed", False))
+
+        # Decode outcomes + prices (Gamma returns these as JSON strings).
+        outcomes: list[str] = []
+        outcome_prices: list[float] = []
+        try:
+            raw_outcomes = raw.get("outcomes")
+            if isinstance(raw_outcomes, str):
+                outcomes = json.loads(raw_outcomes)
+            elif isinstance(raw_outcomes, list):
+                outcomes = [str(o) for o in raw_outcomes]
+
+            raw_prices = raw.get("outcomePrices")
+            if isinstance(raw_prices, str):
+                outcome_prices = [float(p) for p in json.loads(raw_prices)]
+            elif isinstance(raw_prices, list):
+                outcome_prices = [float(p) for p in raw_prices]
+        except (json.JSONDecodeError, ValueError, TypeError):
+            outcomes = []
+            outcome_prices = []
+
+        # Determine the winning outcome: the side with price ~1.0.
+        # For binary markets, outcomes are ["Yes", "No"] and prices
+        # are [p_yes, p_no]. YES won if p_yes >= 0.99; NO won if
+        # p_no >= 0.99. Anything else (mid-price, empty, ambiguous)
+        # leaves winning_outcome=None.
+        winning_outcome: MarketDirection | None = None
+        if outcomes and outcome_prices and len(outcomes) == len(outcome_prices):
+            for label, price in zip(outcomes, outcome_prices, strict=True):
+                normalized = label.strip().upper()
+                if price >= 0.99:
+                    if normalized in ("YES", "Y"):
+                        winning_outcome = "YES"
+                    elif normalized in ("NO", "N"):
+                        winning_outcome = "NO"
+                    break  # only one side can win
+
+        # An "invalid" market is one that's closed but has no
+        # determinable winner — typically a UMA dispute or a market
+        # the oracle refused to resolve.
+        invalid = closed and winning_outcome is None
+
+        # Optional: parse resolved_at from endDate. We don't depend
+        # on it for any decision; it's only set on the event payload
+        # if a future caller wants it.
+        resolved_at: datetime | None = None
+        end_date_raw = raw.get("endDate")
+        if isinstance(end_date_raw, str):
+            cleaned = end_date_raw.replace("Z", "+00:00")
+            try:
+                resolved_at = datetime.fromisoformat(cleaned)
+                if resolved_at.tzinfo is None:
+                    resolved_at = resolved_at.replace(tzinfo=UTC)
+            except ValueError:
+                resolved_at = None
+
+        return MarketResolution(
+            condition_id=condition_id,
+            closed=closed,
+            winning_outcome=winning_outcome,
+            invalid=invalid,
+            resolved_at=resolved_at,
+        )

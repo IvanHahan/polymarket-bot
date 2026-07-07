@@ -58,6 +58,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     watcher is registered after the monitor and resolver so their
     sub-tasks stop first on shutdown.
     """
+    from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.operator_bot.bot import OperatorBot
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.position_resolver import PositionResolverService
@@ -83,7 +84,14 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     services.register(TelegramNotifier(operator_bot))
     monitor = PositionMonitorService(settings.position_monitor)
     services.register(monitor)
-    resolver = PositionResolverService(settings.position_resolver)
+    # Single GammaClient shared with the resolver (T-061) and any
+    # other consumer (the trading pipeline uses the same
+    # fetch_weather_markets call). The client owns its own in-memory
+    # market cache; the resolver uses a different endpoint
+    # (get_market) that does not interact with the list-endpoint
+    # cache.
+    gamma = GammaClient()
+    resolver = PositionResolverService(settings.position_resolver, gamma)
     services.register(resolver)
     services.register(PositionWatcher(monitor, resolver))
     return services

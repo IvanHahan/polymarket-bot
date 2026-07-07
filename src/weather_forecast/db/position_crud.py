@@ -407,6 +407,12 @@ class PositionCrud:
         expected to follow up with :meth:`maybe_close` so the position
         row updates in a single batch with the leg writes.
 
+        Idempotent (T-061): the ``AND status = 'open'`` clause makes
+        the update a no-op for already-closed legs, so a re-run of
+        the resolver (e.g. on a fresh poll) cannot overwrite a prior
+        resolution. Without the clause, a second ``mark_resolved_leg``
+        call on the same leg would silently overwrite the outcome.
+
         Args:
             leg_id: The leg's row id.
             outcome: One of ``"won"`` (winning tokens redeemed for
@@ -427,7 +433,7 @@ class PositionCrud:
                 closed_at = CURRENT_TIMESTAMP,
                 resolution_outcome = ?,
                 payout_usdc = ?
-            WHERE id = ?
+            WHERE id = ? AND status = 'open'
             """,
             (outcome, payout_usdc, leg_id),
         )
