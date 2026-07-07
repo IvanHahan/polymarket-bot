@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import os
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -1185,3 +1185,149 @@ class TestComputeStatisticsFees:
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
         assert view.fees_paid == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Regression: write paths must COMMIT (PostgreSQL autocommit=False)
+# ---------------------------------------------------------------------------
+
+
+class _CommitTrackingConn:
+    """A fake async connection that records ``commit`` / ``close`` calls.
+
+    Mirrors the production postgres connection shape closely enough for
+    the operator write paths: ``execute`` returns a cursor-like object,
+    ``commit`` is a separate explicit step, and ``close`` does NOT
+    implicitly commit. The operator service must call ``commit``
+    explicitly or every write is lost on the postgres path.
+    """
+
+    def __init__(self) -> None:
+        self.executes: list[tuple[str, Any]] = []
+        self.commits: int = 0
+        self.closes: int = 0
+
+    async def execute(self, sql: str, params: Any = None) -> Any:
+        self.executes.append((sql, params))
+        return _FakeCursor([])
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def close(self) -> None:
+        self.closes += 1
+
+
+class _FakeCursor:
+    """Minimal cursor stub for the commit-tracking tests."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self._rows = list(rows or [])
+
+    async def fetchall(self) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+    async def fetchone(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+
+class TestWritePathsCommit:
+    """Regression: operator write paths must call ``commit`` before ``close``.
+
+    The PostgreSQL backend ships with ``autocommit=False`` and
+    ``conn.close()`` does not commit. The operator service's manual
+    close path previously did ``UPDATE`` + ``close`` with no
+    ``commit`` in between, so on the live DB every position close
+    was rolled back and the operator UI showed stale open positions
+    after a manual close.
+    """
+
+    async def test_fetch_and_update_current_price_commits(self, mock_clob: MagicMock) -> None:
+        """``_fetch_and_update_current_price`` must commit the price write."""
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        leg = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c1",
+            token_id="tok1",
+            direction="YES",
+            entry_price=0.50,
+            current_price=None,
+            exit_price=None,
+            cost_usdc=1.0,
+            shares=2.0,
+            fee_rate=0.05,
+            fees_paid=0.0,
+            order_id="ord",
+            status="open",
+            opened_at="2026-07-04T00:00:00",
+        )
+        fake = _CommitTrackingConn()
+
+        async def fake_get_conn(*_args: Any, **_kwargs: Any) -> _CommitTrackingConn:
+            return fake
+
+        from weather_forecast.db import async_connection as ac
+
+        with patch.object(ac, "get_async_connection", fake_get_conn):
+            result = await service._fetch_and_update_current_price(leg)
+
+        assert result == 0.50  # mock_clob default midpoint
+        assert fake.commits == 1, "expected exactly one commit (postgres autocommit=False)"
+        assert fake.closes == 1, "expected exactly one close after commit"
+        # The UPDATE was issued
+        assert any("UPDATE position_legs" in sql for sql, _ in fake.executes)
+
+    async def test_close_leg_commits(self, mock_clob: MagicMock) -> None:
+        """``_close_leg`` must commit the close write.
+
+        Uses a commit-tracking fake connection that mirrors the
+        production postgres shape (``close`` does NOT commit). Without
+        the explicit ``commit`` call, the UPDATE is rolled back on
+        close and the leg stays "open" in the DB.
+
+        ``_close_leg`` makes two writes: ``_fetch_and_update_current_price``
+        (UPDATE current_price) and ``close_leg`` (UPDATE status='closed',
+        exit_price, fees). Both must commit, so we expect 2 commits.
+        """
+        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        leg = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c1",
+            token_id="tok1",
+            direction="YES",
+            entry_price=0.50,
+            current_price=0.50,
+            exit_price=None,
+            cost_usdc=1.0,
+            shares=2.0,
+            fee_rate=0.05,
+            fees_paid=0.0,
+            order_id="ord",
+            status="open",
+            opened_at="2026-07-04T00:00:00",
+        )
+        fake = _CommitTrackingConn()
+
+        async def fake_get_conn(*_args: Any, **_kwargs: Any) -> _CommitTrackingConn:
+            return fake
+
+        from weather_forecast.db import async_connection as ac
+
+        with patch.object(ac, "get_async_connection", fake_get_conn):
+            result = await service._close_leg(leg)
+
+        assert result.success is True
+        # Two writes happen: midpoint cache update + close_leg.
+        # Both must commit on the postgres path; without these commits
+        # the position close was rolled back (the original bug).
+        assert fake.commits == 2, (
+            "expected two commits (midpoint update + close_leg) on the "
+            "postgres path; without them the position close is rolled back"
+        )
+        assert fake.closes == 2, "expected one close per write"
+        # The close UPDATE was issued and sets status='closed'
+        assert any("status = 'closed'" in sql for sql, _ in fake.executes), (
+            "close_leg must set status='closed'"
+        )

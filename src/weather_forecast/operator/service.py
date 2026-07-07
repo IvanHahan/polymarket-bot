@@ -243,6 +243,7 @@ class OperatorService:
         try:
             crud = PositionCrud(conn)
             await crud.update_leg_price(leg.id, mid)
+            await conn.commit()
         finally:
             await conn.close()
         return mid
@@ -304,6 +305,7 @@ class OperatorService:
             try:
                 crud = PositionCrud(conn)
                 await crud.maybe_close(position_id)
+                await conn.commit()
             finally:
                 await conn.close()
 
@@ -370,6 +372,7 @@ class OperatorService:
         try:
             crud = PositionCrud(conn)
             await crud.close_leg(leg.id, exit_price, additional_fees=close_fee)
+            await conn.commit()
         finally:
             await conn.close()
 
