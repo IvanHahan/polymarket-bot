@@ -40,19 +40,27 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     - The ``PositionMonitorService`` — always-on WebSocket price monitor.
       ``_run`` refreshes the watch list from the DB on startup and blocks;
       the WS runs as a sub-task only while there are positions to watch.
-    - The ``PositionWatcher`` — always-on event-bus subscriber that calls
-      ``PositionMonitorService.refresh()`` on ``position_opened`` /
-      ``position_closed`` events. Registered after the monitor so the
-      monitor has refreshed before events start flowing.
+    - The ``PositionResolverService`` (T-061) — periodic poll + (PR 4)
+      WebSocket trigger for Polymarket market resolution. Disabled
+      by default (``settings.position_resolver.enabled``); when
+      enabled, it stays in ``STOPPED`` until the first open position
+      triggers a refresh via the watcher.
+    - The ``PositionWatcher`` — always-on event-bus subscriber that
+      calls ``PositionMonitorService.refresh()`` and
+      ``PositionResolverService.refresh()`` on every
+      ``position_opened`` / ``position_closed`` event. Registered
+      after the monitor and resolver so they have refreshed before
+      events start flowing.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
     starts first, last registered stops first. The scheduler is
     registered first so it starts before dependent services. The
-    watcher is registered after the monitor so the monitor's WS sub-task
-    stops first on shutdown.
+    watcher is registered after the monitor and resolver so their
+    sub-tasks stop first on shutdown.
     """
     from weather_forecast.operator_bot.bot import OperatorBot
     from weather_forecast.services.position_monitor import PositionMonitorService
+    from weather_forecast.services.position_resolver import PositionResolverService
     from weather_forecast.services.position_watcher import PositionWatcher
     from weather_forecast.services.telegram_notifier import TelegramNotifier
     from weather_forecast.services.telegrambot import OperatorBotService
@@ -75,7 +83,9 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     services.register(TelegramNotifier(operator_bot))
     monitor = PositionMonitorService(settings.position_monitor)
     services.register(monitor)
-    services.register(PositionWatcher(monitor))
+    resolver = PositionResolverService(settings.position_resolver)
+    services.register(resolver)
+    services.register(PositionWatcher(monitor, resolver))
     return services
 
 

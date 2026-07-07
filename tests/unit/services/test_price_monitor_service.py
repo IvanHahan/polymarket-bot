@@ -34,7 +34,6 @@ from weather_forecast.services.position_monitor import (
     _should_take_profit,
 )
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -213,25 +212,25 @@ def _patched_db(positions: list[Position]) -> Any:
         ]
         leg_rows: list[dict[str, Any]] = []
         for p in positions:
-            for l in p.legs:
+            for leg in p.legs:
                 leg_rows.append(
                     {
-                        "id": l.id,
-                        "position_id": l.position_id,
-                        "condition_id": l.condition_id,
-                        "token_id": l.token_id,
-                        "direction": l.direction,
-                        "entry_price": l.entry_price,
-                        "current_price": l.current_price,
-                        "exit_price": l.exit_price,
-                        "cost_usdc": l.cost_usdc,
-                        "shares": l.shares,
-                        "fee_rate": l.fee_rate,
-                        "fees_paid": l.fees_paid,
-                        "order_id": l.order_id,
-                        "status": l.status,
-                        "opened_at": l.opened_at,
-                        "closed_at": l.closed_at,
+                        "id": leg.id,
+                        "position_id": leg.position_id,
+                        "condition_id": leg.condition_id,
+                        "token_id": leg.token_id,
+                        "direction": leg.direction,
+                        "entry_price": leg.entry_price,
+                        "current_price": leg.current_price,
+                        "exit_price": leg.exit_price,
+                        "cost_usdc": leg.cost_usdc,
+                        "shares": leg.shares,
+                        "fee_rate": leg.fee_rate,
+                        "fees_paid": leg.fees_paid,
+                        "order_id": leg.order_id,
+                        "status": leg.status,
+                        "opened_at": leg.opened_at,
+                        "closed_at": leg.closed_at,
                     }
                 )
         return _FakeConn(position_rows, leg_rows)
@@ -549,3 +548,142 @@ class TestMessageHandling:
                 assert svc.has_positions is True
             finally:
                 await svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Symmetric unsubscribe (T-061 PR 3 — leak fix)
+# ---------------------------------------------------------------------------
+
+
+class TestUnsubscribeOnWatchListChange:
+    """T-061: ``_load_and_rebuild`` must send unsubscribe for any
+    ``condition_id`` that drops to zero references in the new watch
+    list. Refcounted: a condition shared by two positions is NOT
+    unsubscribed when only one of them closes.
+    """
+
+    def _make_svc_with_state(
+        self,
+        old_positions: list[Position],
+    ) -> tuple[PositionMonitorService, FakeWS]:
+        """Construct a service with a pre-populated watch list and a fake WS."""
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._positions = {p.id: p for p in old_positions}
+        fake_ws = FakeWS()
+        svc._ws = fake_ws
+        return svc, fake_ws
+
+    @staticmethod
+    def _sent_subscriptions(fake_ws: FakeWS) -> list[dict[str, str]]:
+        """Parse the FakeWS.sent strings and return the unsubscribe / subscribe payloads."""
+        result: list[dict[str, str]] = []
+        for raw in fake_ws.sent:
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if (
+                msg.get("type") in ("subscribe", "unsubscribe")
+                and msg.get("channel") == "live_activity"
+            ):
+                result.append(msg)
+        return result
+
+    async def test_single_position_close_sends_unsubscribe(self) -> None:
+        # Old state: one position on cond-A. New state: empty.
+        old_leg = _leg(condition_id="cond-A")
+        old_pos = _position(position_id=1, legs=[old_leg])
+        with _patched_db([]):
+            svc, fake_ws = self._make_svc_with_state([old_pos])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
+
+    async def test_shared_condition_no_unsubscribe_when_one_closes(self) -> None:
+        # Two positions on cond-A; only one is closed. No unsubscribe yet.
+        old_leg1 = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
+        old_leg2 = _leg(leg_id=2, condition_id="cond-A", token_id="tk-2")
+        old_pos1 = _position(position_id=1, legs=[old_leg1])
+        old_pos2 = _position(position_id=2, legs=[old_leg2])
+
+        new_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
+        new_pos = _position(position_id=1, legs=[new_leg])
+
+        with _patched_db([new_pos]):
+            svc, fake_ws = self._make_svc_with_state([old_pos1, old_pos2])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            assert subs == [], f"expected no subscribe/unsubscribe, got {subs}"
+
+    async def test_both_positions_close_sends_one_unsubscribe(self) -> None:
+        # Two positions on cond-A both close. Exactly one unsubscribe.
+        old_leg1 = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
+        old_leg2 = _leg(leg_id=2, condition_id="cond-A", token_id="tk-2")
+        old_pos1 = _position(position_id=1, legs=[old_leg1])
+        old_pos2 = _position(position_id=2, legs=[old_leg2])
+
+        with _patched_db([]):
+            svc, fake_ws = self._make_svc_with_state([old_pos1, old_pos2])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
+
+    async def test_distinct_conditions_each_unsubscribe(self) -> None:
+        # One position per market; both close. Two unsubscribes, one per condition.
+        old_leg1 = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
+        old_leg2 = _leg(leg_id=2, condition_id="cond-B", token_id="tk-2")
+        old_pos1 = _position(position_id=1, legs=[old_leg1])
+        old_pos2 = _position(position_id=2, legs=[old_leg2])
+
+        with _patched_db([]):
+            svc, fake_ws = self._make_svc_with_state([old_pos1, old_pos2])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            markets = sorted(m["market"] for m in subs)
+            types = sorted({m["type"] for m in subs})
+            assert markets == ["cond-A", "cond-B"]
+            assert types == ["unsubscribe"]
+
+    async def test_add_new_position_sends_subscribe_only(self) -> None:
+        # Old state empty; a new position is added. Only subscribe, no unsubscribe.
+        new_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
+        new_pos = _position(position_id=1, legs=[new_leg])
+
+        with _patched_db([new_pos]):
+            svc, fake_ws = self._make_svc_with_state([])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            assert subs == [{"type": "subscribe", "channel": "live_activity", "market": "cond-A"}]
+
+    async def test_replace_position_sends_unsubscribe_then_subscribe(self) -> None:
+        # Old position on cond-A is replaced by a new one on cond-B.
+        old_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
+        old_pos = _position(position_id=1, legs=[old_leg])
+        new_leg = _leg(leg_id=2, condition_id="cond-B", token_id="tk-2")
+        new_pos = _position(position_id=2, legs=[new_leg])
+
+        with _patched_db([new_pos]):
+            svc, fake_ws = self._make_svc_with_state([old_pos])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            # cond-A gone → unsubscribe; cond-B new → subscribe.
+            assert {"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"} in subs
+            assert {"type": "subscribe", "channel": "live_activity", "market": "cond-B"} in subs
+            assert len(subs) == 2
+
+    async def test_closed_leg_does_not_count_in_refcount(self) -> None:
+        """A leg with status='closed' must not be counted in the new
+        refcount map. So a position whose only leg is closed effectively
+        no longer references its condition_id → unsubscribe fires.
+        """
+        old_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1", status="open")
+        old_pos = _position(position_id=1, legs=[old_leg])
+        # New state: same position, but the leg was closed (by SELL/resolve).
+        new_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1", status="closed")
+        new_pos = _position(position_id=1, legs=[new_leg])
+
+        with _patched_db([new_pos]):
+            svc, fake_ws = self._make_svc_with_state([old_pos])
+            await svc._load_and_rebuild()
+            subs = self._sent_subscriptions(fake_ws)
+            assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
