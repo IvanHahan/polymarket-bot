@@ -55,6 +55,15 @@ def escape_md2(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _fmt_pnl(value: float) -> str:
+    """Format a P&L amount with sign and a profitability emoji."""
+    if value > 0.005:
+        return f"📈 +${value:.2f}"
+    if value < -0.005:
+        return f"📉 -${abs(value):.2f}"
+    return "⚪ $0.00"
+
+
 def format_positions(positions: list[Position]) -> str:
     """Render the open-positions list as a MarkdownV2 message.
 
@@ -86,12 +95,13 @@ def format_positions(positions: list[Position]) -> str:
             current = (
                 f"@ `{leg.current_price:.4f}`" if leg.current_price is not None else "@ _unknown_"
             )
+            pnl_str = _fmt_pnl(leg.net_pnl) if leg.net_pnl is not None else "⚪ _no price_"
             condition = f"condition `{leg.condition_id[:8]}`"
             lines.append(
                 f"{idx}\\. {side_marker} *\\#{escape_md2(str(p.id))}* "
                 f"\\({escape_md2(leg.direction)}\\) "
                 f"\\| entry `{leg.entry_price:.4f}` {current} "
-                f"\\| cost `{leg.cost_usdc:g}`"
+                f"\\| cost `{leg.cost_usdc:g}` \\| {pnl_str}"
             )
             lines.append(f"   {escape_md2(condition)}")
     lines.append("")
@@ -106,7 +116,9 @@ def format_close_result(result: CloseResult) -> str:
     """
     if result.success:
         price = f" @ `{result.exit_price:.4f}`" if result.exit_price is not None else ""
-        return f"✅ *\\#{result.position_id}* closed \\| status `{escape_md2(result.status)}`{price}"
+        return (
+            f"✅ *\\#{result.position_id}* closed \\| status `{escape_md2(result.status)}`{price}"
+        )
     err = result.error_message or "unknown error"
     return (
         f"❌ *\\#{result.position_id}* failed \\| "
