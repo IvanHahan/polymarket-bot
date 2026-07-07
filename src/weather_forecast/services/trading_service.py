@@ -213,6 +213,7 @@ class TradingService(Service):
         self._fees = config.fees
         self._listeners: list[Listener] = []
         self._pending_tasks: set[asyncio.Task[None]] = set()
+        self._open_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -289,7 +290,17 @@ class TradingService(Service):
         Each leg spends ``ratio * position_budget`` USDC. The position
         budget is the only cap — there is no separate per-position limit
         to scale against.
+
+        Concurrency: a per-instance lock serialises open requests so the
+        max-open-positions check (count-then-insert) is atomic. Without
+        it concurrent signals from the same strategy run all see the
+        same ``open_count`` and all proceed past the gate.
         """
+        async with self._open_lock:
+            await self._handle_open_locked(req)
+
+    async def _handle_open_locked(self, req: OpenRequest) -> None:
+        """Locked body of :meth:`_handle_open`."""
         ratio_sum = sum(leg.ratio for leg in req.legs)
         if ratio_sum <= 0:
             logger.info("TradingService: skip open run={} (all ratios <= 0)", req.run_id[:8])
