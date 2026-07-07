@@ -336,9 +336,16 @@ class GammaClient:
 
         Used by the position resolver to determine whether a market
         has settled and, if so, which side won. Hits the Gamma
-        ``/markets/{condition_id}`` endpoint and returns a
+        ``/markets`` endpoint with a ``condition_ids=`` query
+        parameter and returns a
         :class:`~weather_forecast.models.resolution.MarketResolution`
         describing the market's state.
+
+        The path-based form ``/markets/{id}`` returns HTTP 422 with
+        body ``{"type":"validation error","error":"invalid integer"}``
+        — the segment is treated as a numeric id, not a hex string.
+        The query form is the one documented to work for hex
+        ``condition_id`` lookups.
 
         Args:
             condition_id: Polymarket market condition id (the same
@@ -348,9 +355,18 @@ class GammaClient:
         Returns:
             A :class:`MarketResolution` on success, or ``None`` if
             the API returned a non-2xx response, raised an HTTP
-            error, or returned a body without a parseable
-            ``condition_id``. The caller treats ``None`` as a soft
-            failure: the next poll tick retries.
+            error, or returned a body that failed to parse. The
+            caller treats ``None`` as a soft (transient) failure:
+            the next poll tick retries.
+
+            When the API responds 200 with an empty list (the
+            market is not in Gamma's index — removed, archived, or
+            never existed), the returned
+            :class:`MarketResolution` has ``not_found=True`` and
+            ``closed=False``. The resolver debounces consecutive
+            not-found polls and emits
+            :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` once a
+            condition is confirmed absent.
 
         The :class:`MarketResolution` is constructed as follows:
             - ``closed``: from the ``closed`` field (boolean).
@@ -364,14 +380,17 @@ class GammaClient:
               ambiguous). The resolver emits
               :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` and
               leaves the position ``open``.
+            - ``not_found``: True when the response did not include
+              the requested ``condition_id`` (the market is not
+              in Gamma's index). See "Returns" above.
             - ``resolved_at``: from the ``endDate`` field if it is
               parseable as ISO 8601; else ``None`` (we don't
               depend on it for decision logic).
         """
-        url = f"{self.base_url}/markets/{condition_id}"
+        url = f"{self.base_url}/markets"
         try:
             self._enforce_rate_limit()
-            response = httpx.get(url, timeout=30.0)
+            response = httpx.get(url, params={"condition_ids": condition_id}, timeout=30.0)
         except httpx.HTTPError as exc:
             logger.warning("Gamma get_market: HTTP error for {}: {}", condition_id, exc)
             return None
@@ -386,10 +405,38 @@ class GammaClient:
             logger.warning("Gamma get_market: JSON decode error for {}: {}", condition_id, exc)
             return None
 
-        if not isinstance(raw, dict):
-            return None
+        # The query form returns a list (zero or more markets). An
+        # empty list means Gamma has no record of this condition_id.
+        if isinstance(raw, list):
+            if not raw:
+                return MarketResolution(
+                    condition_id=condition_id,
+                    closed=False,
+                    not_found=True,
+                )
+            for item in raw:
+                if isinstance(item, dict):
+                    parsed = self._parse_market_resolution(item, condition_id)
+                    if parsed is not None:
+                        return parsed
+            # List contained entries but none matched our condition_id
+            return MarketResolution(
+                condition_id=condition_id,
+                closed=False,
+                not_found=True,
+            )
 
-        return self._parse_market_resolution(raw, condition_id)
+        # Defensive: a single object response would also be acceptable,
+        # but the documented shape is a list.
+        if isinstance(raw, dict):
+            return self._parse_market_resolution(raw, condition_id)
+
+        logger.warning(
+            "Gamma get_market: unexpected response type {} for {}",
+            type(raw).__name__,
+            condition_id,
+        )
+        return None
 
     @staticmethod
     def _parse_market_resolution(

@@ -90,6 +90,14 @@ class MarketResolution(BaseModel):
             will ever be paid out. When True, the resolver emits
             :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` and leaves
             the position ``open``.
+        not_found: True when the Gamma API has no record of this
+            ``condition_id`` (the market was removed, archived, or
+            never existed). Distinct from a transient HTTP error
+            (which surfaces as ``None`` from
+            :meth:`GammaClient.get_market`); the resolver treats
+            this as a terminal "market removed" state and emits
+            :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` after
+            debouncing consecutive not-found polls. Default ``False``.
         resolved_at: When the market resolved (UTC). ``None`` if the
             source did not include this field (e.g. CLOB WS only sends
             price ticks; the resolution moment is inferred from the
@@ -100,6 +108,7 @@ class MarketResolution(BaseModel):
     closed: bool = False
     winning_outcome: MarketDirection | None = None
     invalid: bool = False
+    not_found: bool = False
     resolved_at: datetime | None = None
 
     @field_validator("resolved_at", mode="before")
