@@ -805,6 +805,19 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 
 ---
 
+### 8.9 ADR-009: Position Resolution Architecture (T-061)
+
+**Date:** 2026-07-07
+**Status:** Accepted
+
+**Summary:** A new `PositionResolverService` (`src/weather_forecast/services/position_resolver.py`) detects Polymarket market resolution and finalises open positions via DB writes + on-chain token redemption. The service is a `Service` (ADR-008) gated on two conditions: `config.enabled` (operator opt-in via `RESOLVER__ENABLED=true`) AND a non-empty watch list — so the resolver stays in `STOPPED` until the first position opens, then `RUNNING` until the last closes (the `PositionWatcher` triggers `refresh()` on every `POSITION_OPENED` / `POSITION_CLOSED` event). The resolver owns its own on-chain action via a `Redeemer` Protocol + `MockRedeemer` (a real `web3.py` UMX/CTF implementation is a focused follow-up; `py-clob-client` does not expose a `redeem()` method). Idempotent at every layer (poll re-runs are no-ops, `mark_resolved_leg` has `AND status='open'`, position-level check short-circuits). Telegram notifier gains three new handlers (`POSITION_RESOLVED`, `POSITION_RESOLUTION_UNKNOWN`, `POSITION_REDEEM_FAILED`) so the operator is alerted for every resolution path. Shipped as 6 small PRs (T-061 PR 1–6) for reviewability. The position-monitor leak fix (T-061 PR 3) — symmetric WS `unsubscribe` for any condition whose refcount drops to 0 — is bundled per the plan.
+
+**Full record:** `docs/adrs/adr-009-position-resolution.md`
+
+**Related tasks:** T-061 (PR 1–6)
+
+---
+
 ## 9. Coding Standards
 
 ### 9.1 Language-Specific Conventions
