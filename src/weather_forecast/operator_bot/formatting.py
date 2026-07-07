@@ -96,14 +96,12 @@ def format_positions(positions: list[Position]) -> str:
                 f"@ `{leg.current_price:.4f}`" if leg.current_price is not None else "@ _unknown_"
             )
             pnl_str = _fmt_pnl(leg.net_pnl) if leg.net_pnl is not None else "⚪ _no price_"
-            condition = f"condition `{leg.condition_id[:8]}`"
             lines.append(
                 f"{idx}\\. {side_marker} *\\#{escape_md2(str(p.id))}* "
                 f"\\({escape_md2(leg.direction)}\\) "
                 f"\\| entry `{leg.entry_price:.4f}` {current} "
                 f"\\| cost `{leg.cost_usdc:g}` \\| {pnl_str}"
             )
-            lines.append(f"   {escape_md2(condition)}")
     lines.append("")
     lines.append(f"_Total:_ {len(positions)} open position{'s' if len(positions) != 1 else ''}")
     return "\n".join(lines)

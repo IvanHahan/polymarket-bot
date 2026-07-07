@@ -114,20 +114,21 @@ class TestFormatPositions:
         assert "#1" in out
         assert "0.5000" in out
         assert "0.5500" in out
-        assert "c1" in out
+        assert "📈" in out
+        assert "+$1.00" in out
 
-    def test_escapes_market_question_special_chars(self) -> None:
-        """Reserved chars in condition_id are escaped."""
+    def test_shows_loss_emoji(self) -> None:
+        """A position with negative PnL shows the loss emoji."""
         leg = PositionLeg(
             id=2,
             position_id=2,
-            condition_id="cond (special)_chars",
+            condition_id="c2",
             token_id="tok2",
-            direction="NO",
+            direction="YES",
             entry_price=0.50,
-            current_price=0.40,
-            cost_usdc=20.0,
-            shares=50.0,
+            current_price=0.30,
+            cost_usdc=10.0,
+            shares=20.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(
@@ -137,9 +138,8 @@ class TestFormatPositions:
             legs=[leg],
         )
         out = format_positions([p])
-        # Parentheses in the (truncated) condition display are escaped.
-        assert "\\(" in out
-        assert "\\)" in out
+        assert "📉" in out
+        assert "-$" in out
 
     def test_handles_no_current_price(self) -> None:
         leg = PositionLeg(
@@ -164,8 +164,8 @@ class TestFormatPositions:
         # The "no current price" marker is present.
         assert "unknown" in out.lower()
 
-    def test_uses_short_id_when_no_question(self) -> None:
-        """A position without a cached question falls back to condition_id prefix."""
+    def test_flat_pnl_emoji(self) -> None:
+        """A position with no PnL shows the flat emoji."""
         leg = PositionLeg(
             id=4,
             position_id=4,
@@ -185,7 +185,8 @@ class TestFormatPositions:
             legs=[leg],
         )
         out = format_positions([p])
-        assert "abc12345" in out
+        assert "⚪" in out
+        assert "$0.00" in out
 
     def test_pluralisation(self) -> None:
         """``Total:`` line uses ``position`` / ``positions`` correctly."""
