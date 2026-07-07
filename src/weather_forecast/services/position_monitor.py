@@ -32,10 +32,11 @@ driven by a single :meth:`PositionMonitorService.refresh` entry point:
 Multi-leg (T-059)
 -----------------
 A position contains one or more :class:`PositionLeg` rows. The
-monitor subscribes to every leg's ``token_id`` (positions with
-multiple legs span multiple WS subscriptions). On each tick the
-monitor updates the matching leg's ``current_price`` and evaluates
-the position's exit conditions:
+monitor subscribes to every leg's ``token_id`` (the CLOB market
+channel keys subscriptions by ``assets_ids`` — the Polymarket
+token IDs, not condition IDs). On each tick the monitor updates
+the matching leg's ``current_price`` and evaluates the position's
+exit conditions:
 
 - **Take-profit** fires when every open leg has crossed its price
   target AND the position's aggregate net P&L (after estimated
@@ -98,9 +99,35 @@ _INITIAL_BACKOFF_SECONDS = 1.0
 _MAX_BACKOFF_SECONDS = 60.0
 _BACKOFF_MULTIPLIER = 2.0
 
-# Subscription message template
-_SUBSCRIBE_TEMPLATE = {"type": "subscribe", "channel": "live_activity", "market": ""}
-_UNSUBSCRIBE_TEMPLATE = {"type": "unsubscribe", "channel": "live_activity", "market": ""}
+# Heartbeat (PING) interval, seconds. The CLOB docs require a PING at
+# least every 10s on the market channel or the server closes the
+# connection. 10s matches the docs exactly; the previous 30s likely
+# caused the recurring "no close frame received" disconnects.
+_WS_PING_INTERVAL_SECONDS = 10
+_WS_PING_TIMEOUT_SECONDS = 10
+
+# Initial subscribe message base. The current CLOB WS protocol uses
+# ``type=market`` plus ``assets_ids`` (token IDs, NOT condition IDs) and
+# ``custom_feature_enabled=true`` to receive ``best_bid_ask`` /
+# ``new_market`` / ``market_resolved`` events. The legacy
+# ``channel: live_activity`` / ``market: <condition_id>`` template the
+# bot used to send was silently rejected by the server (T-049 protocol
+# drift), so the monitor received zero events for every position. See
+# https://docs.polymarket.com/developers/CLOB/websocket/wss-overview
+_SUBSCRIBE_BASE: dict[str, Any] = {
+    "type": "market",
+    "custom_feature_enabled": True,
+}
+
+
+def _build_subscribe_msg(token_ids: list[str]) -> str:
+    """Build the initial subscribe message for the given tokens.
+
+    The CLOB accepts one subscribe with an ``assets_ids`` array covering
+    every token we care about. The current watch list is re-sent on
+    every reconnect, so this is the only subscribe shape we need.
+    """
+    return json.dumps({**_SUBSCRIBE_BASE, "assets_ids": list(token_ids)})
 
 
 # ---------------------------------------------------------------------------
@@ -342,16 +369,14 @@ class PositionMonitorService(Service):
     async def _load_and_rebuild(self) -> None:
         """Load open positions from the DB and rebuild the watch list.
 
-        Subscribes newly-added conditions on an active WS connection and
-        unsubscribes from conditions that are no longer referenced by
-        any open position. Subscription state is refcounted by
-        ``condition_id`` — a condition shared by multiple positions
-        is only unsubscribed when the last position referencing it is
-        removed (T-061 leak fix: without the unsubscribe, a position
-        closing on a non-final market would leave a stale subscription
-        on the live WS that consumes server resources until the next
-        reconnect). On DB error the existing watch list is kept
-        unchanged.
+        The WebSocket is forced to reconnect after the rebuild so the
+        next ``_ws_loop`` iteration subscribes to the freshly-loaded
+        token set. The reconnect costs ~1s of latency (one network
+        round-trip + the backoff sleep) and only happens on watch-list
+        changes (position_opened / position_closed events), which are
+        rare — the alternative of per-token dynamic
+        subscribe/unsubscribe was not worth the bookkeeping complexity.
+        On DB error the existing watch list is kept unchanged.
         """
         try:
             conn = await async_connection.get_async_connection()
@@ -361,42 +386,24 @@ class PositionMonitorService(Service):
             finally:
                 await conn.close()
         except Exception:
-            logger.exception("PositionMonitor: failed to load positions; keeping current watch list")
+            logger.exception(
+                "PositionMonitor: failed to load positions; keeping current watch list"
+            )
             return
 
-        # Build refcount maps for the old and new watch lists so we can
-        # detect conditions that just dropped to zero subscribers. A
-        # condition shared by two positions must not be unsubscribed
-        # when only one of them closes.
-        old_refcounts: dict[str, int] = {}
-        for pos in self._positions.values():
-            for leg in pos.legs:
-                if leg.status == "open":
-                    old_refcounts[leg.condition_id] = (
-                        old_refcounts.get(leg.condition_id, 0) + 1
-                    )
-
-        new_positions: dict[int, Position] = {}
-        new_refcounts: dict[str, int] = {}
-        for pos in positions:
-            for leg in pos.legs:
-                if leg.status == "open":
-                    new_refcounts[leg.condition_id] = (
-                        new_refcounts.get(leg.condition_id, 0) + 1
-                    )
-            if pos.id not in self._positions and self._ws is not None:
-                for leg in pos.legs:
-                    if leg.status == "open":
-                        await self._subscribe_condition(leg.condition_id)
-            new_positions[pos.id] = pos
-
-        if self._ws is not None:
-            for cid, old_count in old_refcounts.items():
-                if old_count > 0 and new_refcounts.get(cid, 0) == 0:
-                    await self._unsubscribe_condition(cid)
-
-        self._positions = new_positions
+        self._positions = {p.id: p for p in positions}
         logger.debug("PositionMonitor: watch list rebuilt ({} position(s))", len(self._positions))
+
+        # Force the WS to close so the loop reconnects and re-subscribes
+        # with the fresh watch list. ``await ws.close()`` sends a CLOSE
+        # frame; the ``async for`` inside ``_ws_loop`` will then exit
+        # with ``ConnectionClosed`` and the reconnect logic kicks in.
+        ws = self._ws
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                logger.debug("PositionMonitor: WS close for reconnect failed (loop will retry)")
 
     @property
     def has_positions(self) -> bool:
@@ -423,38 +430,6 @@ class PositionMonitorService(Service):
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
-    async def _subscribe_condition(self, condition_id: str) -> None:
-        """Send a subscribe message on the current WS connection, if any."""
-        ws = self._ws
-        if ws is not None:
-            try:
-                await ws.send(json.dumps({**_SUBSCRIBE_TEMPLATE, "market": condition_id}))
-            except Exception:
-                logger.debug(
-                    "PositionMonitor: failed to subscribe {} on active WS (will pick up on reconnect)",
-                    condition_id[:8],
-                )
-
-    async def _unsubscribe_condition(self, condition_id: str) -> None:
-        """Send an unsubscribe message on the current WS connection, if any.
-
-        The mirror of :meth:`_subscribe_condition`. Called when a
-        condition's refcount drops to zero (no remaining open position
-        references it) during :meth:`_load_and_rebuild`. The send is
-        best-effort: a failed unsubscribe is logged at DEBUG and the
-        next WS reconnect drops the stale subscription automatically
-        (the loop re-subscribes from the current watch list).
-        """
-        ws = self._ws
-        if ws is not None:
-            try:
-                await ws.send(json.dumps({**_UNSUBSCRIBE_TEMPLATE, "market": condition_id}))
-            except Exception:
-                logger.debug(
-                    "PositionMonitor: failed to unsubscribe {} on active WS (will pick up on reconnect)",
-                    condition_id[:8],
-                )
-
     async def _ws_loop(self) -> None:
         """Connect, subscribe the watch list, listen; reconnect with backoff."""
         backoff = _INITIAL_BACKOFF_SECONDS
@@ -463,17 +438,17 @@ class PositionMonitorService(Service):
             try:
                 async with websockets.connect(
                     _CLOB_WS_URL,
-                    ping_interval=30,
-                    ping_timeout=10,
+                    ping_interval=_WS_PING_INTERVAL_SECONDS,
+                    ping_timeout=_WS_PING_TIMEOUT_SECONDS,
                 ) as ws:
                     self._ws = ws
-                    condition_ids: set[str] = set()
+                    token_ids: set[str] = set()
                     for pos in self._positions.values():
                         for leg in pos.legs:
                             if leg.status == "open":
-                                condition_ids.add(leg.condition_id)
-                    for cid in condition_ids:
-                        await ws.send(json.dumps({**_SUBSCRIBE_TEMPLATE, "market": cid}))
+                                token_ids.add(leg.token_id)
+                    if token_ids:
+                        await ws.send(_build_subscribe_msg(sorted(token_ids)))
                     backoff = _INITIAL_BACKOFF_SECONDS
                     async for message in ws:
                         await self._handle_message(message)
@@ -520,18 +495,12 @@ class PositionMonitorService(Service):
         except json.JSONDecodeError:
             return
 
-        token_id = data.get("asset_id") or data.get("token_id")
-        price_raw = data.get("price") or data.get("mid")
-        if token_id is None or price_raw is None:
-            return
+        for asset_id, current_price in _extract_price_updates(data):
+            await self._apply_tick(asset_id, current_price)
 
-        try:
-            current_price = float(price_raw)
-        except (ValueError, TypeError):
-            return
-
-        # Find the position/leg pair for this token
-        position, leg = self._find_by_token(token_id)
+    async def _apply_tick(self, asset_id: str, current_price: float) -> None:
+        """Update the matching leg's mark price and check exit conditions."""
+        position, leg = self._find_by_token(asset_id)
         if position is None or leg is None:
             return
 
@@ -550,8 +519,10 @@ class PositionMonitorService(Service):
         if leg_id not in self._pending_price_persists:
             task = asyncio.create_task(self._persist_leg_price(leg_id, current_price))
             self._pending_price_persists[leg_id] = task
+
             def _on_persist_done(_task: asyncio.Task[None]) -> None:
                 self._pending_price_persists.pop(leg_id, None)
+
             task.add_done_callback(_on_persist_done)
 
         if _should_take_profit(position):
@@ -630,10 +601,103 @@ class PositionMonitorService(Service):
         )
 
 
+def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
+    """Extract ``(asset_id, mark_price)`` pairs from any CLOB market event.
+
+    The CLOB market channel carries four event types of interest
+    (per the official docs):
+
+    - ``book`` — full order-book snapshot. Sent as a **top-level
+      JSON list** (one snapshot per asset). The midpoint is the
+      average of the top-of-book bid/ask; if there are no bids
+      the message's ``last_trade_price`` is used as a fallback.
+    - ``price_change`` — per-asset price-level update. A single
+      dict with a ``price_changes`` array. Each change carries
+      ``best_bid`` and ``best_ask`` directly, so the midpoint is
+      their average.
+    - ``last_trade_price`` — a trade execution. The trade price is
+      the mark (good enough; the next book/price_change will refine
+      it).
+    - ``best_bid_ask`` — top-of-book update (requires
+      ``custom_feature_enabled: true``). Same midpoint computation
+      as ``price_change``.
+
+    Returns a flat list of ``(asset_id, price)`` pairs ready for the
+    leg update path. Empty list for unknown shapes.
+    """
+    if isinstance(data, list):
+        out: list[tuple[str, float]] = []
+        for item in data:
+            out.extend(_extract_price_updates(item))
+        return out
+    if not isinstance(data, dict):
+        return []
+
+    event_type = data.get("event_type") or data.get("type")
+
+    if event_type == "book":
+        asset_id = data.get("asset_id")
+        if not asset_id:
+            return []
+        bids = data.get("bids") or []
+        asks = data.get("asks") or []
+        try:
+            if bids and asks:
+                best_bid = float(bids[0]["price"])
+                best_ask = float(asks[0]["price"])
+                return [(asset_id, (best_bid + best_ask) / 2.0)]
+            if asks:
+                last = data.get("last_trade_price")
+                if last is not None:
+                    return [(asset_id, float(last))]
+            return []
+        except (KeyError, ValueError, TypeError, IndexError):
+            return []
+
+    if event_type == "price_change":
+        out = []
+        for change in data.get("price_changes") or []:
+            asset_id = change.get("asset_id")
+            best_bid = change.get("best_bid")
+            best_ask = change.get("best_ask")
+            if not asset_id or best_bid is None or best_ask is None:
+                continue
+            try:
+                midpoint = (float(best_bid) + float(best_ask)) / 2.0
+            except (ValueError, TypeError):
+                continue
+            out.append((asset_id, midpoint))
+        return out
+
+    if event_type == "best_bid_ask":
+        bba_asset_id = data.get("asset_id")
+        bba_bid = data.get("best_bid")
+        bba_ask = data.get("best_ask")
+        if not bba_asset_id or bba_bid is None or bba_ask is None:
+            return []
+        try:
+            return [(bba_asset_id, (float(bba_bid) + float(bba_ask)) / 2.0)]
+        except (ValueError, TypeError):
+            return []
+
+    if event_type == "last_trade_price":
+        asset_id = data.get("asset_id")
+        price = data.get("price")
+        if not asset_id or price is None:
+            return []
+        try:
+            return [(asset_id, float(price))]
+        except (ValueError, TypeError):
+            return []
+
+    return []
+
+
 __all__ = [
     "ExitSignal",
     "PositionMonitorService",
     "PriceMonitorConfig",
+    "_extract_price_updates",
     "_should_stop_loss",
     "_should_take_profit",
 ]

@@ -394,7 +394,23 @@ class TestServiceNotFoundPaths:
         # CLOB must NOT be called when the position doesn't exist.
         assert mock_clob.place_market_order.call_count == 0
 
-    async def test_list_open_on_empty_db_returns_empty(self, mock_clob: MagicMock) -> None:
+    async def test_list_open_on_empty_db_returns_empty(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "empty.db")
+        # Bootstrap an empty schema and point the service at it; without
+        # the monkey-patch the service would hit the test environment's
+        # default DB and see rows from other tests.
+        seed = await async_connection.get_async_connection(temp_db)
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         assert await service.list_open_positions() == []
 
@@ -739,13 +755,31 @@ async def _seed_closed_position(
 class TestComputeStatistics:
     """OperatorService.compute_statistics aggregates P&L across open + closed positions."""
 
-    async def test_empty_db_returns_zero_view(self, mock_clob: MagicMock) -> None:
+    async def test_empty_db_returns_zero_view(
+        self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        temp_db = str(tmp_path / "empty.db")
+        # Bootstrap an empty schema (no seeded rows) and point the
+        # service at it; without the monkey-patch the service would
+        # hit the test environment's default DB and see rows from
+        # other tests.
+        seed = await async_connection.get_async_connection(temp_db)
+        await seed.close()
+
+        from weather_forecast.db import async_connection as ac
+
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
         service = OperatorService(price_target_delta=0.20, clob=mock_clob)
         view = await service.compute_statistics()
         assert view.pnl == 0.0
         assert view.unrealized_pnl == 0.0
         assert view.realized_profit == 0.0
         assert view.realized_loss == 0.0
+        assert view.fees_paid == 0.0
         assert view.open_count == 0
         assert view.closed_count == 0
 

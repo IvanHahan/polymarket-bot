@@ -22,6 +22,7 @@ def _settings(
 ) -> SimpleNamespace:
     """A minimal settings stand-in (only the fields ``_build_services`` reads)."""
     from weather_forecast.services.operator_bot_config import OperatorBotConfig
+    from weather_forecast.services.position_resolver import ResolverConfig
     from weather_forecast.trader.clob import ClobClientConfig
 
     return SimpleNamespace(
@@ -39,6 +40,7 @@ def _settings(
             price_target_delta=price_target_delta,
             stop_loss_delta=stop_loss_delta,
         ),
+        position_resolver=ResolverConfig(),
     )
 
 
@@ -51,7 +53,8 @@ class TestBuildServices:
     """Tests for the service registry builder."""
 
     def test_registers_all_six_services(self) -> None:
-        """All six services (scheduler, trading, bot, notifier, monitor, watcher) are registered."""
+        """All seven services (scheduler, trading, bot, notifier, monitor, resolver,
+        watcher) are registered."""
         with (
             patch("weather_forecast.main.start_scheduler") as mock_start,
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
@@ -59,6 +62,9 @@ class TestBuildServices:
             patch(
                 "weather_forecast.services.position_monitor.PositionMonitorService"
             ) as mock_mon_cls,
+            patch(
+                "weather_forecast.services.position_resolver.PositionResolverService"
+            ) as mock_resolver_cls,
             patch("weather_forecast.services.position_watcher.PositionWatcher") as mock_watcher_cls,
             patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
         ):
@@ -74,6 +80,9 @@ class TestBuildServices:
             mock_mon = MagicMock()
             mock_mon.service_id = "price_monitor"
             mock_mon_cls.return_value = mock_mon
+            mock_resolver = MagicMock()
+            mock_resolver.service_id = "position_resolver"
+            mock_resolver_cls.return_value = mock_resolver
             mock_watcher = MagicMock()
             mock_watcher.service_id = "position_watcher"
             mock_watcher_cls.return_value = mock_watcher
@@ -83,8 +92,9 @@ class TestBuildServices:
         assert "operator_bot" in registry
         assert "telegram_notifier" in registry
         assert "price_monitor" in registry
+        assert "position_resolver" in registry
         assert "position_watcher" in registry
-        assert len(registry) == 6
+        assert len(registry) == 7
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.position_monitor.price_target_delta`` is passed in the config."""

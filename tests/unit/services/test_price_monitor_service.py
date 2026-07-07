@@ -15,6 +15,7 @@ take-profit check.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any
@@ -30,6 +31,7 @@ from weather_forecast.services import ServiceStatus
 from weather_forecast.services.position_monitor import (
     PositionMonitorService,
     PriceMonitorConfig,
+    _extract_price_updates,
     _should_stop_loss,
     _should_take_profit,
 )
@@ -129,6 +131,11 @@ class FakeWS:
 
     async def send(self, message: str) -> None:
         self.sent.append(message)
+
+    async def close(self) -> None:
+        """Mark the WS as closed; ``__aexit__`` mirrors the real close path."""
+        self.closed = True
+        self.exited = True
 
     def __aiter__(self) -> FakeWS:
         return self
@@ -515,8 +522,10 @@ class TestMessageHandling:
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
-                # Tick at 0.45 (above target 0.40)
-                msg = json.dumps({"asset_id": "tk-1", "price": "0.45"})
+                # Tick at 0.45 (above target 0.40) — last_trade_price event
+                msg = json.dumps(
+                    {"event_type": "last_trade_price", "asset_id": "tk-1", "price": "0.45"}
+                )
                 await svc._handle_message(msg)
                 # Position should be removed from watch list
                 assert svc.has_positions is False
@@ -529,7 +538,9 @@ class TestMessageHandling:
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
-                msg = json.dumps({"asset_id": "unknown-tk", "price": "0.99"})
+                msg = json.dumps(
+                    {"event_type": "last_trade_price", "asset_id": "unknown-tk", "price": "0.99"}
+                )
                 await svc._handle_message(msg)
                 # Watch list unchanged
                 assert svc.has_positions is True
@@ -543,150 +554,407 @@ class TestMessageHandling:
             await svc.start()
             try:
                 await svc._handle_message("not json")
-                await svc._handle_message(json.dumps({"asset_id": "tk-1"}))  # no price
-                await svc._handle_message(json.dumps({"asset_id": "tk-1", "price": "not a number"}))
+                # last_trade_price with no asset_id
+                await svc._handle_message(
+                    json.dumps({"event_type": "last_trade_price", "price": "0.5"})
+                )
+                # last_trade_price with non-numeric price
+                await svc._handle_message(
+                    json.dumps(
+                        {
+                            "event_type": "last_trade_price",
+                            "asset_id": "tk-1",
+                            "price": "not a number",
+                        }
+                    )
+                )
+                # Unknown event type
+                await svc._handle_message(
+                    json.dumps({"event_type": "unknown_thing", "asset_id": "tk-1", "price": "0.5"})
+                )
                 assert svc.has_positions is True
             finally:
                 await svc.stop()
 
 
 # ---------------------------------------------------------------------------
-# Symmetric unsubscribe (T-061 PR 3 — leak fix)
+# Watch list rebuild forces WS reconnect
 # ---------------------------------------------------------------------------
 
 
-class TestUnsubscribeOnWatchListChange:
-    """T-061: ``_load_and_rebuild`` must send unsubscribe for any
-    ``condition_id`` that drops to zero references in the new watch
-    list. Refcounted: a condition shared by two positions is NOT
-    unsubscribed when only one of them closes.
+class TestLoadAndRebuild:
+    """``_load_and_rebuild`` reloads open positions from the DB and
+    forces the WebSocket to reconnect so the next ``_ws_loop``
+    iteration re-subscribes to the fresh watch list. The simpler
+    "drop and rebuild" approach replaces the per-token dynamic
+    subscribe/unsubscribe (T-061 leak fix is no longer needed — a
+    full reconnect re-establishes the correct subscription set
+    every time).
     """
 
     def _make_svc_with_state(
         self,
         old_positions: list[Position],
     ) -> tuple[PositionMonitorService, FakeWS]:
-        """Construct a service with a pre-populated watch list and a fake WS."""
         svc = PositionMonitorService(PriceMonitorConfig())
         svc._positions = {p.id: p for p in old_positions}
         fake_ws = FakeWS()
         svc._ws = fake_ws
         return svc, fake_ws
 
-    @staticmethod
-    def _sent_subscriptions(fake_ws: FakeWS) -> list[dict[str, str]]:
-        """Parse the FakeWS.sent strings and return the unsubscribe / subscribe payloads."""
-        result: list[dict[str, str]] = []
-        for raw in fake_ws.sent:
-            try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if (
-                msg.get("type") in ("subscribe", "unsubscribe")
-                and msg.get("channel") == "live_activity"
-            ):
-                result.append(msg)
-        return result
-
-    async def test_single_position_close_sends_unsubscribe(self) -> None:
-        # Old state: one position on cond-A. New state: empty.
-        old_leg = _leg(condition_id="cond-A")
+    async def test_rebuild_closes_active_ws(self) -> None:
+        # Watch list changes → the WS must be closed so the loop
+        # reconnects with the fresh token set.
+        old_leg = _leg(token_id="tk-1")
         old_pos = _position(position_id=1, legs=[old_leg])
-        with _patched_db([]):
-            svc, fake_ws = self._make_svc_with_state([old_pos])
-            await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
-
-    async def test_shared_condition_no_unsubscribe_when_one_closes(self) -> None:
-        # Two positions on cond-A; only one is closed. No unsubscribe yet.
-        old_leg1 = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
-        old_leg2 = _leg(leg_id=2, condition_id="cond-A", token_id="tk-2")
-        old_pos1 = _position(position_id=1, legs=[old_leg1])
-        old_pos2 = _position(position_id=2, legs=[old_leg2])
-
-        new_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
-        new_pos = _position(position_id=1, legs=[new_leg])
-
-        with _patched_db([new_pos]):
-            svc, fake_ws = self._make_svc_with_state([old_pos1, old_pos2])
-            await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            assert subs == [], f"expected no subscribe/unsubscribe, got {subs}"
-
-    async def test_both_positions_close_sends_one_unsubscribe(self) -> None:
-        # Two positions on cond-A both close. Exactly one unsubscribe.
-        old_leg1 = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
-        old_leg2 = _leg(leg_id=2, condition_id="cond-A", token_id="tk-2")
-        old_pos1 = _position(position_id=1, legs=[old_leg1])
-        old_pos2 = _position(position_id=2, legs=[old_leg2])
-
-        with _patched_db([]):
-            svc, fake_ws = self._make_svc_with_state([old_pos1, old_pos2])
-            await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
-
-    async def test_distinct_conditions_each_unsubscribe(self) -> None:
-        # One position per market; both close. Two unsubscribes, one per condition.
-        old_leg1 = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
-        old_leg2 = _leg(leg_id=2, condition_id="cond-B", token_id="tk-2")
-        old_pos1 = _position(position_id=1, legs=[old_leg1])
-        old_pos2 = _position(position_id=2, legs=[old_leg2])
-
-        with _patched_db([]):
-            svc, fake_ws = self._make_svc_with_state([old_pos1, old_pos2])
-            await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            markets = sorted(m["market"] for m in subs)
-            types = sorted({m["type"] for m in subs})
-            assert markets == ["cond-A", "cond-B"]
-            assert types == ["unsubscribe"]
-
-    async def test_add_new_position_sends_subscribe_only(self) -> None:
-        # Old state empty; a new position is added. Only subscribe, no unsubscribe.
-        new_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
-        new_pos = _position(position_id=1, legs=[new_leg])
-
-        with _patched_db([new_pos]):
-            svc, fake_ws = self._make_svc_with_state([])
-            await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            assert subs == [{"type": "subscribe", "channel": "live_activity", "market": "cond-A"}]
-
-    async def test_replace_position_sends_unsubscribe_then_subscribe(self) -> None:
-        # Old position on cond-A is replaced by a new one on cond-B.
-        old_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1")
-        old_pos = _position(position_id=1, legs=[old_leg])
-        new_leg = _leg(leg_id=2, condition_id="cond-B", token_id="tk-2")
+        new_leg = _leg(leg_id=2, token_id="tk-2")
         new_pos = _position(position_id=2, legs=[new_leg])
 
         with _patched_db([new_pos]):
             svc, fake_ws = self._make_svc_with_state([old_pos])
+            assert fake_ws.exited is False
             await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            # cond-A gone → unsubscribe; cond-B new → subscribe.
-            assert {"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"} in subs
-            assert {"type": "subscribe", "channel": "live_activity", "market": "cond-B"} in subs
-            assert len(subs) == 2
+            assert fake_ws.closed is True, "WS should be closed to force reconnect"
 
-    async def test_closed_leg_does_not_count_in_refcount(self) -> None:
-        """A leg with status='closed' must not be counted in the new
-        refcount map. So a position whose only leg is closed effectively
-        no longer references its condition_id → unsubscribe fires.
-        """
-        old_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1", status="open")
+    async def test_rebuild_replaces_watch_list(self) -> None:
+        old_leg = _leg(leg_id=1, token_id="tk-1")
         old_pos = _position(position_id=1, legs=[old_leg])
-        # New state: same position, but the leg was closed (by SELL/resolve).
-        new_leg = _leg(leg_id=1, condition_id="cond-A", token_id="tk-1", status="closed")
+        new_leg = _leg(leg_id=2, token_id="tk-2")
+        new_pos = _position(position_id=2, legs=[new_leg])
+
+        with _patched_db([new_pos]):
+            svc, _ = self._make_svc_with_state([old_pos])
+            await svc._load_and_rebuild()
+            assert set(svc._positions.keys()) == {2}
+            assert svc._positions[2].legs[0].token_id == "tk-2"
+
+    async def test_rebuild_with_no_active_ws_still_updates_watch_list(self) -> None:
+        # Pre-startup: no WS yet. The watch list still gets updated;
+        # the next ``start`` will pick it up.
+        new_leg = _leg(token_id="tk-1")
         new_pos = _position(position_id=1, legs=[new_leg])
 
         with _patched_db([new_pos]):
-            svc, fake_ws = self._make_svc_with_state([old_pos])
+            svc = PositionMonitorService(PriceMonitorConfig())
+            assert svc._ws is None
             await svc._load_and_rebuild()
-            subs = self._sent_subscriptions(fake_ws)
-            assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
+            assert 1 in svc._positions
+
+    async def test_rebuild_db_error_keeps_current_watch_list(self) -> None:
+        old_leg = _leg(token_id="tk-1")
+        old_pos = _position(position_id=1, legs=[old_leg])
+
+        with _patched_db_raising():
+            svc, _ = self._make_svc_with_state([old_pos])
+            await svc._load_and_rebuild()
+            # Watch list unchanged
+            assert set(svc._positions.keys()) == {1}
+            assert svc._positions[1].legs[0].token_id == "tk-1"
+
+    async def test_rebuild_with_no_active_ws_skips_close(self) -> None:
+        # If the WS loop is not yet running (pre-startup), there is
+        # nothing to close — the watch list update alone is enough.
+        new_leg = _leg(token_id="tk-1")
+        new_pos = _position(position_id=1, legs=[new_leg])
+
+        with _patched_db([new_pos]):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            assert svc._ws is None
+            # No exception when there's no active WS
+            await svc._load_and_rebuild()
+            assert 1 in svc._positions
+
+
+# ---------------------------------------------------------------------------
+# Modern CLOB WS protocol (T-049 protocol fix)
+# ---------------------------------------------------------------------------
+
+
+class TestExtractPriceUpdates:
+    """Unit tests for the :func:`_extract_price_updates` parser.
+
+    The position monitor's :meth:`_handle_message` delegates parsing to
+    this function — it accepts any of the four CLOB market channel
+    event types and returns a flat ``(asset_id, mark_price)`` list
+    ready for the leg update path.
+    """
+
+    def test_book_event_top_of_book_midpoint(self) -> None:
+        data = {
+            "event_type": "book",
+            "asset_id": "tk-1",
+            "bids": [{"price": "0.4", "size": "100"}],
+            "asks": [{"price": "0.6", "size": "100"}],
+        }
+        assert _extract_price_updates(data) == [("tk-1", 0.5)]
+
+    def test_book_event_top_level_list(self) -> None:
+        # CLOB sends book snapshots as a top-level JSON array (one per asset)
+        data = [
+            {
+                "event_type": "book",
+                "asset_id": "tk-1",
+                "bids": [{"price": "0.4"}],
+                "asks": [{"price": "0.6"}],
+            },
+            {
+                "event_type": "book",
+                "asset_id": "tk-2",
+                "bids": [{"price": "0.8"}],
+                "asks": [{"price": "0.9"}],
+            },
+        ]
+        result = _extract_price_updates(data)
+        assert result == [("tk-1", 0.5), ("tk-2", pytest.approx(0.85))]
+
+    def test_book_event_empty_bids_uses_last_trade_price(self) -> None:
+        # No bidders; the asks are far away. The last_trade_price is a
+        # better mark than the ask alone.
+        data = {
+            "event_type": "book",
+            "asset_id": "tk-1",
+            "bids": [],
+            "asks": [{"price": "0.999"}],
+            "last_trade_price": "0.5",
+        }
+        assert _extract_price_updates(data) == [("tk-1", 0.5)]
+
+    def test_book_event_empty_bids_no_last_trade_returns_empty(self) -> None:
+        data = {
+            "event_type": "book",
+            "asset_id": "tk-1",
+            "bids": [],
+            "asks": [],
+        }
+        assert _extract_price_updates(data) == []
+
+    def test_price_change_event_uses_best_bid_best_ask(self) -> None:
+        data = {
+            "event_type": "price_change",
+            "market": "0xabc",
+            "price_changes": [
+                {"asset_id": "tk-1", "best_bid": "0.4", "best_ask": "0.6"},
+            ],
+        }
+        assert _extract_price_updates(data) == [("tk-1", 0.5)]
+
+    def test_price_change_event_multiple_changes(self) -> None:
+        data = {
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "tk-1", "best_bid": "0.4", "best_ask": "0.6"},
+                {"asset_id": "tk-2", "best_bid": "0.8", "best_ask": "0.9"},
+                # Missing best_bid → skipped
+                {"asset_id": "tk-3", "best_ask": "0.5"},
+            ],
+        }
+        result = _extract_price_updates(data)
+        assert result == [("tk-1", 0.5), ("tk-2", pytest.approx(0.85))]
+
+    def test_best_bid_ask_event_uses_midpoint(self) -> None:
+        data = {
+            "event_type": "best_bid_ask",
+            "asset_id": "tk-1",
+            "best_bid": "0.4",
+            "best_ask": "0.6",
+        }
+        assert _extract_price_updates(data) == [("tk-1", 0.5)]
+
+    def test_last_trade_price_event_uses_trade_price(self) -> None:
+        data = {
+            "event_type": "last_trade_price",
+            "asset_id": "tk-1",
+            "price": "0.55",
+        }
+        assert _extract_price_updates(data) == [("tk-1", 0.55)]
+
+    def test_unknown_event_type_returns_empty(self) -> None:
+        data = {"event_type": "new_market", "asset_id": "tk-1"}
+        assert _extract_price_updates(data) == []
+
+    def test_non_dict_non_list_returns_empty(self) -> None:
+        assert _extract_price_updates(None) == []
+        assert _extract_price_updates("string") == []
+        assert _extract_price_updates(42) == []
+
+    def test_malformed_book_returns_empty(self) -> None:
+        # bids/asks entries without "price" key
+        data = {"event_type": "book", "asset_id": "tk-1", "bids": [{}], "asks": [{}]}
+        assert _extract_price_updates(data) == []
+
+
+class TestMessageHandlingNewProtocol:
+    """Integration: ``_handle_message`` must update the leg's
+    ``current_price`` from any of the four CLOB market event types.
+    """
+
+    async def _start_with_leg(self, leg: PositionLeg) -> PositionMonitorService:
+        pos = _position(legs=[leg])
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._positions = {pos.id: pos}
+        return svc
+
+    async def test_book_event_updates_leg_to_midpoint(self) -> None:
+        leg = _leg(token_id="tk-1", entry_price=0.50, current_price=None)
+        svc = await self._start_with_leg(leg)
+        msg = json.dumps(
+            [
+                {
+                    "event_type": "book",
+                    "asset_id": "tk-1",
+                    "bids": [{"price": "0.4"}],
+                    "asks": [{"price": "0.6"}],
+                }
+            ]
+        )
+        await svc._handle_message(msg)
+        assert leg.current_price == 0.5
+
+    async def test_price_change_event_updates_leg_to_midpoint(self) -> None:
+        leg = _leg(token_id="tk-1", entry_price=0.50, current_price=None)
+        svc = await self._start_with_leg(leg)
+        msg = json.dumps(
+            {
+                "event_type": "price_change",
+                "price_changes": [
+                    {"asset_id": "tk-1", "best_bid": "0.4", "best_ask": "0.6"},
+                ],
+            }
+        )
+        await svc._handle_message(msg)
+        assert leg.current_price == 0.5
+
+    async def test_best_bid_ask_event_updates_leg(self) -> None:
+        leg = _leg(token_id="tk-1", entry_price=0.50, current_price=None)
+        svc = await self._start_with_leg(leg)
+        msg = json.dumps(
+            {
+                "event_type": "best_bid_ask",
+                "asset_id": "tk-1",
+                "best_bid": "0.7",
+                "best_ask": "0.8",
+            }
+        )
+        await svc._handle_message(msg)
+        assert leg.current_price == 0.75
+
+    async def test_last_trade_price_event_updates_leg(self) -> None:
+        leg = _leg(token_id="tk-1", entry_price=0.50, current_price=None)
+        svc = await self._start_with_leg(leg)
+        msg = json.dumps(
+            {
+                "event_type": "last_trade_price",
+                "asset_id": "tk-1",
+                "price": "0.55",
+            }
+        )
+        await svc._handle_message(msg)
+        assert leg.current_price == 0.55
+
+    async def test_batch_book_event_updates_multiple_legs(self) -> None:
+        leg1 = _leg(leg_id=1, token_id="tk-1", entry_price=0.50, current_price=None)
+        leg2 = _leg(leg_id=2, token_id="tk-2", entry_price=0.50, current_price=None)
+        pos = _position(legs=[leg1, leg2])
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._positions = {pos.id: pos}
+        msg = json.dumps(
+            [
+                {
+                    "event_type": "book",
+                    "asset_id": "tk-1",
+                    "bids": [{"price": "0.4"}],
+                    "asks": [{"price": "0.6"}],
+                },
+                {
+                    "event_type": "book",
+                    "asset_id": "tk-2",
+                    "bids": [{"price": "0.2"}],
+                    "asks": [{"price": "0.3"}],
+                },
+            ]
+        )
+        await svc._handle_message(msg)
+        assert leg1.current_price == 0.5
+        assert leg2.current_price == 0.25
+
+
+class TestWsLoopSendsCorrectProtocol:
+    """The initial WS subscribe must use the modern protocol
+    (``type=market`` + ``assets_ids`` + ``custom_feature_enabled=true``)
+    and the heartbeat interval must match the CLOB docs (10s).
+    """
+
+    async def test_initial_subscribe_uses_modern_protocol(self) -> None:
+        leg = _leg(token_id="tk-1")
+        pos = _position(legs=[leg])
+        factory = make_fake_ws_factory([[]])
+
+        captured_pings: dict[str, Any] = {}
+
+        def spy_connect(*_args: Any, **kwargs: Any) -> Any:
+            captured_pings["ping_interval"] = kwargs.get("ping_interval")
+            captured_pings["ping_timeout"] = kwargs.get("ping_timeout")
+            return factory(*_args, **kwargs)
+
+        with (
+            _patched_db([pos]),
+            patch("weather_forecast.services.position_monitor.websockets.connect", spy_connect),
+        ):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                await svc.stop()
+
+        # The CLOB docs require PING every 10s on the market channel
+        # or the server closes the connection.
+        assert captured_pings["ping_interval"] == 10
+        assert captured_pings["ping_timeout"] == 10
+
+    async def test_initial_subscribe_payload_via_capture(self) -> None:
+        """Capture the FakeWS that the WS loop uses and assert on its
+        sent messages. Uses a wrapper that intercepts the factory's
+        output.
+        """
+        leg1 = _leg(leg_id=1, token_id="tk-1")
+        leg2 = _leg(leg_id=2, token_id="tk-2")
+        pos1 = _position(position_id=1, legs=[leg1])
+        pos2 = _position(position_id=2, legs=[leg2])
+
+        captured: list[FakeWS] = []
+
+        def capturing_factory(*_args: Any, **_kwargs: Any) -> FakeWS:
+            ws = FakeWS([])
+            captured.append(ws)
+            return ws
+
+        with (
+            _patched_db([pos1, pos2]),
+            patch(
+                "weather_forecast.services.position_monitor.websockets.connect",
+                capturing_factory,
+            ),
+        ):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                await svc.stop()
+
+        assert captured, "no FakeWS was created by the WS loop"
+        # First (and only, since the script terminated the loop after
+        # one recv of an empty iterator) WS — find any with sent
+        # messages.
+        all_sent: list[str] = []
+        for ws in captured:
+            all_sent.extend(ws.sent)
+        assert all_sent, "the WS loop never sent a subscribe"
+        first = json.loads(all_sent[0])
+        assert first["type"] == "market"
+        assert first["custom_feature_enabled"] is True
+        assert sorted(first["assets_ids"]) == ["tk-1", "tk-2"]
 
 
 # ---------------------------------------------------------------------------
