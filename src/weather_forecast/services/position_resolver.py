@@ -38,9 +38,11 @@ PR 4 scope (this commit)
   position is already ``closed`` and is filtered out at the top of
   :meth:`_check_position`).
 
-- The service is still gated on ``config.enabled`` AND the existence
-  of at least one open position (mirrors :class:`PositionMonitorService`).
-  The :class:`PositionWatcher` triggers a :meth:`refresh` on every
+- The service is gated only on the existence of at least one open
+  position (mirrors :class:`PositionMonitorService`). The master
+  kill switch was removed — the watch-list gate is enough to keep
+  the service idle when there's no work to do. The
+  :class:`PositionWatcher` triggers a :meth:`refresh` on every
   ``POSITION_OPENED`` / ``POSITION_CLOSED`` event.
 
 What is NOT in PR 4
@@ -83,11 +85,15 @@ if TYPE_CHECKING:
 class ResolverConfig(BaseSettings):
     """Configuration for the :class:`PositionResolverService`.
 
+    The resolver has no master kill switch: it is always on. It
+    only does work when the watch list is non-empty (at least one
+    open position); otherwise the service stays in ``STOPPED`` and
+    consumes no resources. The :class:`PositionWatcher` calls
+    :meth:`refresh` on every ``POSITION_OPENED`` / ``POSITION_CLOSED``
+    bus event so the resolver transitions to ``RUNNING`` within one
+    event-bus round-trip when the first position opens.
+
     Attributes:
-        enabled: Master kill switch. When ``False`` (the default),
-            :meth:`PositionResolverService.start` is a no-op. Set to
-            ``True`` via ``RESOLVER__ENABLED=true`` or the
-            ``position_resolver:`` block in ``config/default.yaml``.
         poll_interval_seconds: How often the safety-net Gamma poll
             runs. The primary resolution trigger (PR 4+) is the
             CLOB WebSocket; this poll is a backstop. 900s = 15 min
@@ -106,7 +112,6 @@ class ResolverConfig(BaseSettings):
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="RESOLVER__")
 
-    enabled: bool = False
     poll_interval_seconds: int = Field(default=900, ge=1)
     redeem_on_resolution: bool = True
     redeem_retry_delays: list[float] = Field(default_factory=lambda: [1.0, 4.0, 16.0])
@@ -171,25 +176,16 @@ class PositionResolverService(Service):
     async def start(self) -> None:
         """Start the resolver: load positions, start the poll sub-task.
 
-        Two gate conditions must both be true for the service to
-        enter ``RUNNING``:
-
-        1. ``config.enabled`` is ``True`` (operator opt-in).
-        2. The watch list is non-empty.
-
-        When either is false, the service stays in ``STOPPED``.
-        The :class:`PositionWatcher` triggers a :meth:`refresh`
-        on every position event so a newly-opened position brings
-        the resolver online within one event-bus round-trip.
+        The service has no master kill switch. It only enters
+        ``RUNNING`` when the watch list is non-empty; otherwise it
+        stays in ``STOPPED`` and consumes no resources. The
+        :class:`PositionWatcher` triggers a :meth:`refresh` on every
+        position event so a newly-opened position brings the
+        resolver online within one event-bus round-trip.
         """
         if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
             return
         self._mark_starting()
-
-        if not self._config.enabled:
-            self._mark_stopped()
-            logger.info("PositionResolver: disabled (RESOLVER__ENABLED=false); staying stopped")
-            return
 
         await self._load_and_rebuild()
 
@@ -246,7 +242,7 @@ class PositionResolverService(Service):
         has_positions = bool(self._positions_by_condition)
 
         if has_positions and not had_positions and self._status == ServiceStatus.STOPPED:
-            if self._config.enabled and self._config.poll_interval_seconds > 0:
+            if self._config.poll_interval_seconds > 0:
                 self._mark_starting()
                 self._start_poll_loop()
                 self._mark_running()
@@ -286,11 +282,6 @@ class PositionResolverService(Service):
     def watch_list_size(self) -> int:
         """The number of distinct conditions in the current watch list."""
         return len(self._positions_by_condition)
-
-    @property
-    def enabled(self) -> bool:
-        """Whether the resolver is configured to run."""
-        return self._config.enabled
 
     # ------------------------------------------------------------------
     # DB loading

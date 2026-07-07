@@ -1,11 +1,12 @@
-"""Unit tests for the PositionResolverService skeleton (T-061 PR 3).
+"""Unit tests for the PositionResolverService (T-061).
 
-PR 3 is the skeleton only — no WS, no decision logic, no DB writes.
-The tests cover:
+The resolver has no master kill switch — it is always on and
+stays in ``STOPPED`` when the watch list is empty. The tests
+cover:
 
-- Construction with default config (``enabled=False``).
-- Start when ``enabled=False`` is a no-op: service stays STOPPED.
-- Start when ``enabled=True`` loads positions and runs the poll.
+- Construction with default config (no ``enabled`` field).
+- Start when the watch list is empty: service stays STOPPED.
+- Start when the watch list has positions: service runs.
 - Stop cancels the poll sub-task cleanly.
 - The periodic poll iterates at the configured cadence and updates
   ``last_poll_at`` + ``watch_list_size``.
@@ -309,10 +310,9 @@ def _patched_db_raising() -> Any:
 
 
 class TestConstruction:
-    def test_default_config_is_disabled(self) -> None:
-        """The shipped default has ``enabled=False`` so PR 3 ships safely."""
+    def test_default_config(self) -> None:
+        """The shipped defaults."""
         cfg = ResolverConfig()
-        assert cfg.enabled is False
         assert cfg.poll_interval_seconds == 900
         assert cfg.redeem_on_resolution is True
         assert cfg.redeem_retry_delays == [1.0, 4.0, 16.0]
@@ -328,11 +328,6 @@ class TestConstruction:
         assert svc.watch_list_size == 0
         assert svc.last_poll_at is None
 
-    def test_enabled_property_mirrors_config(self) -> None:
-        cfg = ResolverConfig(enabled=True)
-        svc = PositionResolverService(cfg, _fake_gamma())
-        assert svc.enabled is True
-
     def test_poll_interval_validation(self) -> None:
         """Poll interval must be a positive integer (0 is not allowed)."""
         from pydantic import ValidationError
@@ -342,42 +337,11 @@ class TestConstruction:
 
 
 # ---------------------------------------------------------------------------
-# Start / stop when disabled
+# Start / stop (always on, gated only on watch list)
 # ---------------------------------------------------------------------------
 
 
-class TestStartStopWhenDisabled:
-    async def test_start_is_noop_when_disabled(self) -> None:
-        with _patched_db([]):
-            svc = PositionResolverService(ResolverConfig(enabled=False), _fake_gamma())
-            await svc.start()
-            try:
-                assert svc.status == ServiceStatus.STOPPED
-                assert svc.watch_list_size == 0
-                assert svc._poll_task is None
-            finally:
-                await svc.stop()
-
-    async def test_stop_when_disabled_is_idempotent(self) -> None:
-        svc = PositionResolverService(ResolverConfig(enabled=False), _fake_gamma())
-        await svc.stop()  # no-op
-        assert svc.status == ServiceStatus.STOPPED
-
-    async def test_enabled_false_does_not_query_db_on_start(self) -> None:
-        """When disabled, the service should not even hit the DB."""
-        with _patched_db_raising():
-            svc = PositionResolverService(ResolverConfig(enabled=False), _fake_gamma())
-            # DB would raise; service must short-circuit before reaching it.
-            await svc.start()
-            assert svc.status == ServiceStatus.STOPPED
-
-
-# ---------------------------------------------------------------------------
-# Start / stop when enabled
-# ---------------------------------------------------------------------------
-
-
-class TestStartStopWhenEnabled:
+class TestStartStop:
     async def test_start_loads_positions_and_starts_poll(self) -> None:
         pos1 = _position(position_id=1, legs=[_leg(leg_id=1, condition_id="cond-A")])
         pos2 = _position(
@@ -385,7 +349,7 @@ class TestStartStopWhenEnabled:
             legs=[_leg(leg_id=2, condition_id="cond-B", token_id="tk-2")],
         )
         with _patched_db([pos1, pos2]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -399,7 +363,7 @@ class TestStartStopWhenEnabled:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
             svc = PositionResolverService(
-                ResolverConfig(enabled=True, poll_interval_seconds=60), _fake_gamma()
+                ResolverConfig(poll_interval_seconds=60), _fake_gamma()
             )
             await svc.start()
             assert svc._poll_task is not None
@@ -415,7 +379,7 @@ class TestStartStopWhenEnabled:
         and does not mark the service RUNNING.
         """
         with _patched_db_raising():
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             # _load_and_rebuild catches the exception and returns; the
             # service then sees an empty watch list and stays STOPPED
@@ -426,16 +390,13 @@ class TestStartStopWhenEnabled:
             await svc.stop()
 
     async def test_start_with_no_open_positions_stays_stopped(self) -> None:
-        """Empty DB → no watch list → service stays STOPPED (T-061 refactor).
+        """Empty DB → no watch list → service stays STOPPED.
 
-        Before this PR, the service marked itself RUNNING whenever
-        ``config.enabled`` was True regardless of whether there were
-        any positions. The refactor mirrors the monitor: no work to
-        do, no resources held. The watcher will call ``refresh()``
-        when the first position opens.
+        Mirrors the monitor: no work to do, no resources held. The
+        watcher will call ``refresh()`` when the first position opens.
         """
         with _patched_db([]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.STOPPED
@@ -461,7 +422,7 @@ class TestPollBehaviour:
         """
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.last_poll_at is None
@@ -490,7 +451,7 @@ class TestPollBehaviour:
         # single failed poll, end-to-end.
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             assert svc.status == ServiceStatus.RUNNING
             await svc.stop()
@@ -507,7 +468,7 @@ class TestPollBehaviour:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
             svc = PositionResolverService(
-                ResolverConfig(enabled=True, poll_interval_seconds=1), _fake_gamma()
+                ResolverConfig(poll_interval_seconds=1), _fake_gamma()
             )
             await svc.start()
             try:
@@ -544,7 +505,7 @@ class TestRefresh:
         )
         # Start with only pos1 in the DB, then swap to pos2.
         with _patched_db([pos1]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.watch_list_size == 1
@@ -560,7 +521,7 @@ class TestRefresh:
     async def test_refresh_db_error_keeps_existing_watch_list(self) -> None:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.watch_list_size == 1
@@ -581,7 +542,7 @@ class TestRefresh:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         # First DB: empty. Service stays STOPPED.
         with _patched_db([]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.STOPPED
@@ -600,7 +561,7 @@ class TestRefresh:
         """A position is closed → refresh → service stops (no work to do)."""
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -617,7 +578,7 @@ class TestRefresh:
         """Same watch list after refresh → no start/stop transition."""
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), _fake_gamma())
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -661,7 +622,7 @@ class TestCheckCondition:
         gamma.set_responses({"cond-A": _resolution("cond-A", closed=False, winning_outcome=None)})
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             await svc.start()
             try:
                 await svc._check_condition("cond-A")
@@ -676,7 +637,7 @@ class TestCheckCondition:
         gamma.set_responses({"cond-A": None})
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             await svc.start()
             try:
                 await svc._check_condition("cond-A")
@@ -701,7 +662,7 @@ class TestCheckCondition:
             received.append((event_type, payload))
 
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             svc._bus.on(
                 EventType.POSITION_RESOLUTION_UNKNOWN,
                 lambda p: received.append((EventType.POSITION_RESOLUTION_UNKNOWN, p)),
@@ -741,7 +702,7 @@ class TestCheckPosition:
             legs=[_leg(leg_id=1, direction="YES", condition_id="cond-A", shares=5.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
@@ -765,7 +726,7 @@ class TestCheckPosition:
             legs=[_leg(leg_id=2, direction="YES", condition_id="cond-A", shares=5.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
@@ -788,7 +749,7 @@ class TestCheckPosition:
         )
         received: list[tuple[str, Any]] = []
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             svc._bus.on(
                 EventType.POSITION_RESOLVED,
                 lambda p: received.append((EventType.POSITION_RESOLVED, p)),
@@ -812,7 +773,7 @@ class TestCheckPosition:
         )
         received: list[tuple[str, Any]] = []
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             svc._bus.on(
                 EventType.POSITION_RESOLVED,
                 lambda p: received.append((EventType.POSITION_RESOLVED, p)),
@@ -847,7 +808,7 @@ class TestCheckPosition:
             legs=[_leg(leg_id=5, direction="YES", condition_id="cond-B", shares=2.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
@@ -879,7 +840,7 @@ class TestCheckPosition:
             update={"resolution_outcome": "won", "payout_usdc": 5.0}
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma)
+            svc = PositionResolverService(ResolverConfig(), gamma)
             await svc.start()
             try:
                 # The position is "open" but its only leg is "closed"
@@ -922,7 +883,7 @@ class TestRedeemFlow:
         )
         with _patched_db([pos]):
             svc = PositionResolverService(
-                ResolverConfig(enabled=True), gamma, redeemer=None
+                ResolverConfig(), gamma, redeemer=None
             )
             await svc.start()
             try:
@@ -949,7 +910,7 @@ class TestRedeemFlow:
             run_id="r51",
             legs=[_leg(leg_id=11, direction="YES", condition_id="cond-A", shares=2.0)],
         )
-        cfg = ResolverConfig(enabled=True, redeem_on_resolution=False)
+        cfg = ResolverConfig(redeem_on_resolution=False)
         with _patched_db([pos]):
             svc = PositionResolverService(cfg, gamma, redeemer=mr)
             await svc.start()
@@ -977,7 +938,7 @@ class TestRedeemFlow:
             legs=[_leg(leg_id=12, direction="YES", condition_id="cond-A", shares=4.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma, redeemer=mr)
+            svc = PositionResolverService(ResolverConfig(), gamma, redeemer=mr)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
@@ -1005,7 +966,7 @@ class TestRedeemFlow:
         )
         # Use very short retry delays so the test runs fast.
         cfg = ResolverConfig(
-            enabled=True, redeem_retry_delays=[0.01, 0.01, 0.01]
+            redeem_retry_delays=[0.01, 0.01, 0.01]
         )
         with _patched_db([pos]):
             svc = PositionResolverService(cfg, gamma, redeemer=mr)
@@ -1037,7 +998,7 @@ class TestRedeemFlow:
             legs=[_leg(leg_id=14, direction="YES", condition_id="cond-A", shares=6.0)],
         )
         cfg = ResolverConfig(
-            enabled=True, redeem_retry_delays=[0.01, 0.01]
+            redeem_retry_delays=[0.01, 0.01]
         )
         received: list[tuple[str, Any]] = []
         with _patched_db([pos]):
@@ -1083,7 +1044,7 @@ class TestRedeemFlow:
             legs=[_leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(ResolverConfig(enabled=True), gamma, redeemer=mr)
+            svc = PositionResolverService(ResolverConfig(), gamma, redeemer=mr)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
