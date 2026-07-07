@@ -67,6 +67,7 @@ from weather_forecast.db import async_connection
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.models.resolution import MarketResolution, PositionResolutionEvent
+from weather_forecast.services.redeemer import Redeemer, RedeemError
 from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
@@ -121,7 +122,8 @@ class PositionResolverService(Service):
 
     PR 4 implements the poll-based path: every ``poll_interval_seconds``,
     iterate over the watch list, call ``gamma.get_market`` per
-    condition, and resolve any markets that have closed. The WS
+    condition, and resolve any markets that have closed. PR 5
+    adds the on-chain ``redeem`` call for winning legs. The WS
     fast-path is a future PR.
 
     Args:
@@ -130,12 +132,27 @@ class PositionResolverService(Service):
             used to look up individual market resolution state. A
             single instance is shared with the trading pipeline
             (constructed once in :func:`main._build_services`).
+        redeemer: An optional :class:`~weather_forecast.services.redeemer.Redeemer`
+            implementation. When provided, winning legs are redeemed
+            on-chain after the DB write; when ``None``, the resolver
+            records the outcome in the DB but skips the on-chain
+            call. ``main._build_services`` passes a
+            :class:`~weather_forecast.services.redeemer.MockRedeemer`
+            (with ``simulated=settings.clob.dry_run``) so the bot
+            gets DRY_RUN parity out of the box; a future PR will add
+            a real ``web3.py``-based redeemer.
     """
 
-    def __init__(self, config: ResolverConfig, gamma: GammaClient) -> None:
+    def __init__(
+        self,
+        config: ResolverConfig,
+        gamma: GammaClient,
+        redeemer: Redeemer | None = None,
+    ) -> None:
         super().__init__("position_resolver", "Position Resolver")
         self._config = config
         self._gamma = gamma
+        self._redeemer = redeemer
         self._bus = get_bus()
         self._positions_by_condition: dict[str, list[Position]] = {}
         self._poll_task: asyncio.Task[None] | None = None
@@ -478,6 +495,10 @@ class PositionResolverService(Service):
         # Decide per-leg outcomes and persist.
         total_payout = 0.0
         any_leg_resolved = False
+        # Track winning legs separately for the on-chain redeem
+        # pass (after all DB writes, so a redeem failure doesn't
+        # leave the DB in an inconsistent state).
+        winning_legs: list[PositionLeg] = []
         for leg in open_legs:
             if leg.condition_id != market_resolution.condition_id:
                 # Multi-leg position with a leg on a different market;
@@ -487,12 +508,29 @@ class PositionResolverService(Service):
             if leg.direction == winning:
                 outcome: Literal["won", "lost"] = "won"
                 payout = float(leg.shares)
+                winning_legs.append(leg)
             else:
                 outcome = "lost"
                 payout = 0.0
-            await self._write_leg_resolution(leg.id, outcome, payout)
+            # Winning legs' simulated flag is updated by the redeem
+            # pass below (we don't know it until the redeem returns).
+            # Losing legs are never redeemed → simulated=False (real
+            # DB row; no on-chain action occurred because there's
+            # nothing to redeem).
+            await self._write_leg_resolution(
+                leg.id, outcome, payout, simulated=False
+            )
             total_payout += payout
             any_leg_resolved = True
+
+        # On-chain redeem pass (winning legs only). Runs after all
+        # leg writes so a redeem failure doesn't roll back the DB.
+        # Each leg's ``simulated`` flag is set to the redeemer
+        # result's ``simulated`` field; on retry exhaustion the leg
+        # is left with ``simulated=False`` (real) and
+        # POSITION_REDEEM_FAILED is emitted.
+        for leg in winning_legs:
+            await self._redeem_leg(leg)
 
         if not any_leg_resolved:
             # No leg on this position was tied to the resolved
@@ -569,20 +607,124 @@ class PositionResolverService(Service):
         leg_id: int,
         outcome: Literal["won", "lost"],
         payout_usdc: float,
+        *,
+        simulated: bool = False,
     ) -> None:
         """Persist one leg's resolution outcome.
 
         Wraps :meth:`PositionCrud.mark_resolved_leg` with a fresh
         connection. On failure the exception propagates to
         :meth:`_check_position` which logs and bails.
+
+        Args:
+            leg_id: The leg's row id.
+            outcome: ``"won"`` or ``"lost"``.
+            payout_usdc: The realized USDC payout.
+            simulated: When ``True``, the leg's ``simulated`` column
+                is set to 1. Used by the redeem pass to record
+                whether the on-chain transfer was real or
+                simulated.
         """
         conn = await async_connection.get_async_connection()
         try:
             crud = PositionCrud(conn)
-            await crud.mark_resolved_leg(leg_id, outcome, payout_usdc)
+            await crud.mark_resolved_leg(
+                leg_id, outcome, payout_usdc, simulated=simulated
+            )
             await conn.commit()
         finally:
             await conn.close()
+
+    async def _redeem_leg(self, leg: PositionLeg) -> None:
+        """Redeem a winning leg's tokens on-chain, with retry + fallback.
+
+        Flow:
+        1. If no redeemer is configured (constructor ``redeemer=None``),
+           log a skip and return. The leg is already marked ``won`` in
+           the DB; the operator is expected to wire a redeemer for
+           production use.
+        2. If ``config.redeem_on_resolution`` is ``False``, log a skip
+           and return. The leg is still marked ``won`` in the DB.
+        3. Otherwise, call ``redeemer.redeem(leg.token_id, leg.shares)``
+           with exponential backoff per
+           ``config.redeem_retry_delays``. On success, update the leg's
+           ``simulated`` column from the result.
+        4. After all retries exhausted, leave the leg as ``simulated=False``
+           (no on-chain action was taken; the leg is still ``won`` from
+           the DB's perspective but the USDC transfer is pending),
+           log at WARNING, and emit
+           :attr:`EventType.POSITION_REDEEM_FAILED`.
+        """
+        if self._redeemer is None:
+            logger.info(
+                "PositionResolver: no redeemer configured; leg {} "
+                "marked won in DB but on-chain redeem skipped",
+                leg.id,
+            )
+            return
+        if not self._config.redeem_on_resolution:
+            logger.info(
+                "PositionResolver: redeem_on_resolution=false; leg {} "
+                "marked won in DB but on-chain redeem skipped",
+                leg.id,
+            )
+            return
+
+        delays = self._config.redeem_retry_delays
+        last_error: Exception | None = None
+        for attempt, delay in enumerate([0.0, *delays], start=1):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                result = await self._redeemer.redeem(leg.token_id, leg.shares)
+            except RedeemError as exc:
+                last_error = exc
+                logger.warning(
+                    "PositionResolver: redeem attempt {}/{} failed for "
+                    "leg {}: {}",
+                    attempt,
+                    len(delays) + 1,
+                    leg.id,
+                    exc,
+                )
+                continue
+            # Success: update the leg's simulated flag and stop.
+            try:
+                await self._update_leg_simulated(leg.id, result.simulated)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "PositionResolver: failed to update simulated flag for leg {} "
+                    "after successful redeem (tx={})",
+                    leg.id,
+                    result.tx_hash,
+                )
+            logger.info(
+                "PositionResolver: redeemed leg {} ({} shares, tx={}, simulated={})",
+                leg.id,
+                leg.shares,
+                result.tx_hash,
+                result.simulated,
+            )
+            return
+
+        # All retries exhausted.
+        logger.error(
+            "PositionResolver: redeem failed for leg {} after {} attempts: {}",
+            leg.id,
+            len(delays) + 1,
+            last_error,
+        )
+        self._bus.emit(
+            EventType.POSITION_REDEEM_FAILED,
+            {
+                "position_id": leg.position_id,
+                "leg_id": leg.id,
+                "token_id": leg.token_id,
+                "shares": leg.shares,
+                "attempts": len(delays) + 1,
+                "last_error": str(last_error) if last_error else None,
+            },
+        )
 
     async def _maybe_close_position(self, position_id: int) -> None:
         """Call :meth:`PositionCrud.maybe_close` on a fresh connection."""
@@ -600,6 +742,22 @@ class PositionResolverService(Service):
         try:
             crud = PositionCrud(conn)
             return await crud.get_by_id(position_id)
+        finally:
+            await conn.close()
+
+    async def _update_leg_simulated(self, leg_id: int, simulated: bool) -> None:
+        """Update only the ``simulated`` column for an already-closed leg.
+
+        Wraps :meth:`PositionCrud.update_leg_simulated` with a fresh
+        connection. Called by :meth:`_redeem_leg` after a successful
+        redeem so the leg's ``simulated`` flag reflects whether the
+        on-chain transfer was real (0) or simulated (1).
+        """
+        conn = await async_connection.get_async_connection()
+        try:
+            crud = PositionCrud(conn)
+            await crud.update_leg_simulated(leg_id, simulated)
+            await conn.commit()
         finally:
             await conn.close()
 

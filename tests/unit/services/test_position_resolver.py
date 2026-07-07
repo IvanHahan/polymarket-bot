@@ -165,16 +165,33 @@ class _FakeConn:
 
     async def execute(self, sql: str, params: Any = None) -> _FakeCursor:
         sql_upper = sql.upper()
+        # update_leg_simulated: SET simulated = ? WHERE id = ? (no status).
+        # Discriminate from mark_resolved_leg by the absence of STATUS
+        # in the WHERE clause (mark_resolved_leg has
+        # ``AND status = 'open'``).
+        if (
+            "UPDATE POSITION_LEGS" in sql_upper
+            and "SET SIMULATED" in sql_upper
+            and "STATUS" not in sql_upper
+        ):
+            # params = (simulated, leg_id)
+            leg_id = params[1]
+            for row in self._leg_rows:
+                if row["id"] == leg_id:
+                    row["simulated"] = params[0]
+                    break
+            return _FakeCursor([])
         if "UPDATE POSITION_LEGS" in sql_upper and params is not None:
-            # mark_resolved_leg: params = (outcome, payout, leg_id)
-            # Schema: WHERE id = ? AND status = 'open'
-            leg_id = params[2]
+            # mark_resolved_leg: params = (outcome, payout, simulated, leg_id)
+            # Schema: SET ... WHERE id = ? AND status = 'open'
+            leg_id = params[3]
             for row in self._leg_rows:
                 if row["id"] == leg_id and row["status"] == "open":
                     row["status"] = "closed"
                     row["closed_at"] = "2026-07-07T18:00:00"
                     row["resolution_outcome"] = params[0]
                     row["payout_usdc"] = params[1]
+                    row["simulated"] = params[2]
                     break
             return _FakeCursor([])
         if "UPDATE POSITIONS" in sql_upper and "NOT EXISTS" in sql_upper:
@@ -245,6 +262,7 @@ def _patched_db(positions: list[Position]) -> Any:
                     "status": leg.status,
                     "opened_at": leg.opened_at,
                     "closed_at": leg.closed_at,
+                    "simulated": leg.simulated,
                 }
             )
 
@@ -879,3 +897,204 @@ class TestCheckPosition:
                 # _maybe_close_position, so the position stays open.
             finally:
                 await svc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Redeem flow (T-061 PR 5)
+# ---------------------------------------------------------------------------
+
+
+class TestRedeemFlow:
+    """``_redeem_leg`` calls the redeemer with retry + DRY_RUN gate."""
+
+    async def test_no_redeemer_skips_on_chain_call_but_marks_won(self) -> None:
+        """Without a redeemer, the leg is marked ``won`` in the DB but no
+        on-chain call is made (the operator is expected to wire a
+        redeemer for production). The leg's ``simulated`` column stays
+        ``False`` (no on-chain action occurred).
+        """
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        pos = _position(
+            position_id=50,
+            run_id="r50",
+            legs=[_leg(leg_id=10, direction="YES", condition_id="cond-A", shares=3.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(
+                ResolverConfig(enabled=True), gamma, redeemer=None
+            )
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                updated = await svc._reload_position(50)
+                assert updated is not None
+                # Leg marked won; simulated stays False (default).
+                assert updated.legs[0].resolution_outcome == "won"
+                assert updated.legs[0].payout_usdc == 3.0
+                assert updated.legs[0].simulated is False
+            finally:
+                await svc.stop()
+    async def test_redeem_on_resolution_false_skips_call(self) -> None:
+        """``config.redeem_on_resolution=False`` is a kill switch that
+        records the outcome but skips the on-chain call.
+        """
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        from weather_forecast.services.redeemer import MockRedeemer
+
+        mr = MockRedeemer()
+        pos = _position(
+            position_id=51,
+            run_id="r51",
+            legs=[_leg(leg_id=11, direction="YES", condition_id="cond-A", shares=2.0)],
+        )
+        cfg = ResolverConfig(enabled=True, redeem_on_resolution=False)
+        with _patched_db([pos]):
+            svc = PositionResolverService(cfg, gamma, redeemer=mr)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # The redeemer was NOT called.
+                assert mr.calls == []
+                # The leg is still marked won in the DB.
+                updated = await svc._reload_position(51)
+                assert updated is not None
+                assert updated.legs[0].resolution_outcome == "won"
+            finally:
+                await svc.stop()
+
+    async def test_successful_redeem_updates_simulated_flag(self) -> None:
+        """A successful redeem updates the leg's ``simulated`` flag from the result."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        from weather_forecast.services.redeemer import MockRedeemer
+
+        mr = MockRedeemer(simulated=True)
+        pos = _position(
+            position_id=52,
+            run_id="r52",
+            legs=[_leg(leg_id=12, direction="YES", condition_id="cond-A", shares=4.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma, redeemer=mr)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # Redeemer was called once with the right args.
+                assert mr.calls == [("tk", 4.0)]
+                updated = await svc._reload_position(52)
+                assert updated is not None
+                # The leg's simulated flag reflects the redeemer result.
+                assert updated.legs[0].simulated is True
+            finally:
+                await svc.stop()
+
+    async def test_redeem_retry_then_success(self) -> None:
+        """Transient failure → retry → success. Position resolves normally."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        from weather_forecast.services.redeemer import MockRedeemer, RedeemError
+
+        mr = MockRedeemer()
+        mr.queue_failure(RedeemError("transient rpc error"))
+        pos = _position(
+            position_id=53,
+            run_id="r53",
+            legs=[_leg(leg_id=13, direction="YES", condition_id="cond-A", shares=5.0)],
+        )
+        # Use very short retry delays so the test runs fast.
+        cfg = ResolverConfig(
+            enabled=True, redeem_retry_delays=[0.01, 0.01, 0.01]
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(cfg, gamma, redeemer=mr)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # Two redeem attempts: the first failed (queued), the
+                # second succeeded.
+                assert len(mr.calls) == 1
+                updated = await svc._reload_position(53)
+                assert updated is not None
+                # Leg still marked won + simulated=True.
+                assert updated.legs[0].resolution_outcome == "won"
+                assert updated.legs[0].simulated is True
+            finally:
+                await svc.stop()
+
+    async def test_redeem_all_retries_exhausted_emits_failure(self) -> None:
+        """Permanent failure → all retries exhausted → POSITION_REDEEM_FAILED."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
+        from weather_forecast.services.redeemer import MockRedeemer, RedeemError
+
+        mr = MockRedeemer()
+        mr.fail_forever(RedeemError("rpc permanently down"))
+        pos = _position(
+            position_id=54,
+            run_id="r54",
+            legs=[_leg(leg_id=14, direction="YES", condition_id="cond-A", shares=6.0)],
+        )
+        cfg = ResolverConfig(
+            enabled=True, redeem_retry_delays=[0.01, 0.01]
+        )
+        received: list[tuple[str, Any]] = []
+        with _patched_db([pos]):
+            svc = PositionResolverService(cfg, gamma, redeemer=mr)
+            svc._bus.on(
+                EventType.POSITION_REDEEM_FAILED,
+                lambda p: received.append((EventType.POSITION_REDEEM_FAILED, p)),
+            )
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # Redeemer was called len(delays) + 1 times. No calls
+                # were recorded because every call raised.
+                assert mr.calls == []
+                # POSITION_REDEEM_FAILED was emitted.
+                failed = [
+                    e for e in received if e[0] == EventType.POSITION_REDEEM_FAILED
+                ]
+                assert len(failed) == 1
+                payload = failed[0][1]
+                assert payload["leg_id"] == 14
+                # ``position_id`` in the payload is the leg's FK to the
+                # position row (which equals the position's id for any
+                # leg on that position).
+                assert payload["position_id"] == pos.legs[0].position_id
+                assert payload["token_id"] == "tk"
+                assert payload["shares"] == 6.0
+                assert payload["attempts"] == 3
+                assert "rpc permanently down" in (payload["last_error"] or "")
+            finally:
+                await svc.stop()
+
+    async def test_losing_leg_does_not_call_redeemer(self) -> None:
+        """A losing leg is recorded but never redeemed (no tokens to redeem)."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="NO")})
+        from weather_forecast.services.redeemer import MockRedeemer
+
+        mr = MockRedeemer()
+        pos = _position(
+            position_id=55,
+            run_id="r55",
+            legs=[_leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(enabled=True), gamma, redeemer=mr)
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                # The leg is YES on a NO-winning market → lost.
+                # No redeem call (nothing to redeem).
+                assert mr.calls == []
+                updated = await svc._reload_position(55)
+                assert updated is not None
+                assert updated.legs[0].resolution_outcome == "lost"
+                assert updated.legs[0].payout_usdc == 0.0
+                assert updated.legs[0].simulated is False
+            finally:
+                await svc.stop()
+

@@ -63,6 +63,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.position_resolver import PositionResolverService
     from weather_forecast.services.position_watcher import PositionWatcher
+    from weather_forecast.services.redeemer import MockRedeemer
     from weather_forecast.services.telegram_notifier import TelegramNotifier
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.services.trading_service import TradingService
@@ -91,7 +92,14 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     # (get_market) that does not interact with the list-endpoint
     # cache.
     gamma = GammaClient()
-    resolver = PositionResolverService(settings.position_resolver, gamma)
+    # T-061: the resolver needs a Redeemer. We use a MockRedeemer
+    # with simulated=settings.clob.dry_run so the bot's DRY_RUN
+    # flag controls whether recorded redeems are flagged as
+    # simulated or real. A future PR will replace the MockRedeemer
+    # with a real web3.py-based implementation; the Protocol
+    # contract stays the same.
+    redeemer = MockRedeemer(simulated=settings.clob.dry_run)
+    resolver = PositionResolverService(settings.position_resolver, gamma, redeemer)
     services.register(resolver)
     services.register(PositionWatcher(monitor, resolver))
     return services

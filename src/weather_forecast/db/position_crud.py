@@ -233,6 +233,7 @@ class PositionCrud:
                 else None
             ),
             payout_usdc=(float(leg["payout_usdc"]) if leg.get("payout_usdc") is not None else None),
+            simulated=bool(leg.get("simulated", 0)),
         )
         position_obj = Position.from_db_rows(position, [])
         return leg_obj, position_obj
@@ -389,6 +390,25 @@ class PositionCrud:
             (price, leg_id),
         )
 
+    async def update_leg_simulated(self, leg_id: int, simulated: bool) -> None:
+        """Update only the ``simulated`` column for an already-closed leg.
+
+        Used by the resolver's redeem pass: after :meth:`mark_resolved_leg`
+        closes a leg (and sets ``simulated=0`` by default), the redeem
+        call may succeed and we want to record whether the transfer was
+        real (``simulated=0``) or simulated (``simulated=1``). This
+        method does not check ``status`` (the leg is already closed by
+        the time it runs) and only touches the ``simulated`` column.
+
+        Args:
+            leg_id: The leg's row id.
+            simulated: The new simulated flag value.
+        """
+        await self._execute(
+            "UPDATE position_legs SET simulated = ? WHERE id = ?",
+            (int(simulated), leg_id),
+        )
+
     # ------------------------------------------------------------------
     # Resolution (T-061: PositionResolverService)
     # ------------------------------------------------------------------
@@ -398,14 +418,17 @@ class PositionCrud:
         leg_id: int,
         outcome: Literal["won", "lost", "invalid"],
         payout_usdc: float,
+        *,
+        simulated: bool = False,
     ) -> None:
         """Mark a single leg as resolved by a Polymarket market resolution.
 
-        Sets the leg's ``resolution_outcome`` and ``payout_usdc`` fields,
-        transitions its status to ``"closed"``, and stamps ``closed_at``.
-        The position aggregate is **not** touched here — the caller is
-        expected to follow up with :meth:`maybe_close` so the position
-        row updates in a single batch with the leg writes.
+        Sets the leg's ``resolution_outcome``, ``payout_usdc``, and
+        ``simulated`` fields, transitions its status to ``"closed"``,
+        and stamps ``closed_at``. The position aggregate is **not**
+        touched here — the caller is expected to follow up with
+        :meth:`maybe_close` so the position row updates in a single
+        batch with the leg writes.
 
         Idempotent (T-061): the ``AND status = 'open'`` clause makes
         the update a no-op for already-closed legs, so a re-run of
@@ -425,6 +448,12 @@ class PositionCrud:
                 ``"invalid"`` it is whatever the operator decides to
                 record (typically 0 unless a partial refund was
                 negotiated on-chain).
+            simulated: When ``True``, the leg's ``simulated`` column
+                is set to 1 to record that the on-chain ``redeem`` was
+                a DRY_RUN / mock-backend call (not a real USDC
+                transfer). The default is ``False`` (real). This is
+                the operator's signal to distinguish simulated vs
+                real USDC movements in the status screen.
         """
         await self._execute(
             """
@@ -432,10 +461,11 @@ class PositionCrud:
             SET status = 'closed',
                 closed_at = CURRENT_TIMESTAMP,
                 resolution_outcome = ?,
-                payout_usdc = ?
+                payout_usdc = ?,
+                simulated = ?
             WHERE id = ? AND status = 'open'
             """,
-            (outcome, payout_usdc, leg_id),
+            (outcome, payout_usdc, int(simulated), leg_id),
         )
 
     async def get_open_positions_by_condition(self, condition_id: str) -> list[Position]:

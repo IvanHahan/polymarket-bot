@@ -82,6 +82,7 @@ class PositionLeg(BaseModel):
     closed_at: str | None = None
     resolution_outcome: Literal["won", "lost", "invalid"] | None = None
     payout_usdc: float | None = None
+    simulated: bool = False
 
     model_config = {"frozen": True}
 
@@ -206,6 +207,7 @@ class Position(BaseModel):
                 payout_usdc=(
                     float(lr["payout_usdc"]) if lr.get("payout_usdc") is not None else None
                 ),
+                simulated=bool(lr.get("simulated", 0)),
             )
             for lr in leg_rows
         ]

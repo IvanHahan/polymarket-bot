@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS positions (
 --     :class:`weather_forecast.models.position.Position` model
 --     (``resolution_outcome`` and ``resolution_payout_usdc`` properties)
 --     — the position row itself carries no resolution columns.
+--   * ``simulated`` is set by the resolver on winning legs to record
+--     whether the on-chain ``redeem`` was simulated (``1``/true, e.g.
+--     ``DRY_RUN`` or mock backend) or actually submitted to the
+--     CTF/UMX contract (``0``/false). The default is 0 (real). The
+--     operator's status screen reads this to distinguish simulated
+--     from real USDC transfers — critical for staged rollout.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS position_legs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,6 +120,8 @@ CREATE TABLE IF NOT EXISTS position_legs (
     resolution_outcome TEXT
         CHECK (resolution_outcome IN ('won', 'lost', 'invalid') OR resolution_outcome IS NULL),
     payout_usdc REAL,
+    simulated INTEGER NOT NULL DEFAULT 0
+        CHECK (simulated IN (0, 1)),
     FOREIGN KEY (position_id) REFERENCES positions(id) ON DELETE CASCADE
 );
 
