@@ -14,6 +14,7 @@ from weather_forecast.fetcher.noaa import NoaaClientConfig
 from weather_forecast.fetcher.open_meteo import OpenMeteoClientConfig
 from weather_forecast.services.operator_bot_config import OperatorBotConfig
 from weather_forecast.services.position_monitor import PriceMonitorConfig
+from weather_forecast.services.position_resolver import ResolverConfig
 from weather_forecast.services.trading_service import TradingServiceConfig
 from weather_forecast.trader.clob import ClobClientConfig
 
@@ -137,6 +138,7 @@ class Settings(BaseSettings):
     operator_bot: OperatorBotConfig = Field(default_factory=OperatorBotConfig)
     trading: TradingServiceConfig = Field(default_factory=TradingServiceConfig)
     position_monitor: PriceMonitorConfig = Field(default_factory=PriceMonitorConfig)
+    position_resolver: ResolverConfig = Field(default_factory=ResolverConfig)
 
     @classmethod
     def settings_customise_sources(

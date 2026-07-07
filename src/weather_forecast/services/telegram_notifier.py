@@ -59,11 +59,36 @@ class TelegramNotifier(Service):
     # ------------------------------------------------------------------
 
     async def _run(self) -> None:
-        """Subscribe to position events and block until cancelled."""
+        """Subscribe to position events and block until cancelled.
+
+        Listens for:
+            - ``POSITION_OPENED`` and ``POSITION_CLOSED`` (pre-existing)
+            - ``POSITION_RESOLVED`` (T-061): the position was finalized
+              by the resolver via on-chain redemption or loss recording
+            - ``POSITION_RESOLUTION_UNKNOWN`` (T-061): the market closed
+              but the resolver could not determine the outcome (UMA
+              dispute / oracle voided) — operator review required
+            - ``POSITION_REDEEM_FAILED`` (T-061): a winning leg was
+              identified but the on-chain redeem failed after all
+              retries — operator intervention required
+        """
         self._bus.set_loop()
         self._listeners = [
             self._bus.add_listener("Telegram Notifier", EventType.POSITION_OPENED, self._on_opened),
             self._bus.add_listener("Telegram Notifier", EventType.POSITION_CLOSED, self._on_closed),
+            self._bus.add_listener(
+                "Telegram Notifier", EventType.POSITION_RESOLVED, self._on_resolved
+            ),
+            self._bus.add_listener(
+                "Telegram Notifier",
+                EventType.POSITION_RESOLUTION_UNKNOWN,
+                self._on_resolution_unknown,
+            ),
+            self._bus.add_listener(
+                "Telegram Notifier",
+                EventType.POSITION_REDEEM_FAILED,
+                self._on_redeem_failed,
+            ),
         ]
 
         self._mark_running()
@@ -122,6 +147,79 @@ class TelegramNotifier(Service):
             logger.exception("TelegramNotifier: failed to notify close #{}", position_id)
         finally:
             await conn.close()
+
+    # ------------------------------------------------------------------
+    # T-061 resolution event handlers
+    # ------------------------------------------------------------------
+
+    async def _on_resolved(self, payload: Any) -> None:
+        """Send a POSITION_RESOLVED notification.
+
+        The payload is the dict form of
+        :class:`~weather_forecast.models.resolution.PositionResolutionEvent`
+        (emitted by the resolver with ``event.model_dump()``). It
+        carries the aggregated ``outcome`` (``won`` / ``lost`` /
+        ``mixed`` / ``invalid``) and ``payout_usdc`` (USDC sum of
+        leg payouts) so the notification can render a single line
+        per position without a DB round-trip.
+        """
+        if not isinstance(payload, dict):
+            logger.warning("TelegramNotifier: invalid resolved payload {!r}", payload)
+            return
+        try:
+            text = _format_resolved(payload)
+        except Exception:  # noqa: BLE001
+            logger.exception("TelegramNotifier: failed to format resolved payload")
+            return
+        try:
+            await self._bot.send_message(text)
+        except Exception:  # noqa: BLE001
+            logger.exception("TelegramNotifier: failed to send resolved notification")
+
+    async def _on_resolution_unknown(self, payload: Any) -> None:
+        """Send a POSITION_RESOLUTION_UNKNOWN notification.
+
+        Emitted when a market resolves but the resolver could not
+        determine the winning outcome (UMA dispute, oracle voided,
+        missing ``winning_outcome`` from Gamma). The position is
+        left ``open`` for operator review; the notification makes
+        the situation loud so the operator opens the bot and
+        decides.
+        """
+        if not isinstance(payload, dict):
+            logger.warning("TelegramNotifier: invalid resolution_unknown payload {!r}", payload)
+            return
+        try:
+            text = _format_resolution_unknown(payload)
+        except Exception:  # noqa: BLE001
+            logger.exception("TelegramNotifier: failed to format resolution_unknown payload")
+            return
+        try:
+            await self._bot.send_message(text)
+        except Exception:  # noqa: BLE001
+            logger.exception("TelegramNotifier: failed to send resolution_unknown")
+
+    async def _on_redeem_failed(self, payload: Any) -> None:
+        """Send a POSITION_REDEEM_FAILED notification.
+
+        Emitted when a winning leg was identified but the on-chain
+        redeem failed after all retries. The position is marked
+        ``won`` in the DB but the actual USDC transfer is pending.
+        The notification is the operator's signal to intervene
+        (retry manually, check wallet, etc.).
+        """
+        if not isinstance(payload, dict):
+            logger.warning("TelegramNotifier: invalid redeem_failed payload {!r}", payload)
+            return
+        try:
+            text = _format_redeem_failed(payload)
+        except Exception:  # noqa: BLE001
+            logger.exception("TelegramNotifier: failed to format redeem_failed payload")
+            return
+        try:
+            await self._bot.send_message(text)
+        except Exception:  # noqa: BLE001
+            logger.exception("TelegramNotifier: failed to send redeem_failed")
 
 
 # ------------------------------------------------------------------
@@ -182,6 +280,94 @@ def _fmt_money(value: float) -> str:
     if value < 0:
         return f"-${abs(value):.2f}"
     return "$0.00"
+
+
+# ---------------------------------------------------------------------------
+# T-061 resolution formatters
+# ---------------------------------------------------------------------------
+
+
+def _format_resolved(payload: dict[str, Any]) -> str:
+    """Render a POSITION_RESOLVED notification.
+
+    Carries the position's aggregated outcome (``won`` / ``lost`` /
+    ``mixed`` / ``invalid``) and the realized USDC payout. The
+    leading emoji reflects the outcome: 🎉 for won, 📉 for lost,
+    ⚖️ for mixed, ⚠️ for invalid.
+    """
+    position_id = payload.get("position_id", "?")
+    outcome = str(payload.get("outcome", ""))
+    payout = float(payload.get("payout_usdc", 0.0) or 0.0)
+    condition_id = str(payload.get("condition_id", ""))
+    run_id = str(payload.get("run_id", ""))
+
+    emoji_map = {"won": "🎉", "lost": "📉", "mixed": "⚖️", "invalid": "⚠️"}
+    emoji = emoji_map.get(outcome, "•")
+
+    lines = [f"{emoji} *Resolved \\#{position_id}*: `{escape_md2(outcome)}`"]
+    lines.append(f"Market: `{escape_md2(condition_id[:8])}`")
+    if payout > 0:
+        lines.append(f"Payout: `{_fmt_money(payout)}`")
+    elif payout == 0 and outcome == "lost":
+        lines.append("Payout: `$0.00`")
+    if run_id:
+        lines.append(f"Run: `{escape_md2(run_id[:12])}`")
+    return "\n".join(lines)
+
+
+def _format_resolution_unknown(payload: dict[str, Any]) -> str:
+    """Render a POSITION_RESOLUTION_UNKNOWN notification.
+
+    The market closed but no winning outcome was determined. The
+    operator should open the bot and decide whether to close the
+    position manually (CLOB SELL if a price is still quoted) or
+    hold for re-resolution.
+    """
+    position_id = payload.get("position_id", "?")
+    condition_id = str(payload.get("condition_id", ""))
+    market_resolution = payload.get("market_resolution")
+    invalid_reason = ""
+    if isinstance(market_resolution, dict):
+        invalid = market_resolution.get("invalid", False)
+        winning = market_resolution.get("winning_outcome")
+        if invalid:
+            invalid_reason = " (marked invalid by oracle)"
+        elif winning is None:
+            invalid_reason = " (no determinable winner)"
+
+    return (
+        f"⚠️ *Resolution unknown \\#{position_id}*{escape_md2(invalid_reason)}\n"
+        f"Market: `{escape_md2(condition_id[:8])}` closed but no winner.\n"
+        f"Position left *open* — review in the bot."
+    )
+
+
+def _format_redeem_failed(payload: dict[str, Any]) -> str:
+    """Render a POSITION_REDEEM_FAILED notification.
+
+    A winning leg was identified but the on-chain redeem failed
+    after all retries. The position is marked ``won`` in the DB
+    but the USDC transfer is pending. The operator should retry
+    manually (or check wallet / RPC health).
+    """
+    leg_id = payload.get("leg_id", "?")
+    position_id = payload.get("position_id", "?")
+    token_id = str(payload.get("token_id", ""))
+    shares = payload.get("shares", 0.0)
+    attempts = payload.get("attempts", "?")
+    last_error = payload.get("last_error", "")
+
+    lines = [
+        "❌ *Redeem failed*",
+        f"Leg: `#{leg_id}` (position `#{position_id}`)",
+        f"Token: `{escape_md2(token_id[:12])}` \\| Shares: `{shares}`",
+        f"Attempts: `{attempts}`",
+    ]
+    if last_error:
+        lines.append(f"Last error: `{escape_md2(str(last_error)[:120])}`")
+    lines.append("Position is marked `won` in DB but the USDC transfer is pending.")
+    lines.append("Retry manually or check wallet \\/ RPC health.")
+    return "\n".join(lines)
 
 
 __all__ = ["TelegramNotifier"]

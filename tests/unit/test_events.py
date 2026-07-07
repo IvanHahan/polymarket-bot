@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
+import pytest
+
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.events import EventBus, Listener
+from weather_forecast.events import EventBus, EventType, Listener
 
 
 def _noop(_payload: Any) -> None:
@@ -358,8 +360,10 @@ class TestListeners:
 
     def test_get_listeners_returns_flat_list(self) -> None:
         bus = EventBus()
+
         def a(_p: Any) -> None: ...
         def b(_p: Any) -> None: ...
+
         l1 = bus.add_listener("Svc1", "evt_a", a)
         l2 = bus.add_listener("Svc2", "evt_b", b)
         result = bus.get_listeners()
@@ -389,8 +393,10 @@ class TestListeners:
 
     def test_multiple_listeners_same_service_different_events(self) -> None:
         bus = EventBus()
+
         def h1(_p: Any) -> None: ...
         def h2(_p: Any) -> None: ...
+
         l1 = bus.add_listener("Svc", "evt_a", h1)
         l2 = bus.add_listener("Svc", "evt_b", h2)
         assert len(bus.get_listeners()) == 2
@@ -400,8 +406,10 @@ class TestListeners:
 
     def test_two_listeners_same_event_same_service(self) -> None:
         bus = EventBus()
+
         def h1(_p: Any) -> None: ...
         def h2(_p: Any) -> None: ...
+
         bus.add_listener("Svc", "evt", h1)
         bus.add_listener("Svc", "evt", h2)
         assert len(bus.get_listeners()) == 2
@@ -429,3 +437,56 @@ class TestListeners:
         listener = bus.add_listener("Svc", "evt_a", _noop)
         bus.emit("evt_b", None)
         assert listener.last_received_at is None
+
+
+# ---------------------------------------------------------------------------
+# EventType (T-061 PR 2: resolution event types)
+# ---------------------------------------------------------------------------
+
+
+class TestEventType:
+    """EventType is a StrEnum whose values are plain strings for the bus."""
+
+    def test_existing_types_still_present(self) -> None:
+        """Pre-existing event types are preserved across the T-061 changes."""
+        assert EventType.POSITION_OPEN_REQUEST == "position_open_request"
+        assert EventType.POSITION_CLOSE == "position_close"
+        assert EventType.POSITION_OPENED == "position_opened"
+        assert EventType.POSITION_CLOSED == "position_closed"
+
+    def test_resolution_types_added(self) -> None:
+        assert EventType.POSITION_RESOLVED == "position_resolved"
+        assert EventType.POSITION_RESOLUTION_UNKNOWN == "position_resolution_unknown"
+        assert EventType.POSITION_REDEEM_FAILED == "position_redeem_failed"
+
+    def test_event_types_are_strings(self) -> None:
+        """StrEnum members must work as plain strings for the bus API."""
+        for et in EventType:
+            assert isinstance(et, str)
+            assert isinstance(et.value, str)
+
+    @pytest.mark.parametrize(
+        "event_type",
+        [
+            EventType.POSITION_RESOLVED,
+            EventType.POSITION_RESOLUTION_UNKNOWN,
+            EventType.POSITION_REDEEM_FAILED,
+        ],
+    )
+    def test_resolution_event_type_round_trip_through_bus(self, event_type: str) -> None:
+        """A handler subscribed with the EventType member receives the emit."""
+        bus = EventBus()
+        received: list[Any] = []
+        bus.on(event_type, lambda p: received.append(p))
+        bus.emit(event_type, {"position_id": 1})
+        assert received == [{"position_id": 1}]
+
+    def test_resolution_event_types_isolated(self) -> None:
+        """Subscribing to POSITION_RESOLVED does not receive POSITION_CLOSED."""
+        bus = EventBus()
+        received: list[Any] = []
+        bus.on(EventType.POSITION_RESOLVED, lambda p: received.append(p))
+        bus.emit(EventType.POSITION_CLOSED, {"position_id": 1})
+        assert received == []
+        bus.emit(EventType.POSITION_RESOLVED, {"position_id": 2})
+        assert received == [{"position_id": 2}]

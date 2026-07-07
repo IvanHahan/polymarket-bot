@@ -80,6 +80,9 @@ class PositionLeg(BaseModel):
     status: PositionStatus = "open"
     opened_at: str
     closed_at: str | None = None
+    resolution_outcome: Literal["won", "lost", "invalid"] | None = None
+    payout_usdc: float | None = None
+    simulated: bool = False
 
     model_config = {"frozen": True}
 
@@ -196,6 +199,15 @@ class Position(BaseModel):
                 status=lr.get("status", "open"),
                 opened_at=str(lr["opened_at"]),
                 closed_at=(str(lr["closed_at"]) if lr.get("closed_at") is not None else None),
+                resolution_outcome=(
+                    lr.get("resolution_outcome")
+                    if lr.get("resolution_outcome") in ("won", "lost", "invalid")
+                    else None
+                ),
+                payout_usdc=(
+                    float(lr["payout_usdc"]) if lr.get("payout_usdc") is not None else None
+                ),
+                simulated=bool(lr.get("simulated", 0)),
             )
             for lr in leg_rows
         ]
@@ -253,6 +265,61 @@ class Position(BaseModel):
         if gross is None:
             return None
         return gross - self.total_fees_paid
+
+    @property
+    def resolution_outcome(self) -> Literal["won", "lost", "mixed", "invalid"] | None:
+        """The position's aggregate resolution outcome, derived from its legs.
+
+        Only legs that carry a non-null ``resolution_outcome`` contribute
+        (those written by the position resolver on Polymarket market
+        resolution). Legs closed via the CLOB SELL path (take-profit,
+        stop-loss, manual operator close) are not "resolved" in this
+        sense and are ignored for this aggregation.
+
+        Returns:
+            ``None`` if no leg has been resolved yet (the position has
+            no exposure to any market that Polymarket has settled).
+
+            ``"invalid"`` if any resolved leg is ``"invalid"`` — the
+            most severe state; the operator should review.
+
+            ``"won"`` if every resolved leg is ``"won"``.
+
+            ``"lost"`` if every resolved leg is ``"lost"``.
+
+            ``"mixed"`` if the resolved legs have at least one ``"won"``
+            and at least one ``"lost"`` (only possible for a multi-leg
+            position whose legs are on different markets with
+            contradicting outcomes, or where some legs were
+            CLOB-SELL-closed and others got resolved as opposite sides).
+        """
+        outcomes: set[Literal["won", "lost", "invalid"]] = {
+            leg.resolution_outcome for leg in self.legs if leg.resolution_outcome is not None
+        }
+        if not outcomes:
+            return None
+        if "invalid" in outcomes:
+            return "invalid"
+        if outcomes == {"won"}:
+            return "won"
+        if outcomes == {"lost"}:
+            return "lost"
+        return "mixed"
+
+    @property
+    def resolution_payout_usdc(self) -> float:
+        """The position's aggregate resolution payout in USDC.
+
+        Sum of ``payout_usdc`` across every leg that carries a
+        ``resolution_outcome`` (i.e., every leg that was finalized by
+        the position resolver, not by the CLOB SELL path). Returns
+        ``0.0`` if no leg has been resolved.
+        """
+        return sum(
+            leg.payout_usdc
+            for leg in self.legs
+            if leg.resolution_outcome is not None and leg.payout_usdc is not None
+        )
 
     def is_leg_profitable(self, leg: PositionLeg, threshold: float) -> bool:
         """True if a leg is meaningfully in profit per the threshold.

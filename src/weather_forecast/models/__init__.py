@@ -6,6 +6,13 @@ from weather_forecast.models.position import (
     PositionLeg,
     PositionStatus,
 )
+from weather_forecast.models.resolution import (
+    MarketDirection,
+    MarketResolution,
+    PositionResolutionEvent,
+    PositionResolutionOutcome,
+    ResolutionOutcome,
+)
 from weather_forecast.models.trade import OrderResult, TradeSignal
 
 __all__ = [
@@ -13,12 +20,17 @@ __all__ = [
     "Forecast",
     "LegDirection",
     "Market",
+    "MarketDirection",
     "MarketList",
+    "MarketResolution",
     "OrderResult",
     "ParsedQuestion",
     "Position",
     "PositionLeg",
+    "PositionResolutionEvent",
+    "PositionResolutionOutcome",
     "PositionStatus",
+    "ResolutionOutcome",
     "StationData",
     "TradeSignal",
     "parse_question",

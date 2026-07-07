@@ -40,20 +40,30 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     - The ``PositionMonitorService`` — always-on WebSocket price monitor.
       ``_run`` refreshes the watch list from the DB on startup and blocks;
       the WS runs as a sub-task only while there are positions to watch.
-    - The ``PositionWatcher`` — always-on event-bus subscriber that calls
-      ``PositionMonitorService.refresh()`` on ``position_opened`` /
-      ``position_closed`` events. Registered after the monitor so the
-      monitor has refreshed before events start flowing.
+    - The ``PositionResolverService`` (T-061) — periodic poll + (PR 4)
+      WebSocket trigger for Polymarket market resolution. Disabled
+      by default (``settings.position_resolver.enabled``); when
+      enabled, it stays in ``STOPPED`` until the first open position
+      triggers a refresh via the watcher.
+    - The ``PositionWatcher`` — always-on event-bus subscriber that
+      calls ``PositionMonitorService.refresh()`` and
+      ``PositionResolverService.refresh()`` on every
+      ``position_opened`` / ``position_closed`` event. Registered
+      after the monitor and resolver so they have refreshed before
+      events start flowing.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
     starts first, last registered stops first. The scheduler is
     registered first so it starts before dependent services. The
-    watcher is registered after the monitor so the monitor's WS sub-task
-    stops first on shutdown.
+    watcher is registered after the monitor and resolver so their
+    sub-tasks stop first on shutdown.
     """
+    from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.operator_bot.bot import OperatorBot
     from weather_forecast.services.position_monitor import PositionMonitorService
+    from weather_forecast.services.position_resolver import PositionResolverService
     from weather_forecast.services.position_watcher import PositionWatcher
+    from weather_forecast.services.redeemer import MockRedeemer, Redeemer, Web3Redeemer
     from weather_forecast.services.telegram_notifier import TelegramNotifier
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.services.trading_service import TradingService
@@ -75,7 +85,38 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     services.register(TelegramNotifier(operator_bot))
     monitor = PositionMonitorService(settings.position_monitor)
     services.register(monitor)
-    services.register(PositionWatcher(monitor))
+    # Single GammaClient shared with the resolver (T-061) and any
+    # other consumer (the trading pipeline uses the same
+    # fetch_weather_markets call). The client owns its own in-memory
+    # market cache; the resolver uses a different endpoint
+    # (get_market) that does not interact with the list-endpoint
+    # cache.
+    gamma = GammaClient()
+    # T-061: the resolver needs a Redeemer. Backend selection:
+    #   - DRY_RUN: MockRedeemer (simulated=True) — no on-chain call
+    #   - Live + private key set: Web3Redeemer (real CTF redeem)
+    #   - Live + no private key: MockRedeemer with simulated=False
+    #     so the leg is recorded as real in the DB (a no-op
+    #     redeem is fine for development; the operator must wire
+    #     the wallet key before live trading).
+    redeemer: Redeemer
+    if settings.clob.dry_run:
+        redeemer = MockRedeemer(simulated=True)
+    elif settings.clob.polymarket_private_key:
+        redeemer = Web3Redeemer(
+            rpc_url=settings.clob.polygon_rpc_url,
+            private_key=settings.clob.polymarket_private_key,
+        )
+    else:
+        logger.warning(
+            "Live mode (DRY_RUN=false) but polymarket_private_key is missing; "
+            "falling back to MockRedeemer(simulated=False). On-chain redeems "
+            "are NOT executed until the operator sets POLYMARKET_PRIVATE_KEY."
+        )
+        redeemer = MockRedeemer(simulated=False)
+    resolver = PositionResolverService(settings.position_resolver, gamma, redeemer)
+    services.register(resolver)
+    services.register(PositionWatcher(monitor, resolver))
     return services
 
 

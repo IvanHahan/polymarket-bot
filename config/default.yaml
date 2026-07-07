@@ -66,6 +66,18 @@ position_monitor:
   price_target_delta: 0.20
   stop_loss_delta: 0.20
 
+# Position resolver (T-061) — detect Polymarket market resolution and
+# redeem winning tokens. Disabled by default; opt in by setting
+# POSITION_RESOLVER__ENABLED=true (or `enabled: true` in this block).
+# PR 3 is the skeleton only — it loads the watch list, polls every
+# `poll_interval_seconds`, and logs a summary. The WS trigger,
+# decision logic, DB writes, and on-chain redeem land in PR 4–5.
+position_resolver:
+  enabled: false
+  poll_interval_seconds: 900   # 15 min safety-net Gamma poll
+  redeem_on_resolution: true   # kill switch for the on-chain redeem call
+  redeem_retry_delays: [1.0, 4.0, 16.0]
+
 # Open-Meteo client (forecast + archive). Owns an in-memory
 # ForecastCache (6h TTL matches the Open-Meteo refresh cadence). The
 # cache is process-local — see fetcher/open_meteo.py for details.

@@ -100,6 +100,7 @@ _BACKOFF_MULTIPLIER = 2.0
 
 # Subscription message template
 _SUBSCRIBE_TEMPLATE = {"type": "subscribe", "channel": "live_activity", "market": ""}
+_UNSUBSCRIBE_TEMPLATE = {"type": "unsubscribe", "channel": "live_activity", "market": ""}
 
 
 # ---------------------------------------------------------------------------
@@ -341,8 +342,16 @@ class PositionMonitorService(Service):
     async def _load_and_rebuild(self) -> None:
         """Load open positions from the DB and rebuild the watch list.
 
-        Subscribes newly-added conditions on an active WS connection.
-        On DB error the existing watch list is kept unchanged.
+        Subscribes newly-added conditions on an active WS connection and
+        unsubscribes from conditions that are no longer referenced by
+        any open position. Subscription state is refcounted by
+        ``condition_id`` — a condition shared by multiple positions
+        is only unsubscribed when the last position referencing it is
+        removed (T-061 leak fix: without the unsubscribe, a position
+        closing on a non-final market would leave a stale subscription
+        on the live WS that consumes server resources until the next
+        reconnect). On DB error the existing watch list is kept
+        unchanged.
         """
         try:
             conn = await async_connection.get_async_connection()
@@ -355,13 +364,36 @@ class PositionMonitorService(Service):
             logger.exception("PositionMonitor: failed to load positions; keeping current watch list")
             return
 
+        # Build refcount maps for the old and new watch lists so we can
+        # detect conditions that just dropped to zero subscribers. A
+        # condition shared by two positions must not be unsubscribed
+        # when only one of them closes.
+        old_refcounts: dict[str, int] = {}
+        for pos in self._positions.values():
+            for leg in pos.legs:
+                if leg.status == "open":
+                    old_refcounts[leg.condition_id] = (
+                        old_refcounts.get(leg.condition_id, 0) + 1
+                    )
+
         new_positions: dict[int, Position] = {}
+        new_refcounts: dict[str, int] = {}
         for pos in positions:
+            for leg in pos.legs:
+                if leg.status == "open":
+                    new_refcounts[leg.condition_id] = (
+                        new_refcounts.get(leg.condition_id, 0) + 1
+                    )
             if pos.id not in self._positions and self._ws is not None:
                 for leg in pos.legs:
                     if leg.status == "open":
                         await self._subscribe_condition(leg.condition_id)
             new_positions[pos.id] = pos
+
+        if self._ws is not None:
+            for cid, old_count in old_refcounts.items():
+                if old_count > 0 and new_refcounts.get(cid, 0) == 0:
+                    await self._unsubscribe_condition(cid)
 
         self._positions = new_positions
         logger.debug("PositionMonitor: watch list rebuilt ({} position(s))", len(self._positions))
@@ -400,6 +432,26 @@ class PositionMonitorService(Service):
             except Exception:
                 logger.debug(
                     "PositionMonitor: failed to subscribe {} on active WS (will pick up on reconnect)",
+                    condition_id[:8],
+                )
+
+    async def _unsubscribe_condition(self, condition_id: str) -> None:
+        """Send an unsubscribe message on the current WS connection, if any.
+
+        The mirror of :meth:`_subscribe_condition`. Called when a
+        condition's refcount drops to zero (no remaining open position
+        references it) during :meth:`_load_and_rebuild`. The send is
+        best-effort: a failed unsubscribe is logged at DEBUG and the
+        next WS reconnect drops the stale subscription automatically
+        (the loop re-subscribes from the current watch list).
+        """
+        ws = self._ws
+        if ws is not None:
+            try:
+                await ws.send(json.dumps({**_UNSUBSCRIBE_TEMPLATE, "market": condition_id}))
+            except Exception:
+                logger.debug(
+                    "PositionMonitor: failed to unsubscribe {} on active WS (will pick up on reconnect)",
                     condition_id[:8],
                 )
 

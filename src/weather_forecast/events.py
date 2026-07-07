@@ -82,6 +82,24 @@ class EventType(enum.StrEnum):
     POSITION_CLOSE = "position_close"
     POSITION_OPENED = "position_opened"
     POSITION_CLOSED = "position_closed"
+    # Resolution events (T-061: PositionResolverService). Emitted when a
+    # Polymarket market resolves and the resolver finalises the open
+    # positions tied to it via token redemption (won) or loss recording
+    # (lost). The payload is a PositionResolutionEvent; the position
+    # is also re-emitted under POSITION_CLOSED so the existing
+    # PositionWatcher chain drops the price-monitor's WS subscription.
+    POSITION_RESOLVED = "position_resolved"
+    # Emitted when a market resolved but the resolver cannot act on it
+    # (market was voided / disputed by the UMA oracle, or
+    # ``winning_outcome`` is missing from the Gamma response). The
+    # operator is alerted and the position is left in the ``open``
+    # state for manual review.
+    POSITION_RESOLUTION_UNKNOWN = "position_resolution_unknown"
+    # Emitted when a winning leg was identified but the on-chain
+    # ``clob.redeem`` call failed after all retries. The position is
+    # marked as resolved in the DB but the actual USDC transfer is
+    # pending; a follow-up retry job or operator action is required.
+    POSITION_REDEEM_FAILED = "position_redeem_failed"
 
 
 # ---------------------------------------------------------------------------

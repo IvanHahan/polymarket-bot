@@ -344,6 +344,62 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 
 ## Active Tasks
 
+## T-061 — [feature] PositionResolverService — schema + CRUD (PR 1 of 6)
+- Owner: AI Assistant
+- Status: 🔵 In progress | Dates: started 2026-07-07
+- Scope: scope.md § In Scope (position management, market resolution)
+- Design: design.md §3.2 (Services — new resolver service); ADR-0007 (pending)
+- Goal: build a `PositionResolverService` that detects Polymarket market
+  resolution (WS-first, periodic Gamma poll as safety net), redeems
+  winning tokens via CLOB, records outcomes, and notifies the operator.
+  This is the **first of six small PRs** for the feature; this PR
+  contains only the schema + CRUD foundation with zero behavior change.
+- Acceptance criteria (PR 1):
+  - ✅ `position_legs` table gains two additive columns:
+    `resolution_outcome TEXT` (CHECK in `("won", "lost", "invalid")` or NULL)
+    and `payout_usdc REAL` (nullable). No columns added to `positions` —
+    the position-level outcome is **derived** from its legs (per
+    operator decision: "on position it must be derived from legs")
+  - ✅ `PositionLeg` Pydantic model gains matching `resolution_outcome`
+    and `payout_usdc` fields
+  - ✅ `Position` gains two `@property` aggregations reading from legs:
+    `resolution_outcome` → `Literal["won", "lost", "mixed", "invalid", None]`
+    (invalid dominates; otherwise reduced from the set of leg outcomes);
+    `resolution_payout_usdc` → `float` (sum of `payout_usdc` across
+    resolved legs)
+  - ✅ `PositionCrud.mark_resolved_leg(leg_id, outcome, payout_usdc)`
+    updates one leg (status → "closed", stamps `closed_at`, writes
+    outcome + payout). Does **not** touch the position aggregate —
+    the caller follows up with `maybe_close` to finalize the row in
+    one transaction
+  - ✅ `PositionCrud.get_open_positions_by_condition(condition_id)`
+    returns every open position that has at least one open leg on
+    the given `condition_id` (multi-position, multi-leg safe)
+  - ✅ 26 new unit tests (14 in `test_queries_async.py` for CRUD,
+    12 in `tests/unit/models/test_position.py` for the @property
+    aggregation). All 864 unit tests pass (was 838 baseline; +26 new)
+  - ✅ Pre-existing F821 in `models/position.py` (missing `Any` import)
+    is unchanged — part of the project's pre-existing mypy/ruff debt
+    flagged in the prior handoff (R6); out of scope here
+  - ✅ Schema evolution: no automatic migration (SQLite's `ALTER TABLE
+    ADD COLUMN` lacks `IF NOT EXISTS`; project's established pattern
+    for additive changes is `docker compose down -v` per T-036 /
+    T-060a). Documented in the schema comment block
+- Evidence: Branch `feature/position-resolver` (off `main` @ `cce68bc`);
+  files: `db/schema.sql` (+38), `db/position_crud.py` (+89/-8),
+  `models/position.py` (+57), `tests/unit/db/test_queries_async.py`
+  (+128), `tests/unit/models/test_position.py` (new, 188 lines)
+- Dependencies: None
+- Notes: PR 1 deliberately ships no service code, no event bus changes,
+  no schema migration, no operator UI — the entire feature is gated
+  behind 6 small PRs to keep each independently reviewable. The next
+  PRs are: (PR 2) event types + Pydantic models; (PR 3)
+  `PositionResolverService` skeleton (logs only) **+** symmetric
+  unsubscribe fix in `position_monitor._load_and_rebuild`; (PR 4)
+  decision logic + DB writes + event emission (no `redeem()` yet);
+  (PR 5) `clob.redeem()` integration with retry + DRY_RUN gate; (PR 6)
+  Telegram notifier + ADR-0007 + `docs/design.md` update.
+
 ## T-003 — [infra] Project scaffolding and tooling setup
 - Owner: AI Assistant
 - Status: ✅ 100% | Dates: started 2026-05-24, completed 2026-05-24
