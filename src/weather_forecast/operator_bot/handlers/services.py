@@ -20,6 +20,7 @@ the operator.
 from __future__ import annotations
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup
 from loguru import logger
 
@@ -51,10 +52,15 @@ async def _safe_edit(callback: CallbackQuery, text: str, keyboard: InlineKeyboar
 
     ``edit_text`` can raise if the message is older than 48h, is an
     inaccessible message, or the new text is identical to the old one.
-    In all those cases we send a fresh message instead.
+    In the "not modified" case we silently pass; in other failures
+    we send a fresh message instead.
     """
     try:
         await callback.message.edit_text(text, reply_markup=keyboard)  # type: ignore[union-attr]
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message:
+            logger.warning("edit_text failed; sending fresh message")
+            await callback.message.answer(text, reply_markup=keyboard)  # type: ignore[union-attr]
     except Exception:  # noqa: BLE001
         logger.warning("edit_text failed; sending fresh message")
         await callback.message.answer(text, reply_markup=keyboard)  # type: ignore[union-attr]

@@ -8,6 +8,7 @@ variant sends a new message.
 from __future__ import annotations
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from loguru import logger
@@ -64,17 +65,16 @@ async def on_list_positions(callback: CallbackQuery, service: OperatorService) -
         await callback.answer("Operation failed: internal error", show_alert=True)
         return
     try:
-        # ``edit_text`` is only on ``Message``; ``callback.message`` may
-        # be an InaccessibleMessage (older than 48h) or a regular
-        # Message. The try/except handles both: if the message is
-        # inaccessible, edit_text raises and we fall back to a fresh
-        # message.
         await callback.message.edit_text(  # type: ignore[union-attr]
             text, reply_markup=keyboard
         )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in exc.message:
+            pass
+        else:
+            logger.warning("edit_text failed; sending fresh message")
+            await callback.message.answer(text, reply_markup=keyboard)
     except Exception:  # noqa: BLE001
-        # ``edit_text`` can raise if the message is too old or the
-        # text hasn't changed; fall back to a fresh message.
         logger.warning("edit_text failed; sending fresh message")
         await callback.message.answer(text, reply_markup=keyboard)
     await callback.answer()
