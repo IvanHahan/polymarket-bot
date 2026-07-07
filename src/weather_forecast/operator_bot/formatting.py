@@ -88,7 +88,7 @@ def format_positions(positions: list[Position]) -> str:
             )
             condition = f"condition `{leg.condition_id[:8]}`"
             lines.append(
-                f"{idx}\\. {side_marker} *#{escape_md2(str(p.id))}* "
+                f"{idx}\\. {side_marker} *\\#{escape_md2(str(p.id))}* "
                 f"\\({escape_md2(leg.direction)}\\) "
                 f"\\| entry `{leg.entry_price:.4f}` {current} "
                 f"\\| cost `{leg.cost_usdc:g}`"
@@ -106,10 +106,10 @@ def format_close_result(result: CloseResult) -> str:
     """
     if result.success:
         price = f" @ `{result.exit_price:.4f}`" if result.exit_price is not None else ""
-        return f"✅ *#{result.position_id}* closed \\| status `{escape_md2(result.status)}`{price}"
+        return f"✅ *\\#{result.position_id}* closed \\| status `{escape_md2(result.status)}`{price}"
     err = result.error_message or "unknown error"
     return (
-        f"❌ *#{result.position_id}* failed \\| "
+        f"❌ *\\#{result.position_id}* failed \\| "
         f"status `{escape_md2(result.status)}` \\| {escape_md2(err)}"
     )
 
