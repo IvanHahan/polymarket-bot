@@ -258,12 +258,18 @@ def _should_stop_loss(position: Position) -> PositionLeg | None:
 class PositionMonitorService(Service):
     """WebSocket-based price monitor for open positions.
 
-    Always-on (registered with the
-    :class:`~weather_forecast.services.registry.ServiceRegistry`):
-    :meth:`start` refreshes the watch list from the DB and marks
-    ``RUNNING``; :meth:`stop` stops the WS sub-task. The WebSocket runs
-    as a sub-task gated by the watch list — :meth:`refresh` starts it
-    when the first position arrives and stops it when the list empties.
+    Lifecycle
+    ---------
+    :meth:`start` loads open positions from the DB and starts the WS
+    sub-task only when positions exist (stays ``STOPPED`` otherwise).
+    :meth:`stop` stops the WS sub-task and marks ``STOPPED``.
+
+    :meth:`refresh` is the high-level entry point called by the
+    :class:`~weather_forecast.services.position_watcher.PositionWatcher`
+    on ``position_opened`` / ``position_closed`` events. It reloads the
+    watch list from the DB and delegates to :meth:`start` or
+    :meth:`stop` when the existence of positions changes.
+
     ``start`` / ``stop`` override the base class directly (the monitor
     manages its own sub-task rather than a long-running ``_run``).
     """
@@ -281,13 +287,21 @@ class PositionMonitorService(Service):
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Start the monitor: refresh the watch list, then mark running."""
+        """Start the monitor: load positions, start WS loop if any exist."""
         if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
             return
         self._mark_starting()
-        await self.refresh()
-        self._mark_running()
-        logger.info("PositionMonitor: started")
+
+        if not self._positions:
+            await self._load_and_rebuild()
+
+        if self._positions:
+            self._start_ws_loop()
+            self._mark_running()
+            logger.info("PositionMonitor: started ({} position(s))", len(self._positions))
+        else:
+            self._mark_stopped()
+            logger.info("PositionMonitor: no positions to watch; staying stopped")
 
     async def stop(self) -> None:
         """Stop the monitor: stop the WS sub-task and mark stopped."""
@@ -302,14 +316,32 @@ class PositionMonitorService(Service):
         raise NotImplementedError
 
     async def refresh(self) -> None:
-        """Reload open positions from the DB and gate the WS sub-task.
+        """Reload the watch list from DB and start/stop the service.
 
-        Rebuilds ``_positions`` from the current DB state (the single
-        source of truth), subscribes any newly-added condition on an
-        active connection, and starts / stops the WS sub-task so the
-        socket only runs while there is something to watch. A DB error
-        is caught and logged — the existing watch list is kept and the
-        service stays ``RUNNING``.
+        Called by the :class:`PositionWatcher` on position events.
+        Delegates to :meth:`start` when the first position appears
+        and to :meth:`stop` when the last position disappears.
+        On DB error the existing watch list and status are kept
+        unchanged.
+        """
+        had_positions = bool(self._positions)
+        await self._load_and_rebuild()
+        has_positions = bool(self._positions)
+
+        if has_positions and not had_positions:
+            await self.start()
+        elif not has_positions and had_positions:
+            await self.stop()
+
+    # ------------------------------------------------------------------
+    # DB loading
+    # ------------------------------------------------------------------
+
+    async def _load_and_rebuild(self) -> None:
+        """Load open positions from the DB and rebuild the watch list.
+
+        Subscribes newly-added conditions on an active WS connection.
+        On DB error the existing watch list is kept unchanged.
         """
         try:
             conn = await async_connection.get_async_connection()
@@ -319,12 +351,11 @@ class PositionMonitorService(Service):
             finally:
                 await conn.close()
         except Exception:
-            logger.exception("PositionMonitor: refresh failed; keeping current watch list")
+            logger.exception("PositionMonitor: failed to load positions; keeping current watch list")
             return
 
         new_positions: dict[int, Position] = {}
         for pos in positions:
-            # Subscribe any newly-added condition on an active connection.
             if pos.id not in self._positions and self._ws is not None:
                 for leg in pos.legs:
                     if leg.status == "open":
@@ -332,13 +363,7 @@ class PositionMonitorService(Service):
             new_positions[pos.id] = pos
 
         self._positions = new_positions
-
-        if self._positions and (self._ws_task is None or self._ws_task.done()):
-            self._start_ws_loop()
-        elif not self._positions and self._ws_task is not None and not self._ws_task.done():
-            await self._stop_ws_loop()
-
-        logger.info("PositionMonitor: refresh -> {} position(s)", len(self._positions))
+        logger.debug("PositionMonitor: watch list rebuilt ({} position(s))", len(self._positions))
 
     @property
     def has_positions(self) -> bool:
