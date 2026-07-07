@@ -63,7 +63,7 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.position_resolver import PositionResolverService
     from weather_forecast.services.position_watcher import PositionWatcher
-    from weather_forecast.services.redeemer import MockRedeemer
+    from weather_forecast.services.redeemer import MockRedeemer, Redeemer, Web3Redeemer
     from weather_forecast.services.telegram_notifier import TelegramNotifier
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.services.trading_service import TradingService
@@ -92,13 +92,28 @@ def _build_services(settings: Settings) -> ServiceRegistry:
     # (get_market) that does not interact with the list-endpoint
     # cache.
     gamma = GammaClient()
-    # T-061: the resolver needs a Redeemer. We use a MockRedeemer
-    # with simulated=settings.clob.dry_run so the bot's DRY_RUN
-    # flag controls whether recorded redeems are flagged as
-    # simulated or real. A future PR will replace the MockRedeemer
-    # with a real web3.py-based implementation; the Protocol
-    # contract stays the same.
-    redeemer = MockRedeemer(simulated=settings.clob.dry_run)
+    # T-061: the resolver needs a Redeemer. Backend selection:
+    #   - DRY_RUN: MockRedeemer (simulated=True) — no on-chain call
+    #   - Live + private key set: Web3Redeemer (real CTF redeem)
+    #   - Live + no private key: MockRedeemer with simulated=False
+    #     so the leg is recorded as real in the DB (a no-op
+    #     redeem is fine for development; the operator must wire
+    #     the wallet key before live trading).
+    redeemer: Redeemer
+    if settings.clob.dry_run:
+        redeemer = MockRedeemer(simulated=True)
+    elif settings.clob.polymarket_private_key:
+        redeemer = Web3Redeemer(
+            rpc_url=settings.clob.polygon_rpc_url,
+            private_key=settings.clob.polymarket_private_key,
+        )
+    else:
+        logger.warning(
+            "Live mode (DRY_RUN=false) but polymarket_private_key is missing; "
+            "falling back to MockRedeemer(simulated=False). On-chain redeems "
+            "are NOT executed until the operator sets POLYMARKET_PRIVATE_KEY."
+        )
+        redeemer = MockRedeemer(simulated=False)
     resolver = PositionResolverService(settings.position_resolver, gamma, redeemer)
     services.register(resolver)
     services.register(PositionWatcher(monitor, resolver))
