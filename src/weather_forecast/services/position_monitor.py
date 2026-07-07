@@ -586,12 +586,22 @@ class PositionMonitorService(Service):
             self._positions.pop(position.id, None)
 
     async def _persist_leg_price(self, leg_id: int, price: float) -> None:
-        """Write the leg's current price to the DB (fire-and-forget)."""
+        """Write the leg's current price to the DB (fire-and-forget).
+
+        The PostgreSQL backend ships with ``autocommit=False`` and
+        ``conn.close()`` does not commit, so an explicit
+        ``await conn.commit()`` is required before close. The SQLite
+        backend's ``close()`` commits as a side effect, so the extra
+        commit is a no-op there. Without it, every price tick would
+        be rolled back and the operator UI would see frozen P&L
+        (T-NNN regression).
+        """
         try:
             conn = await async_connection.get_async_connection()
             try:
                 crud = PositionCrud(conn)
                 await crud.update_leg_price(leg_id, price)
+                await conn.commit()
             finally:
                 await conn.close()
         except Exception:

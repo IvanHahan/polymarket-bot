@@ -678,6 +678,8 @@ class TestCheckCondition:
                 payload = unknown_events[0][1]
                 assert payload["position_id"] == pos.id
                 assert payload["condition_id"] == "cond-A"
+                # The reason is set to "invalid" for invalid markets.
+                assert payload["reason"] == "invalid"
                 # The condition is now in the dedup set; a second call
                 # does NOT re-emit.
                 await svc._check_condition("cond-A")
@@ -685,6 +687,113 @@ class TestCheckCondition:
                     e for e in received if e[0] == EventType.POSITION_RESOLUTION_UNKNOWN
                 ]
                 assert len(unknown_events) == 1
+            finally:
+                await svc.stop()
+
+
+class TestCheckConditionNotFound:
+    """Debounced UNKNOWN emission for markets removed from Gamma's index.
+
+    A market is ``not_found=True`` when ``GammaClient.get_market`` returns
+    a response with no record of the condition_id (the market was
+    removed or archived). The resolver must NOT spam the bus on the
+    first not-found poll (transient reindex) but must emit exactly
+    one ``POSITION_RESOLUTION_UNKNOWN`` once the not-found streak
+    crosses the threshold. The streak resets when the market
+    reappears in Gamma.
+    """
+
+    @staticmethod
+    def _not_found_resolution(condition_id: str) -> MarketResolution:
+        return MarketResolution(
+            condition_id=condition_id,
+            closed=False,
+            not_found=True,
+        )
+
+    async def test_first_not_found_does_not_emit(self) -> None:
+        """A single not-found poll is treated as transient — no event."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": self._not_found_resolution("cond-A")})
+        pos = _position(legs=[_leg(condition_id="cond-A")])
+        received: list[tuple[str, Any]] = []
+
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(), gamma)
+            svc._bus.on(
+                EventType.POSITION_RESOLUTION_UNKNOWN,
+                lambda p: received.append((EventType.POSITION_RESOLUTION_UNKNOWN, p)),
+            )
+            await svc.start()
+            try:
+                await svc._check_condition("cond-A")
+                assert received == []
+                # Streak incremented to 1 (threshold is 2).
+                assert svc._not_found_streak.get("cond-A") == 1
+            finally:
+                await svc.stop()
+
+    async def test_threshold_not_found_emits_unknown_with_reason(self) -> None:
+        """Two consecutive not-found polls → POSITION_RESOLUTION_UNKNOWN
+        with ``reason="not_found"`` and the streak count in the payload.
+        """
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": self._not_found_resolution("cond-A")})
+        pos = _position(legs=[_leg(condition_id="cond-A")])
+        received: list[tuple[str, Any]] = []
+
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(), gamma)
+            svc._bus.on(
+                EventType.POSITION_RESOLUTION_UNKNOWN,
+                lambda p: received.append((EventType.POSITION_RESOLUTION_UNKNOWN, p)),
+            )
+            await svc.start()
+            try:
+                await svc._check_condition("cond-A")
+                assert received == []
+                # Second consecutive not-found: threshold reached, emit.
+                await svc._check_condition("cond-A")
+                unknown_events = [
+                    e for e in received if e[0] == EventType.POSITION_RESOLUTION_UNKNOWN
+                ]
+                assert len(unknown_events) == 1
+                payload = unknown_events[0][1]
+                assert payload["position_id"] == pos.id
+                assert payload["condition_id"] == "cond-A"
+                assert payload["reason"] == "not_found"
+                assert payload["consecutive_not_found_polls"] == 2
+                # A third call must NOT re-emit (dedup via _unknown_emitted).
+                await svc._check_condition("cond-A")
+                unknown_events = [
+                    e for e in received if e[0] == EventType.POSITION_RESOLUTION_UNKNOWN
+                ]
+                assert len(unknown_events) == 1
+            finally:
+                await svc.stop()
+
+    async def test_streak_resets_when_market_reappears(self) -> None:
+        """If the market reappears (transient reindex), the streak resets
+        and a future re-removal starts counting from zero again."""
+        gamma = _FakeGamma()
+        pos = _position(legs=[_leg(condition_id="cond-A")])
+        with _patched_db([pos]):
+            svc = PositionResolverService(ResolverConfig(), gamma)
+            await svc.start()
+            try:
+                # Poll 1: not_found (streak 1)
+                gamma.set_responses(
+                    {"cond-A": self._not_found_resolution("cond-A")}
+                )
+                await svc._check_condition("cond-A")
+                assert svc._not_found_streak.get("cond-A") == 1
+                # Poll 2: market reappears as active (not resolved yet)
+                gamma.set_responses(
+                    {"cond-A": _resolution("cond-A", closed=False, winning_outcome=None)}
+                )
+                await svc._check_condition("cond-A")
+                # Streak is reset.
+                assert "cond-A" not in svc._not_found_streak
             finally:
                 await svc.stop()
 

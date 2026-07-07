@@ -318,13 +318,36 @@ def _format_resolved(payload: dict[str, Any]) -> str:
 def _format_resolution_unknown(payload: dict[str, Any]) -> str:
     """Render a POSITION_RESOLUTION_UNKNOWN notification.
 
-    The market closed but no winning outcome was determined. The
-    operator should open the bot and decide whether to close the
-    position manually (CLOB SELL if a price is still quoted) or
-    hold for re-resolution.
+    Two flavours, distinguished by the ``reason`` field on the payload:
+
+    - ``reason="not_found"`` (default in the new code path): the
+      market was removed from Gamma's index. The operator needs to
+      investigate — it usually means the market is genuinely gone
+      and the position can only be closed manually via the bot.
+    - ``reason="invalid"`` / ``"no_winning_outcome"``: the market
+      closed but no winning outcome was determined (UMA dispute,
+      oracle void, ambiguous price).
+
+    Both cases leave the position ``open`` for operator review.
     """
     position_id = payload.get("position_id", "?")
     condition_id = str(payload.get("condition_id", ""))
+    reason = str(payload.get("reason", ""))
+
+    if reason == "not_found":
+        streak = payload.get("consecutive_not_found_polls", "?")
+        detail = (
+            f"\nGamma has no record of this market after {streak} "
+            f"consecutive poll{'s' if streak != 1 else ''}."
+        )
+        return (
+            f"⚠️ *Resolution unknown \\#{position_id}* (market removed)\n"
+            f"Market: `{escape_md2(condition_id[:8])}`"
+            f"{escape_md2(detail)}\n"
+            f"Position left *open* — close manually via the bot."
+        )
+
+    # Legacy / generic case: market closed but no winning outcome.
     market_resolution = payload.get("market_resolution")
     invalid_reason = ""
     if isinstance(market_resolution, dict):

@@ -713,22 +713,39 @@ class TestGammaClientRateLimit:
 class TestGetMarket:
     """``get_market`` fetches a single market by condition_id and returns
     a :class:`MarketResolution`. Used by the position resolver to detect
-    Polymarket market resolution."""
+    Polymarket market resolution.
+
+    The Gamma ``/markets`` endpoint takes ``condition_ids=`` as a
+    query parameter (the path form ``/markets/{id}`` returns HTTP
+    422 for hex ``condition_id`` values, treating them as integers).
+    Successful responses are lists of one-or-more market objects
+    (or empty when the condition is not in the index).
+    """
+
+    @staticmethod
+    def _mock_list(market: dict[str, Any] | list[dict[str, Any]]) -> Any:
+        """Wrap one or more market dicts in a Gamma-shaped list response."""
+        if isinstance(market, list):
+            body = market
+        else:
+            body = [market]
+        return httpx.Response(200, json=body)
 
     @respx.mock
     def test_yes_wins_with_price_one(self) -> None:
         """``closed=True`` + YES price ~1.0 → ``winning_outcome="YES"``."""
-        respx.get(f"{GAMMA_API_BASE}/markets/c-YES").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-YES"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "id": "c-YES",
                     "condition_id": "c-YES",
                     "closed": True,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["1.00", "0.00"]',
                     "endDate": "2026-07-07T12:00:00Z",
-                },
+                }
             )
         )
         client = GammaClient()
@@ -738,20 +755,22 @@ class TestGetMarket:
         assert result.closed is True
         assert result.winning_outcome == "YES"
         assert result.invalid is False
+        assert result.not_found is False
         assert result.resolved_at is not None
         assert result.resolved_at.tzinfo is not None
 
     @respx.mock
     def test_no_wins_with_price_one(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-NO").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-NO"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-NO",
                     "closed": True,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["0.00", "1.00"]',
-                },
+                }
             )
         )
         client = GammaClient()
@@ -760,19 +779,21 @@ class TestGetMarket:
         assert result.closed is True
         assert result.winning_outcome == "NO"
         assert result.invalid is False
+        assert result.not_found is False
 
     @respx.mock
     def test_market_not_yet_closed(self) -> None:
         """``closed=False`` → ``winning_outcome=None`` (not decided yet)."""
-        respx.get(f"{GAMMA_API_BASE}/markets/c-active").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-active"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-active",
                     "closed": False,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["0.45", "0.55"]',
-                },
+                }
             )
         )
         client = GammaClient()
@@ -781,6 +802,7 @@ class TestGetMarket:
         assert result.closed is False
         assert result.winning_outcome is None
         assert result.invalid is False
+        assert result.not_found is False
 
     @respx.mock
     def test_closed_with_no_winner_is_invalid(self) -> None:
@@ -789,15 +811,16 @@ class TestGetMarket:
         Models the UMA-disputed / oracle-refused case. The resolver
         emits POSITION_RESOLUTION_UNKNOWN and leaves the position open.
         """
-        respx.get(f"{GAMMA_API_BASE}/markets/c-disputed").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-disputed"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-disputed",
                     "closed": True,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["0.50", "0.50"]',
-                },
+                }
             )
         )
         client = GammaClient()
@@ -806,19 +829,21 @@ class TestGetMarket:
         assert result.closed is True
         assert result.winning_outcome is None
         assert result.invalid is True
+        assert result.not_found is False
 
     @respx.mock
     def test_outcomes_as_list_not_string(self) -> None:
         """Some Gamma responses use a JSON list instead of an encoded string."""
-        respx.get(f"{GAMMA_API_BASE}/markets/c-list").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-list"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-list",
                     "closed": True,
                     "outcomes": ["Yes", "No"],
                     "outcomePrices": ["1.0", "0.0"],
-                },
+                }
             )
         )
         client = GammaClient()
@@ -827,73 +852,98 @@ class TestGetMarket:
         assert result.winning_outcome == "YES"
 
     @respx.mock
-    def test_response_with_mismatched_condition_id_returns_none(self) -> None:
-        """Defensive: if the response body has a different condition_id
-        than the request, the result is None (not silently using the
-        wrong market's state)."""
-        respx.get(f"{GAMMA_API_BASE}/markets/c-request").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+    def test_response_with_mismatched_condition_id_returns_not_found(self) -> None:
+        """Defensive: if the response list does not contain a market
+        with the requested ``condition_id``, return a not-found
+        resolution (the empty-list and "wrong market" cases are
+        equivalent from the resolver's perspective: the condition
+        is not in Gamma's index)."""
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-request"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-DIFFERENT",
                     "closed": True,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["1.00", "0.00"]',
-                },
+                }
             )
         )
         client = GammaClient()
         result = client.get_market("c-request")
-        assert result is None
+        assert result is not None
+        assert result.not_found is True
+        assert result.closed is False
+
+    @respx.mock
+    def test_empty_list_returns_not_found(self) -> None:
+        """An empty list response means the condition is not in
+        Gamma's index. Return a not-found resolution so the resolver
+        can debounce and emit POSITION_RESOLUTION_UNKNOWN after a
+        few consecutive not-found polls."""
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-gone"}
+        ).mock(return_value=httpx.Response(200, json=[]))
+        client = GammaClient()
+        result = client.get_market("c-gone")
+        assert result is not None
+        assert result.condition_id == "c-gone"
+        assert result.not_found is True
+        assert result.closed is False
+        assert result.winning_outcome is None
 
     @respx.mock
     def test_http_404_returns_none(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-missing").mock(
-            return_value=httpx.Response(404, text="not found")
-        )
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-missing"}
+        ).mock(return_value=httpx.Response(404, text="not found"))
         client = GammaClient()
         result = client.get_market("c-missing")
         assert result is None
 
     @respx.mock
     def test_http_500_returns_none(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-error").mock(
-            return_value=httpx.Response(500, text="oops")
-        )
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-error"}
+        ).mock(return_value=httpx.Response(500, text="oops"))
         client = GammaClient()
         result = client.get_market("c-error")
         assert result is None
 
     @respx.mock
     def test_invalid_json_returns_none(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-bad").mock(
-            return_value=httpx.Response(200, text="not json {")
-        )
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-bad"}
+        ).mock(return_value=httpx.Response(200, text="not json {"))
         client = GammaClient()
         result = client.get_market("c-bad")
         assert result is None
 
     @respx.mock
-    def test_non_dict_json_returns_none(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-list2").mock(
-            return_value=httpx.Response(200, json=["not", "a", "dict"])
-        )
+    def test_non_list_non_dict_json_returns_none(self) -> None:
+        """Response that is neither a list nor a dict (e.g. a number) is
+        treated as a transient parse failure → None."""
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-list2"}
+        ).mock(return_value=httpx.Response(200, json=42))
         client = GammaClient()
         result = client.get_market("c-list2")
         assert result is None
 
     @respx.mock
     def test_resolved_at_naive_enddate_coerced_to_utc(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-naive").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-naive"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-naive",
                     "closed": True,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["1.0", "0.0"]',
                     "endDate": "2026-07-07T12:00:00",  # naive
-                },
+                }
             )
         )
         client = GammaClient()
@@ -904,16 +954,17 @@ class TestGetMarket:
 
     @respx.mock
     def test_resolved_at_unparseable_enddate_returns_none_field(self) -> None:
-        respx.get(f"{GAMMA_API_BASE}/markets/c-baddate").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-baddate"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-baddate",
                     "closed": True,
                     "outcomes": '["Yes", "No"]',
                     "outcomePrices": '["1.0", "0.0"]',
                     "endDate": "not a date",
-                },
+                }
             )
         )
         client = GammaClient()
@@ -924,15 +975,16 @@ class TestGetMarket:
     @respx.mock
     def test_outcome_label_normalised_case_insensitive(self) -> None:
         """``"yes"`` and ``"YES"`` both map to ``"YES"``."""
-        respx.get(f"{GAMMA_API_BASE}/markets/c-lower").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-lower"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-lower",
                     "closed": True,
                     "outcomes": '["yes", "no"]',
                     "outcomePrices": '["1.0", "0.0"]',
-                },
+                }
             )
         )
         client = GammaClient()
@@ -945,15 +997,16 @@ class TestGetMarket:
         """JSON-encoded ``outcomes`` / ``outcomePrices`` that fail to parse
         leave ``winning_outcome=None`` and the closed market is invalid.
         """
-        respx.get(f"{GAMMA_API_BASE}/markets/c-badenc").mock(
-            return_value=httpx.Response(
-                200,
-                json={
+        respx.get(
+            f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-badenc"}
+        ).mock(
+            return_value=self._mock_list(
+                {
                     "condition_id": "c-badenc",
                     "closed": True,
                     "outcomes": "not json",
                     "outcomePrices": "also not json",
-                },
+                }
             )
         )
         client = GammaClient()

@@ -167,6 +167,18 @@ class PositionResolverService(Service):
         # doesn't spam the bus. Cleared on each successful resolution
         # of that condition or when the watch list is rebuilt.
         self._unknown_emitted: set[str] = set()
+        # Track consecutive not-found polls per condition. When a
+        # condition is absent from Gamma's index for two consecutive
+        # polls (>= 30 min) the resolver treats it as terminal and
+        # emits POSITION_RESOLUTION_UNKNOWN with reason="not_found".
+        # The counter is cleared whenever the condition reappears
+        # (transient outage) or is removed from the watch list.
+        self._not_found_streak: dict[str, int] = {}
+        # How many consecutive not-found polls before we declare the
+        # condition terminal. Two polls = ~30 min at the default
+        # 15-min poll interval, enough to ride out a transient
+        # reindex in Gamma's index without spamming the operator.
+        self._not_found_threshold: int = 2
 
     # ------------------------------------------------------------------
     # Lifecycle (overrides the base class — same shape as
@@ -210,6 +222,7 @@ class PositionResolverService(Service):
         await self._stop_poll_loop()
         self._positions_by_condition = {}
         self._unknown_emitted.clear()
+        self._not_found_streak.clear()
         self._mark_stopped()
         logger.info("PositionResolver: stopped")
 
@@ -319,8 +332,13 @@ class PositionResolverService(Service):
         self._positions_by_condition = watch_list
         # Conditions that fell out of the watch list (e.g. all
         # positions closed) are no longer relevant for the
-        # RESOLUTION_UNKNOWN dedup set; clear them.
-        self._unknown_emitted &= set(watch_list)
+        # RESOLUTION_UNKNOWN dedup set or the not-found streak
+        # counter; clear them.
+        current = set(watch_list)
+        self._unknown_emitted &= current
+        self._not_found_streak = {
+            cid: count for cid, count in self._not_found_streak.items() if cid in current
+        }
 
     # ------------------------------------------------------------------
     # Poll sub-task management
@@ -390,7 +408,7 @@ class PositionResolverService(Service):
     async def _check_condition(self, condition_id: str) -> None:
         """Look up *condition_id* on Gamma and act on the result.
 
-        Three outcomes:
+        Four outcomes:
 
         1. Market not closed (Gamma says ``closed=False``): no-op.
         2. Market closed with a winning outcome: call
@@ -401,6 +419,15 @@ class PositionResolverService(Service):
            :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` (once per
            condition) and leave the positions open for operator
            review.
+        4. Market not in Gamma's index at all
+           (``MarketResolution.not_found=True``): increment the
+           per-condition not-found streak. After
+           :attr:`_not_found_threshold` consecutive not-found
+           polls the resolver emits
+           :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` with
+           ``reason="not_found"`` and leaves the position open.
+           The streak resets if the market reappears on a
+           subsequent poll.
 
         A ``None`` return from ``gamma.get_market`` (HTTP / parse
         failure) is logged and skipped; the next poll retries.
@@ -409,6 +436,42 @@ class PositionResolverService(Service):
         if market_resolution is None:
             logger.warning("PositionResolver: gamma.get_market returned None for {}", condition_id)
             return
+
+        # Terminal case 4: market removed from Gamma. The condition
+        # is in the watch list (we own positions on it) but Gamma
+        # has no record of it. Treat as a stuck state after a
+        # couple of consecutive not-found polls so a single transient
+        # reindex does not produce a false alert.
+        if market_resolution.not_found:
+            self._not_found_streak[condition_id] = self._not_found_streak.get(condition_id, 0) + 1
+            streak = self._not_found_streak[condition_id]
+            if (
+                streak >= self._not_found_threshold
+                and condition_id not in self._unknown_emitted
+            ):
+                self._unknown_emitted.add(condition_id)
+                logger.warning(
+                    "PositionResolver: condition {} not found on Gamma after {} "
+                    "consecutive polls; emitting RESOLUTION_UNKNOWN for operator review",
+                    condition_id,
+                    streak,
+                )
+                for pos in self._positions_by_condition.get(condition_id, []):
+                    self._bus.emit(
+                        EventType.POSITION_RESOLUTION_UNKNOWN,
+                        {
+                            "position_id": pos.id,
+                            "run_id": pos.run_id,
+                            "condition_id": condition_id,
+                            "reason": "not_found",
+                            "consecutive_not_found_polls": streak,
+                        },
+                    )
+            return
+
+        # Market is back in Gamma's index — reset the streak so a
+        # future re-removal starts counting from zero.
+        self._not_found_streak.pop(condition_id, None)
 
         if not market_resolution.closed:
             return  # not yet resolved; nothing to do
@@ -434,6 +497,7 @@ class PositionResolverService(Service):
                         "position_id": pos.id,
                         "run_id": pos.run_id,
                         "condition_id": condition_id,
+                        "reason": "invalid" if market_resolution.invalid else "no_winning_outcome",
                         "market_resolution": market_resolution,
                     },
                 )
@@ -508,9 +572,7 @@ class PositionResolverService(Service):
             # Losing legs are never redeemed → simulated=False (real
             # DB row; no on-chain action occurred because there's
             # nothing to redeem).
-            await self._write_leg_resolution(
-                leg.id, outcome, payout, simulated=False
-            )
+            await self._write_leg_resolution(leg.id, outcome, payout, simulated=False)
             total_payout += payout
             any_leg_resolved = True
 
@@ -619,9 +681,7 @@ class PositionResolverService(Service):
         conn = await async_connection.get_async_connection()
         try:
             crud = PositionCrud(conn)
-            await crud.mark_resolved_leg(
-                leg_id, outcome, payout_usdc, simulated=simulated
-            )
+            await crud.mark_resolved_leg(leg_id, outcome, payout_usdc, simulated=simulated)
             await conn.commit()
         finally:
             await conn.close()
@@ -671,8 +731,7 @@ class PositionResolverService(Service):
             except RedeemError as exc:
                 last_error = exc
                 logger.warning(
-                    "PositionResolver: redeem attempt {}/{} failed for "
-                    "leg {}: {}",
+                    "PositionResolver: redeem attempt {}/{} failed for leg {}: {}",
                     attempt,
                     len(delays) + 1,
                     leg.id,

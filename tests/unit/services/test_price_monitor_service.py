@@ -687,3 +687,68 @@ class TestUnsubscribeOnWatchListChange:
             await svc._load_and_rebuild()
             subs = self._sent_subscriptions(fake_ws)
             assert subs == [{"type": "unsubscribe", "channel": "live_activity", "market": "cond-A"}]
+
+
+# ---------------------------------------------------------------------------
+# Regression: price persist must COMMIT (PostgreSQL autocommit=False)
+# ---------------------------------------------------------------------------
+
+
+class _CommitTrackingConn:
+    """A fake async connection that records ``commit`` / ``close`` calls.
+
+    Mirrors the production postgres connection shape closely enough for
+    the persist path: ``execute`` returns a cursor-like object,
+    ``commit`` is a separate explicit step, and ``close`` does NOT
+    implicitly commit. The position monitor must call ``commit``
+    explicitly or the write is lost on the postgres path.
+    """
+
+    def __init__(self) -> None:
+        self.executes: list[tuple[str, Any]] = []
+        self.commits: int = 0
+        self.closes: int = 0
+
+    async def execute(self, sql: str, params: Any = None) -> _FakeCursor:
+        self.executes.append((sql, params))
+        return _FakeCursor([])
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def close(self) -> None:
+        self.closes += 1
+
+
+class TestPersistLegPriceCommits:
+    """Regression: ``_persist_leg_price`` must call ``commit`` before ``close``.
+
+    The PostgreSQL backend ships with ``autocommit=False`` and
+    ``conn.close()`` does not commit. The price monitor's fire-and-forget
+    price persist previously did ``UPDATE`` + ``close`` with no
+    ``commit`` in between, so on the live DB every tick was rolled back
+    and the operator UI saw PnL frozen on the entry price.
+    """
+
+    async def test_persist_leg_price_commits_before_close(self) -> None:
+        svc = PositionMonitorService(PriceMonitorConfig())
+        fake = _CommitTrackingConn()
+
+        async def fake_get_conn(*_args: Any, **_kwargs: Any) -> _CommitTrackingConn:
+            return fake
+
+        with patch(
+            "weather_forecast.services.position_monitor.async_connection.get_async_connection",
+            fake_get_conn,
+        ):
+            await svc._persist_leg_price(leg_id=42, price=0.55)
+
+        assert fake.commits == 1, "expected exactly one commit (postgres autocommit=False)"
+        assert fake.closes == 1, "expected exactly one close after commit"
+        # The UPDATE was issued
+        assert any("UPDATE position_legs" in sql for sql, _ in fake.executes)
+        # The UPDATE params carry the (price, leg_id) tuple in that
+        # order: ``update_leg_price`` writes ``SET current_price = ?
+        # WHERE id = ?`` so the positional params are (price, leg_id).
+        update_params = [params for sql, params in fake.executes if "UPDATE position_legs" in sql]
+        assert update_params == [(0.55, 42)]

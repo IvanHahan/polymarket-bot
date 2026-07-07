@@ -318,6 +318,34 @@ class TestFormatters:
         assert "Resolution unknown" in text
         assert "no determinable winner" in text
 
+    def test_format_resolution_unknown_market_removed(self) -> None:
+        """``reason="not_found"`` → 'market removed' branch with streak count."""
+        text = _format_resolution_unknown(
+            {
+                "position_id": 3,
+                "condition_id": "0xdeadbeef0000",
+                "reason": "not_found",
+                "consecutive_not_found_polls": 2,
+            }
+        )
+        assert "Resolution unknown" in text
+        assert "market removed" in text
+        # The streak count is rendered so the operator knows it's not a
+        # transient spike.
+        assert "2 consecutive polls" in text
+        assert "manually via the bot" in text
+        # Singular form for streak == 1.
+        text_one = _format_resolution_unknown(
+            {
+                "position_id": 4,
+                "condition_id": "0xdeadbeef0000",
+                "reason": "not_found",
+                "consecutive_not_found_polls": 1,
+            }
+        )
+        assert "1 consecutive poll" in text_one
+        assert "consecutive polls" not in text_one
+
     def test_format_redeem_failed(self) -> None:
         text = _format_redeem_failed(
             {
