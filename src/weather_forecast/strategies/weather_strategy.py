@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import timedelta
+
 from typing import TYPE_CHECKING
 
 import httpx
@@ -577,13 +577,13 @@ class WeatherStrategy(Strategy):
     def _resolve_target_date(market: Market, ensemble: EnsembleForecast) -> str | None:
         """Resolve the forecast target date from a market's expiration date.
 
-        Polymarket weather markets typically resolve the day after the
-        weather event.  The forecast target date is therefore
-        ``expiration_date - 1 day``. Returns ``None`` when the resolved
-        date is not present in any model forecast — skipping the market
+        The Gamma API ``expirationDate`` is the weather event date, not
+        the resolution date, so the target date is simply the ISO date
+        of ``expiration_date``. Returns ``None`` when the resolved date
+        is not present in any model forecast — skipping the market
         rather than silently evaluating the wrong day.
         """
-        market_event_date = (market.expiration_date.date() - timedelta(days=1)).isoformat()
+        market_event_date = market.expiration_date.date().isoformat()
         for fc in ensemble.model_forecasts.values():
             if market_event_date in fc.dates:
                 return market_event_date

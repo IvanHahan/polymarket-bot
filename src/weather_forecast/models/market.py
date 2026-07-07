@@ -272,6 +272,7 @@ _KNOWN_CITIES: set[str] = {
 
 # Temperature extraction patterns
 _TEMP_PATTERNS: list[re.Pattern[str]] = [
+    # ---- Celsius patterns (tried first) ----
     # Polymarket city-temperature markets (real Gamma API format as of 2026-07):
     # "Will the highest temperature in London be 22°C [or below/above]?"
     re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s*°\s*[Cc]\b", re.IGNORECASE),
@@ -299,6 +300,22 @@ _TEMP_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(-?\d+(?:\.\d+)?)\s+degrees?\s+(?:celsius|centigrade)", re.IGNORECASE),
     # "18 C" or "18c" (standalone)
     re.compile(r"\b(-?\d+(?:\.\d+)?)\s*[Cc]\b", re.IGNORECASE),
+]
+
+# Fahrenheit patterns — tried only after Celsius patterns fail.
+# Extracted values are converted to Celsius (°C = (°F - 32) × 5/9).
+_FAHRENHEIT_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]\b", re.IGNORECASE),
+    re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s+degrees?\s+fahrenheit\b", re.IGNORECASE),
+    re.compile(r"(-?\d+(?:\.\d+)?)\s*°\s*[Ff]\b", re.IGNORECASE),
+    re.compile(r"will\s+it\s+be\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]", re.IGNORECASE),
+    re.compile(r"reach\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]", re.IGNORECASE),
+    re.compile(r"(?:above|below|over|under)\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]", re.IGNORECASE),
+    re.compile(r"(?:at\s+least|at\s+most)\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]", re.IGNORECASE),
+    re.compile(r"(-?\d+(?:\.\d+)?)\s*°\s*[Ff]\s+or\s+(?:higher|lower)", re.IGNORECASE),
+    re.compile(r"(?:temperature|temp)\s+(?:of|is)\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]", re.IGNORECASE),
+    re.compile(r"(-?\d+(?:\.\d+)?)\s+degrees?\s+fahrenheit", re.IGNORECASE),
+    re.compile(r"\b(-?\d+(?:\.\d+)?)\s*[Ff]\b", re.IGNORECASE),
 ]
 
 
@@ -343,7 +360,7 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
     if city and city.lower() == "buenos aires":
         city = "Buenos Aires"
 
-    # Extract temperature
+    # Extract temperature: try Celsius patterns first, then Fahrenheit (converted)
     bucket_temp: float | None = None
     for pattern in _TEMP_PATTERNS:
         match = pattern.search(question)
@@ -353,5 +370,16 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
                 break
             except (ValueError, IndexError):
                 continue
+
+    if bucket_temp is None:
+        for pattern in _FAHRENHEIT_PATTERNS:
+            match = pattern.search(question)
+            if match:
+                try:
+                    f_val = float(match.group(1))
+                    bucket_temp = (f_val - 32.0) * 5.0 / 9.0
+                    break
+                except (ValueError, IndexError):
+                    continue
 
     return ParsedQuestion(city=city, bucket_temp=bucket_temp)

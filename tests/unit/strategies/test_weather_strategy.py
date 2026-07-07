@@ -139,7 +139,7 @@ def mock_market() -> SimpleNamespace:
         token_ids={"Yes": "tk-yes", "No": "tk-no"},
         outcome_prices={"Yes": 0.20, "No": 0.80},
         liquidity=1000.0,
-        expiration_date=datetime(2026, 6, 16, tzinfo=UTC),
+        expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
     )
 
 
@@ -326,7 +326,7 @@ class TestRunCities:
 class TestEvaluateMarket:
     @pytest.fixture
     def _shared_expiration(self) -> datetime:
-        return datetime(2026, 6, 16, tzinfo=UTC)
+        return datetime(2026, 6, 15, tzinfo=UTC)
 
     @pytest.mark.asyncio
     async def test_no_bucket_temp_returns_false(
