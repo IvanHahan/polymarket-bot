@@ -292,3 +292,131 @@ class TestUpdateLegPrice:
         )
         row = await cur.fetchone()
         assert row["current_price"] == 0.65
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.mark_resolved_leg (T-061: PositionResolverService)
+# ---------------------------------------------------------------------------
+
+
+class TestMarkResolvedLeg:
+    async def test_winning_leg_records_payout(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(
+            run_id="r1",
+            legs=[_sample_leg(shares=10.0, cost_usdc=5.0)],
+        )
+        leg_id = pos.legs[0].id
+        await crud.mark_resolved_leg(leg_id, "won", payout_usdc=10.0)
+        cur = await conn.execute(
+            "SELECT status, resolution_outcome, payout_usdc, closed_at "
+            "FROM position_legs WHERE id = ?",
+            (leg_id,),
+        )
+        row = await cur.fetchone()
+        assert row["status"] == "closed"
+        assert row["resolution_outcome"] == "won"
+        assert row["payout_usdc"] == 10.0
+        assert row["closed_at"] is not None
+
+    async def test_losing_leg_records_zero_payout(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.mark_resolved_leg(pos.legs[0].id, "lost", payout_usdc=0.0)
+        cur = await conn.execute(
+            "SELECT status, resolution_outcome, payout_usdc FROM position_legs WHERE id = ?",
+            (pos.legs[0].id,),
+        )
+        row = await cur.fetchone()
+        assert row["status"] == "closed"
+        assert row["resolution_outcome"] == "lost"
+        assert row["payout_usdc"] == 0.0
+
+    async def test_invalid_market_records_outcome(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.mark_resolved_leg(pos.legs[0].id, "invalid", payout_usdc=0.0)
+        cur = await conn.execute(
+            "SELECT resolution_outcome FROM position_legs WHERE id = ?",
+            (pos.legs[0].id,),
+        )
+        row = await cur.fetchone()
+        assert row["resolution_outcome"] == "invalid"
+
+    async def test_unknown_leg_id_is_noop(self, crud: PositionCrud) -> None:
+        # Should not raise; the UPDATE simply affects zero rows.
+        await crud.mark_resolved_leg(999_999, "won", payout_usdc=1.0)
+
+    async def test_does_not_touch_position_status(self, crud: PositionCrud, conn: Any) -> None:
+        """The leg is closed, but the position aggregate is left to maybe_close."""
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.mark_resolved_leg(pos.legs[0].id, "won", payout_usdc=2.0)
+        cur = await conn.execute("SELECT status FROM positions WHERE id = ?", (pos.id,))
+        row = await cur.fetchone()
+        assert row["status"] == "open"
+
+    async def test_maybe_close_after_resolve_closes_position(
+        self, crud: PositionCrud, conn: Any
+    ) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.mark_resolved_leg(pos.legs[0].id, "won", payout_usdc=2.0)
+        await crud.maybe_close(pos.id)
+        cur = await conn.execute("SELECT status FROM positions WHERE id = ?", (pos.id,))
+        row = await cur.fetchone()
+        assert row["status"] == "closed"
+
+
+# ---------------------------------------------------------------------------
+# PositionCrud.get_open_positions_by_condition (T-061)
+# ---------------------------------------------------------------------------
+
+
+class TestGetOpenPositionsByCondition:
+    async def test_empty(self, crud: PositionCrud) -> None:
+        assert await crud.get_open_positions_by_condition("c1") == []
+
+    async def test_single_position_single_leg(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        result = await crud.get_open_positions_by_condition("c1")
+        assert len(result) == 1
+        assert result[0].id == pos.id
+        assert result[0].legs[0].condition_id == "c1"
+
+    async def test_excludes_other_markets(self, crud: PositionCrud) -> None:
+        await crud.create(run_id="r1", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        await crud.create(run_id="r2", legs=[_sample_leg(condition_id="c2", token_id="tok2")])
+        result = await crud.get_open_positions_by_condition("c1")
+        assert len(result) == 1
+        assert result[0].run_id == "r1"
+
+    async def test_excludes_closed_positions(self, crud: PositionCrud) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id)
+        assert await crud.get_open_positions_by_condition("c1") == []
+
+    async def test_excludes_positions_whose_matching_leg_is_closed(
+        self, crud: PositionCrud
+    ) -> None:
+        """A position with one leg on c1 and one leg on c2: if the c1 leg
+        is closed (via CLOB SELL) but c2 is still open, the position is
+        still open but no longer has an open leg on c1 → excluded."""
+        pos = await crud.create(
+            run_id="r1",
+            legs=[
+                _sample_leg(condition_id="c1", token_id="tok1"),
+                _sample_leg(condition_id="c2", token_id="tok2"),
+            ],
+        )
+        # Close only the c1 leg.
+        c1_leg = next(leg for leg in pos.legs if leg.condition_id == "c1")
+        await crud.close_leg(c1_leg.id, exit_price=0.55)
+        # Position is still open (c2 leg is open).
+        assert (await crud.get_open_positions_by_condition("c2"))[0].id == pos.id
+        # But c1 has no open leg → empty.
+        assert await crud.get_open_positions_by_condition("c1") == []
+
+    async def test_multi_position_same_market(self, crud: PositionCrud) -> None:
+        """Multiple positions on the same market all get returned."""
+        p1 = await crud.create(run_id="r1", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        p2 = await crud.create(run_id="r2", legs=[_sample_leg(condition_id="c1", token_id="tok1")])
+        result = await crud.get_open_positions_by_condition("c1")
+        ids = {p.id for p in result}
+        assert ids == {p1.id, p2.id}

@@ -74,6 +74,19 @@ CREATE TABLE IF NOT EXISTS positions (
 --   * ``fees_paid`` is the cumulative Polymarket taker fee (open leg
 --     at insert time, close leg added at close time).
 --   * ``order_id`` is the CLOB-assigned order id from the open.
+--   * ``resolution_outcome`` and ``payout_usdc`` are set by the
+--     :class:`weather_forecast.services.position_resolver.PositionResolverService`
+--     when the underlying Polymarket market resolves. ``resolution_outcome``
+--     is one of ``"won"``, ``"lost"``, or ``"invalid"`` (NULL for legs
+--     closed via take-profit / stop-loss / manual operator close, which
+--     use the CLOB SELL path and do not write these fields). ``payout_usdc``
+--     is the realized USDC payout from token redemption; for a winning
+--     leg it equals ``shares`` (1 winning token = $1 USDC), for a losing
+--     leg it is 0. Both columns are NULL while the leg is open. The
+--     position-level outcome is derived from its legs by the
+--     :class:`weather_forecast.models.position.Position` model
+--     (``resolution_outcome`` and ``resolution_payout_usdc`` properties)
+--     — the position row itself carries no resolution columns.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS position_legs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,8 +111,33 @@ CREATE TABLE IF NOT EXISTS position_legs (
         CHECK (status IN ('open', 'closed')),
     opened_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     closed_at TIMESTAMP,
+    resolution_outcome TEXT
+        CHECK (resolution_outcome IN ('won', 'lost', 'invalid') OR resolution_outcome IS NULL),
+    payout_usdc REAL,
     FOREIGN KEY (position_id) REFERENCES positions(id) ON DELETE CASCADE
 );
+
+-- ---------------------------------------------------------------------------
+-- Schema evolution note (T-061: PositionResolverService).
+--
+-- The ``position_legs`` table gained two additive columns:
+-- ``resolution_outcome`` and ``payout_usdc``. The CREATE TABLE above
+-- already declares them, so a fresh database picks them up
+-- automatically. For an existing database, the columns must be added
+-- by wiping and re-bootstrapping — the project's established pattern
+-- for schema changes (see T-036 compose smoke test evidence and
+-- T-060a schema cleanup): ``docker compose down -v && docker compose
+-- up -d`` rebuilds the schema from this file.
+--
+-- The alternative (per-column ``ALTER TABLE ... ADD COLUMN`` statements
+-- with idempotent guards) was considered and rejected: SQLite's
+-- ``ALTER TABLE ADD COLUMN`` does not support ``IF NOT EXISTS`` (only
+-- ``RENAME`` does), and a per-statement error-swallowing migration
+-- runner would be a meaningfully larger change than this PR's
+-- scope of "add columns, add CRUD". A future migration framework task
+-- (T-NNN) can revisit this when the bot has production data to
+-- preserve.
+-- ---------------------------------------------------------------------------
 
 -- ---------------------------------------------------------------------------
 -- Indexes for common query patterns

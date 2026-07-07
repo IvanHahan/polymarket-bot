@@ -218,21 +218,21 @@ class PositionCrud:
             current_price=(
                 float(leg["current_price"]) if leg.get("current_price") is not None else None
             ),
-            exit_price=(
-                float(leg["exit_price"]) if leg.get("exit_price") is not None else None
-            ),
+            exit_price=(float(leg["exit_price"]) if leg.get("exit_price") is not None else None),
             cost_usdc=float(leg["cost_usdc"]),
             shares=float(leg["shares"]),
-            fee_rate=(
-                float(leg["fee_rate"]) if leg.get("fee_rate") is not None else None
-            ),
+            fee_rate=(float(leg["fee_rate"]) if leg.get("fee_rate") is not None else None),
             fees_paid=float(leg.get("fees_paid") or 0.0),
             order_id=leg.get("order_id"),
             status=leg.get("status", "open"),
             opened_at=str(leg["opened_at"]),
-            closed_at=(
-                str(leg["closed_at"]) if leg.get("closed_at") is not None else None
+            closed_at=(str(leg["closed_at"]) if leg.get("closed_at") is not None else None),
+            resolution_outcome=(
+                leg.get("resolution_outcome")
+                if leg.get("resolution_outcome") in ("won", "lost", "invalid")
+                else None
             ),
+            payout_usdc=(float(leg["payout_usdc"]) if leg.get("payout_usdc") is not None else None),
         )
         position_obj = Position.from_db_rows(position, [])
         return leg_obj, position_obj
@@ -388,6 +388,87 @@ class PositionCrud:
             "UPDATE position_legs SET current_price = ? WHERE id = ?",
             (price, leg_id),
         )
+
+    # ------------------------------------------------------------------
+    # Resolution (T-061: PositionResolverService)
+    # ------------------------------------------------------------------
+
+    async def mark_resolved_leg(
+        self,
+        leg_id: int,
+        outcome: Literal["won", "lost", "invalid"],
+        payout_usdc: float,
+    ) -> None:
+        """Mark a single leg as resolved by a Polymarket market resolution.
+
+        Sets the leg's ``resolution_outcome`` and ``payout_usdc`` fields,
+        transitions its status to ``"closed"``, and stamps ``closed_at``.
+        The position aggregate is **not** touched here — the caller is
+        expected to follow up with :meth:`maybe_close` so the position
+        row updates in a single batch with the leg writes.
+
+        Args:
+            leg_id: The leg's row id.
+            outcome: One of ``"won"`` (winning tokens redeemed for
+                ``payout_usdc`` USDC), ``"lost"`` (tokens worthless,
+                ``payout_usdc`` typically 0), or ``"invalid"`` (market
+                voided / disputed — operator must review).
+            payout_usdc: The realized USDC payout from token redemption.
+                For ``"won"`` this is the leg's ``shares`` (1 winning
+                token = $1 USDC). For ``"lost"`` this is 0. For
+                ``"invalid"`` it is whatever the operator decides to
+                record (typically 0 unless a partial refund was
+                negotiated on-chain).
+        """
+        await self._execute(
+            """
+            UPDATE position_legs
+            SET status = 'closed',
+                closed_at = CURRENT_TIMESTAMP,
+                resolution_outcome = ?,
+                payout_usdc = ?
+            WHERE id = ?
+            """,
+            (outcome, payout_usdc, leg_id),
+        )
+
+    async def get_open_positions_by_condition(self, condition_id: str) -> list[Position]:
+        """Return all open positions that have at least one open leg on *condition_id*.
+
+        Used by the :class:`weather_forecast.services.position_resolver.PositionResolverService`
+        to look up which positions to finalize when a market resolves. A
+        single Polymarket market (``condition_id``) can have multiple
+        positions on it (e.g., the strategy opened several signals
+        against the same market) and each position can have one or more
+        legs. This method returns every open position that has at least
+        one open leg tied to the resolved market.
+
+        Args:
+            condition_id: The Polymarket condition id (market) that
+                has just resolved.
+
+        Returns:
+            The matching open :class:`Position` list, ordered by
+            ``opened_at`` desc (most recent first). Empty list if no
+            open position has a leg on this market.
+        """
+        cursor = await self._execute(
+            """
+            SELECT DISTINCT p.* FROM positions p
+            INNER JOIN position_legs l ON l.position_id = p.id
+            WHERE p.status = 'open'
+              AND l.condition_id = ?
+              AND l.status = 'open'
+            ORDER BY p.opened_at DESC, p.id DESC
+            """,
+            (condition_id,),
+        )
+        rows = await cursor.fetchall()
+        result: list[Position] = []
+        for pr in rows:
+            pos_row = dict(pr) if not isinstance(pr, dict) else pr
+            result.append(await self._build_position(pos_row))
+        return result
 
 
 __all__ = [
