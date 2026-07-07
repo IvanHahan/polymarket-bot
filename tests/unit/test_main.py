@@ -50,8 +50,8 @@ def _settings(
 class TestBuildServices:
     """Tests for the service registry builder."""
 
-    def test_registers_all_five_services(self) -> None:
-        """All five services (scheduler, trading, bot, monitor, watcher) are registered."""
+    def test_registers_all_six_services(self) -> None:
+        """All six services (scheduler, trading, bot, notifier, monitor, watcher) are registered."""
         with (
             patch("weather_forecast.main.start_scheduler") as mock_start,
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
@@ -81,9 +81,10 @@ class TestBuildServices:
         assert "scheduler" in registry
         assert "trading" in registry
         assert "operator_bot" in registry
+        assert "telegram_notifier" in registry
         assert "price_monitor" in registry
         assert "position_watcher" in registry
-        assert len(registry) == 5
+        assert len(registry) == 6
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.position_monitor.price_target_delta`` is passed in the config."""
