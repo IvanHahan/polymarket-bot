@@ -100,7 +100,7 @@ def format_positions(positions: list[Position]) -> str:
                 f"{idx}\\. {side_marker} *\\#{escape_md2(str(p.id))}* "
                 f"\\({escape_md2(leg.direction)}\\) "
                 f"\\| entry `{leg.entry_price:.4f}` {current} "
-                f"\\| cost `{leg.cost_usdc:g}` \\| {pnl_str}"
+                f"\\| cost `{leg.cost_usdc:g}` \\| {escape_md2(pnl_str)}"
             )
     lines.append("")
     lines.append(f"_Total:_ {len(positions)} open position{'s' if len(positions) != 1 else ''}")

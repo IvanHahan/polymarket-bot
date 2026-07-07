@@ -115,7 +115,7 @@ class TestFormatPositions:
         assert "0.5000" in out
         assert "0.5500" in out
         assert "📈" in out
-        assert "+$1.00" in out
+        assert "\\+$1\\.00" in out
 
     def test_shows_loss_emoji(self) -> None:
         """A position with negative PnL shows the loss emoji."""
@@ -186,7 +186,7 @@ class TestFormatPositions:
         )
         out = format_positions([p])
         assert "⚪" in out
-        assert "$0.00" in out
+        assert "$0\\.00" in out
 
     def test_pluralisation(self) -> None:
         """``Total:`` line uses ``position`` / ``positions`` correctly."""
