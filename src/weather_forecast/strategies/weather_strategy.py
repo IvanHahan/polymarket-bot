@@ -320,7 +320,7 @@ class WeatherStrategy(Strategy):
                 if factor is not None:
                     corrected[model_name] = apply_bias(forecast, factor)
                     logger.debug(
-                        "[%s] Applied bias correction for %s/%s: %.3f°C",
+                        "[{}] Applied bias correction for {}/{}: {:.3f}°C",
                         run_id,
                         city_cfg.name,
                         model_name,
@@ -354,7 +354,7 @@ class WeatherStrategy(Strategy):
             return list(filtered)
         except Exception as exc:  # noqa: BLE001
             logger.error(
-                "[%s] Market discovery failed for %s: %s",
+                "[{}] Market discovery failed for {}: {}",
                 run_id,
                 city_cfg.name,
                 exc,
@@ -377,7 +377,7 @@ class WeatherStrategy(Strategy):
 
         if market.bucket_temp is None:
             logger.debug(
-                "[%s] Skipping market %s: no bucket temperature",
+                "[{}] Skipping market {}: no bucket temperature",
                 run_id,
                 market.condition_id[:8],
             )
@@ -387,7 +387,7 @@ class WeatherStrategy(Strategy):
         target_date = self._resolve_target_date(market, ensemble)
         if target_date is None:
             logger.debug(
-                "[%s] Skipping market %s: no matching forecast date",
+                "[{}] Skipping market {}: no matching forecast date",
                 run_id,
                 market.condition_id[:8],
             )
@@ -402,7 +402,7 @@ class WeatherStrategy(Strategy):
             )
         except ValueError as exc:
             logger.warning(
-                "[%s] Ensemble computation failed for %s: %s",
+                "[{}] Ensemble computation failed for {}: {}",
                 run_id,
                 city_cfg.name,
                 exc,
@@ -428,7 +428,7 @@ class WeatherStrategy(Strategy):
             bucket_probs = map_to_buckets(distribution, buckets)
         except ValueError as exc:
             logger.warning(
-                "[%s] Bucket mapping failed for %s: %s",
+                "[{}] Bucket mapping failed for {}: {}",
                 run_id,
                 city_cfg.name,
                 exc,
@@ -441,7 +441,7 @@ class WeatherStrategy(Strategy):
 
         if forecast_prob is None:
             logger.debug(
-                "[%s] No matching bucket for market temp %.1f",
+                "[{}] No matching bucket for market temp {:.1f}",
                 run_id,
                 market.bucket_temp,
             )
@@ -507,7 +507,7 @@ class WeatherStrategy(Strategy):
                 no_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, no_token_id)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "[%s] Failed to get NO price for %s: %s",
+                    "[{}] Failed to get NO price for {}: {}",
                     run_id,
                     market.condition_id[:8],
                     exc,
@@ -515,7 +515,7 @@ class WeatherStrategy(Strategy):
                 return False
             if not (0.0 < no_price < 1.0):
                 logger.info(
-                    "[%s] Skipping %s: degenerate NO midpoint %.4f",
+                    "[{}] Skipping {}: degenerate NO midpoint {:.4f}",
                     run_id,
                     market.condition_id[:8],
                     no_price,
@@ -535,7 +535,7 @@ class WeatherStrategy(Strategy):
         )
         if f_kelly <= 0:
             logger.debug(
-                "[%s] Kelly <= 0 for %s: prob=%.4f price=%.4f",
+                "[{}] Kelly <= 0 for {}: prob={:.4f} price={:.4f}",
                 run_id,
                 market.condition_id[:8],
                 side_prob,
@@ -563,7 +563,7 @@ class WeatherStrategy(Strategy):
             },
         )
         logger.info(
-            "[%s] Signal emitted for %s: %s prob=%.4f price=%.4f kelly=%.4f",
+            "[{}] Signal emitted for {}: {} prob={:.4f} price={:.4f} kelly={:.4f}",
             run_id,
             market.condition_id[:8],
             signal,

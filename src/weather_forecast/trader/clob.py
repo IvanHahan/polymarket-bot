@@ -187,7 +187,7 @@ class ClobClientWrapper:
 
         mid = float(data.get("mid", 0.0))
         logger.debug(
-            "Midpoint price fetched: token_id=%s... price=%.4f",
+            "Midpoint price fetched: token_id={}... price={:.4f}",
             token_id[:8],
             mid,
         )
@@ -229,7 +229,7 @@ class ClobClientWrapper:
             liquidity += float(asks[0][1]) if len(asks[0]) > 1 else 0.0
 
         logger.debug(
-            "Order book depth fetched: token_id=%s... liquidity=%.2f",
+            "Order book depth fetched: token_id={}... liquidity={:.2f}",
             token_id[:8],
             liquidity,
         )
@@ -288,7 +288,7 @@ class ClobClientWrapper:
 
         if self._dry_run:
             logger.info(
-                "[DRY RUN] Would place %s order: token_id=%s... price=%.2f size=%.2f type=%s fee=%.4f",
+                "[DRY RUN] Would place {} order: token_id={}... price={:.2f} size={:.2f} type={} fee={:.4f}",
                 side,
                 token_id[:8],
                 price,
@@ -308,7 +308,7 @@ class ClobClientWrapper:
 
         # Live order placement via the official SDK.
         logger.info(
-            "Placing %s order: token_id=%s... price=%.2f size=%.2f type=%s fee=%.4f",
+            "Placing {} order: token_id={}... price={:.2f} size={:.2f} type={} fee={:.4f}",
             side,
             token_id[:8],
             price,
@@ -346,7 +346,7 @@ class ClobClientWrapper:
         filled = float(resp.get("takingAmount", 0.0)) if isinstance(resp, dict) else 0.0
 
         logger.info(
-            "Order placed: order_id=%s status=%s filled=%.2f",
+            "Order placed: order_id={} status={} filled={:.2f}",
             order_id[:16] if order_id else "n/a",
             status,
             filled,
@@ -427,7 +427,7 @@ class ClobClientWrapper:
 
         if self._dry_run:
             logger.info(
-                "[DRY RUN] Would place %s market order: token_id=%s... amount=%.2f type=%s fee=%.4f",
+                "[DRY RUN] Would place {} market order: token_id={}... amount={:.2f} type={} fee={:.4f}",
                 side,
                 token_id[:8],
                 amount,
@@ -445,7 +445,7 @@ class ClobClientWrapper:
             )
 
         logger.info(
-            "Placing %s market order: token_id=%s... amount=%.2f type=%s fee=%.4f",
+            "Placing {} market order: token_id={}... amount={:.2f} type={} fee={:.4f}",
             side,
             token_id[:8],
             amount,
@@ -503,7 +503,7 @@ class ClobClientWrapper:
             exec_price = est_price
 
         logger.info(
-            "Market order placed: order_id=%s status=%s filled=%.2f price=%.4f",
+            "Market order placed: order_id={} status={} filled={:.2f} price={:.4f}",
             order_id[:16] if order_id else "n/a",
             status,
             filled,
@@ -602,7 +602,7 @@ class ClobClientWrapper:
             sleep_seconds = _REQUEST_WINDOW_SECONDS - (now - oldest)
             if sleep_seconds > 0:
                 logger.debug(
-                    "Rate limit reached (%d/%d req). Sleeping %.2fs",
+                    "Rate limit reached ({}/{} req). Sleeping {:.2f}s",
                     len(self._request_timestamps),
                     _MAX_REQUESTS_PER_MINUTE,
                     sleep_seconds,

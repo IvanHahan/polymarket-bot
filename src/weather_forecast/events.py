@@ -239,7 +239,7 @@ class EventBus:
             except Exception:
                 self._failed_emits += 1
                 logger.exception(
-                    "EventBus: handler for %r raised",
+                    "EventBus: handler for {!r} raised",
                     event_type,
                 )
         for listener in self._listeners.get(event_type, ()):
@@ -253,7 +253,7 @@ class EventBus:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 logger.warning(
-                    "EventBus: no loop available for async handler %r — dropping",
+                    "EventBus: no loop available for async handler {!r} — dropping",
                     handler.__name__,
                 )
                 return

@@ -225,8 +225,12 @@ class TradingService(Service):
         self._mark_starting()
         self._bus.set_loop()
         self._listeners = [
-            self._bus.add_listener("Trading Service", EventType.POSITION_OPEN_REQUEST, self._on_open_request),
-            self._bus.add_listener("Trading Service", EventType.POSITION_CLOSE, self._on_close_request),
+            self._bus.add_listener(
+                "Trading Service", EventType.POSITION_OPEN_REQUEST, self._on_open_request
+            ),
+            self._bus.add_listener(
+                "Trading Service", EventType.POSITION_CLOSE, self._on_close_request
+            ),
         ]
         self._mark_running()
         logger.info("TradingService: subscribed and running")
@@ -298,7 +302,7 @@ class TradingService(Service):
             open_count = await crud.count_open()
             if open_count >= self._config.max_open_positions:
                 logger.info(
-                    "TradingService: skip open run=%s (open positions %d >= max %d)",
+                    "TradingService: skip open run={} (open positions {} >= max {})",
                     req.run_id[:8],
                     open_count,
                     self._config.max_open_positions,
@@ -311,7 +315,7 @@ class TradingService(Service):
                 already = await crud.has_open_leg_for_token(leg.condition_id, leg.token_id)
                 if already:
                     logger.info(
-                        "TradingService: drop leg token=%s (already open)",
+                        "TradingService: drop leg token={} (already open)",
                         leg.token_id[:8],
                     )
                     continue
@@ -349,7 +353,7 @@ class TradingService(Service):
                     shares = 0.0
                 if shares <= 0:
                     logger.warning(
-                        "TradingService: could not derive shares for token=%s (cost=%.2f, entry=%.4f)",
+                        "TradingService: could not derive shares for token={} (cost={:.2f}, entry={:.4f})",
                         leg.token_id[:8],
                         cost_usdc,
                         entry_price,
@@ -420,14 +424,14 @@ class TradingService(Service):
             position = await crud.get_by_id(req.position_id)
             if position is None:
                 logger.warning(
-                    "TradingService: position %d does not exist",
+                    "TradingService: position {} does not exist",
                     req.position_id,
                 )
                 return
             open_legs = [leg for leg in position.legs if leg.status == "open"]
             if not open_legs:
                 logger.warning(
-                    "TradingService: position %d has no open legs",
+                    "TradingService: position {} has no open legs",
                     req.position_id,
                 )
                 return
@@ -492,7 +496,7 @@ class TradingService(Service):
             )
         except Exception as exc:
             logger.exception(
-                "TradingService: place_market_order raised for token=%s: %s",
+                "TradingService: place_market_order raised for token={}: {}",
                 token_id[:8],
                 exc,
             )
@@ -500,7 +504,7 @@ class TradingService(Service):
 
         if result.status not in SUCCESS_ORDER_STATUSES:
             logger.warning(
-                "TradingService: order rejected token=%s status=%s",
+                "TradingService: order rejected token={} status={}",
                 token_id[:8],
                 result.status,
             )
@@ -547,7 +551,7 @@ class TradingService(Service):
             await crud.close_leg(leg_id, exit_price, additional_fees=close_fee)
         except Exception as exc:
             logger.exception(
-                "TradingService: failed to close leg %d (position %d): %s",
+                "TradingService: failed to close leg {} (position {}): {}",
                 leg_id,
                 position_id,
                 exc,
@@ -558,13 +562,13 @@ class TradingService(Service):
             await crud.maybe_close(position_id)
         except Exception as exc:
             logger.exception(
-                "TradingService: maybe_close_position failed for %d: %s",
+                "TradingService: maybe_close_position failed for {}: {}",
                 position_id,
                 exc,
             )
 
         logger.info(
-            "TradingService: closed leg %d (position %d) at %.4f (close_fee=%.4f)",
+            "TradingService: closed leg {} (position {}) at {:.4f} (close_fee={:.4f})",
             leg_id,
             position_id,
             exit_price,

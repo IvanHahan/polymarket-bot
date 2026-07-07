@@ -224,7 +224,7 @@ class OperatorService:
             mid = await asyncio.to_thread(self._clob.get_midpoint_price, leg.token_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Operator: midpoint fetch failed for leg %d (token_id=%s...): %s",
+                "Operator: midpoint fetch failed for leg {} (token_id={}...): {}",
                 leg.id,
                 leg.token_id[:8],
                 exc,
@@ -233,7 +233,7 @@ class OperatorService:
 
         if not (0.01 <= mid <= 0.99):
             logger.warning(
-                "Operator: midpoint %.4f out of bounds for leg %d; ignoring",
+                "Operator: midpoint {:.4f} out of bounds for leg {}; ignoring",
                 mid,
                 leg.id,
             )
@@ -344,7 +344,7 @@ class OperatorService:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "Operator: CLOB place_market_order raised for leg %d: %s",
+                "Operator: CLOB place_market_order raised for leg {}: {}",
                 leg.id,
                 exc,
             )

@@ -57,7 +57,7 @@ def detect_edge(
 
     if diff > min_edge:
         logger.debug(
-            "Edge detected: BUY_YES (forecast=%.4f, market=%.4f, edge=%.4f)",
+            "Edge detected: BUY_YES (forecast={:.4f}, market={:.4f}, edge={:.4f})",
             forecast_prob,
             market_price,
             diff,
@@ -66,7 +66,7 @@ def detect_edge(
 
     if -diff > min_edge:
         logger.debug(
-            "Edge detected: BUY_NO (forecast=%.4f, market=%.4f, edge=%.4f)",
+            "Edge detected: BUY_NO (forecast={:.4f}, market={:.4f}, edge={:.4f})",
             forecast_prob,
             market_price,
             diff,
@@ -74,7 +74,7 @@ def detect_edge(
         return SignalDirection.BUY_NO
 
     logger.debug(
-        "No edge (forecast=%.4f, market=%.4f, diff=%.4f, min_edge=%.4f)",
+        "No edge (forecast={:.4f}, market={:.4f}, diff={:.4f}, min_edge={:.4f})",
         forecast_prob,
         market_price,
         diff,

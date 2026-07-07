@@ -373,7 +373,7 @@ class PositionMonitorService(Service):
                 await ws.send(json.dumps({**_SUBSCRIBE_TEMPLATE, "market": condition_id}))
             except Exception:
                 logger.debug(
-                    "PositionMonitor: failed to subscribe %s on active WS (will pick up on reconnect)",
+                    "PositionMonitor: failed to subscribe {} on active WS (will pick up on reconnect)",
                     condition_id[:8],
                 )
 
@@ -401,13 +401,13 @@ class PositionMonitorService(Service):
                         self._handle_message(message)
             except ConnectionClosed as exc:
                 logger.warning(
-                    "PositionMonitor: WS closed (%s); reconnecting in %.1fs",
+                    "PositionMonitor: WS closed ({}); reconnecting in {:.1f}s",
                     exc,
                     backoff,
                 )
             except Exception:
                 logger.exception(
-                    "PositionMonitor: WS loop error; reconnecting in %.1fs",
+                    "PositionMonitor: WS loop error; reconnecting in {:.1f}s",
                     backoff,
                 )
             finally:

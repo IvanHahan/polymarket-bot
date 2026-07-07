@@ -72,7 +72,7 @@ def compute_kelly_fraction(
     f_kelly = kelly * fraction
 
     logger.debug(
-        "Kelly calc: prob=%.4f price=%.4f odds=%.4f kelly=%.4f f_kelly=%.4f",
+        "Kelly calc: prob={:.4f} price={:.4f} odds={:.4f} kelly={:.4f} f_kelly={:.4f}",
         forecast_prob,
         market_price,
         b,

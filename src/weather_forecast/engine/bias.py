@@ -111,7 +111,7 @@ def compute_bias(
     if sample_size < MIN_OVERLAP_DAYS:
         logger.warning(
             "Insufficient overlap for bias computation: "
-            "city=%s, model=%s, overlap=%d (minimum=%d). "
+            "city={}, model={}, overlap={} (minimum={}). "
             "Falling back to zero bias.",
             forecast.city,
             forecast.model_name,
@@ -195,7 +195,7 @@ def compute_bias_for_ensemble(
             results.append(factor)
         except ValueError as exc:
             logger.warning(
-                "Skipping bias for %s/%s: %s",
+                "Skipping bias for {}/{}: {}",
                 forecast.city,
                 forecast.model_name,
                 exc,

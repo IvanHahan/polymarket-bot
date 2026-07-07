@@ -161,7 +161,7 @@ class BiasRecalculationJob(Job):
                         }
                     )
                     logger.info(
-                        "Bias recalculation OK for %s: %d factor(s)",
+                        "Bias recalculation OK for {}: {} factor(s)",
                         city_name,
                         len(factors),
                     )
@@ -178,7 +178,7 @@ class BiasRecalculationJob(Job):
 
         any_success = any(r["success"] for r in results)
         logger.info(
-            "Bias recalculation complete: %d/%d city(s) succeeded",
+            "Bias recalculation complete: {}/{} city(s) succeeded",
             sum(1 for r in results if r["success"]),
             len(results),
         )
