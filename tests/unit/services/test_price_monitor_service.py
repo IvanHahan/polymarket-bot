@@ -988,35 +988,42 @@ class _CommitTrackingConn:
         self.closes += 1
 
 
-class TestPersistLegPriceCommits:
-    """Regression: ``_persist_leg_price`` must call ``commit`` before ``close``.
+class TestPersistLegPriceWritesRedis:
+    """Regression: ``_persist_leg_price`` writes the live midpoint to Redis.
 
-    The PostgreSQL backend ships with ``autocommit=False`` and
-    ``conn.close()`` does not commit. The price monitor's fire-and-forget
-    price persist previously did ``UPDATE`` + ``close`` with no
-    ``commit`` in between, so on the live DB every tick was rolled back
-    and the operator UI saw PnL frozen on the entry price.
+    The legacy test asserted the ``position_legs.current_price``
+    DB write happened. The current design writes to Redis
+    instead — the ``position_legs.current_price`` column is no
+    longer touched by the price monitor. The DB is touched
+    only at open (entry price) and close (exit price).
     """
 
-    async def test_persist_leg_price_commits_before_close(self) -> None:
-        svc = PositionMonitorService(PriceMonitorConfig())
-        fake = _CommitTrackingConn()
+    async def test_persist_leg_price_writes_to_redis(self) -> None:
+        import fakeredis.aioredis
 
-        async def fake_get_conn(*_args: Any, **_kwargs: Any) -> _CommitTrackingConn:
-            return fake
+        from weather_forecast.services.pnl_cache import PnlCache
 
-        with patch(
-            "weather_forecast.services.position_monitor.async_connection.get_async_connection",
-            fake_get_conn,
-        ):
-            await svc._persist_leg_price(leg_id=42, price=0.55)
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
+        svc = PositionMonitorService(PriceMonitorConfig(), pnl_cache=pnl_cache)
 
-        assert fake.commits == 1, "expected exactly one commit (postgres autocommit=False)"
-        assert fake.closes == 1, "expected exactly one close after commit"
-        # The UPDATE was issued
-        assert any("UPDATE position_legs" in sql for sql, _ in fake.executes)
-        # The UPDATE params carry the (price, leg_id) tuple in that
-        # order: ``update_leg_price`` writes ``SET current_price = ?
-        # WHERE id = ?`` so the positional params are (price, leg_id).
-        update_params = [params for sql, params in fake.executes if "UPDATE position_legs" in sql]
-        assert update_params == [(0.55, 42)]
+        await svc._persist_leg_price(leg_id=42, price=0.55)
+
+        # The midpoint was published to Redis.
+        cached = await pnl_cache.read(42)
+        assert cached == pytest.approx(0.55)
+        await fake_redis.aclose()
+
+    async def test_persist_leg_price_is_noop_when_no_cache(self) -> None:
+        """No ``PnlCache`` injected → no write at all (not even to the DB).
+
+        Documents the contract: a unit test that constructs the
+        monitor without a cache (e.g. for testing the WS protocol
+        in isolation) does not see any side effect from the
+        price persist. The DB column for ``current_price`` is
+        no longer touched by the monitor; the trading service
+        writes ``exit_price`` on close.
+        """
+        svc = PositionMonitorService(PriceMonitorConfig())  # no pnl_cache
+        # Must not raise even though there's no cache to write to.
+        await svc._persist_leg_price(leg_id=42, price=0.55)

@@ -31,6 +31,8 @@ from weather_forecast.operator.models import (
     CloseResults,
     StatisticsView,
 )
+from weather_forecast.services.pnl_cache import PnlCache
+from weather_forecast.services.position_enricher import PositionEnricher
 
 if TYPE_CHECKING:
     from weather_forecast.trader.clob import ClobClientWrapper
@@ -58,6 +60,8 @@ class OperatorService:
         *,
         price_target_delta: float,
         clob: ClobClientWrapper,
+        pnl_cache: PnlCache | None = None,
+        enricher: PositionEnricher | None = None,
     ) -> None:
         """Initialise the service.
 
@@ -68,9 +72,20 @@ class OperatorService:
                 sync; the service wraps its calls in
                 :func:`asyncio.to_thread` when invoked from the async
                 methods.
+            pnl_cache: The :class:`PnlCache` used by the manual
+                Refresh button to publish a freshly-fetched
+                midpoint to Redis. ``None`` in unit tests; the
+                service then falls back to a no-op.
+            enricher: The :class:`PositionEnricher` that merges
+                Redis PnL prices into DB-loaded positions. When
+                provided, every read goes through the enricher
+                so the operator UI sees live P&L. ``None`` in
+                unit tests that don't care about the live view.
         """
         self._price_target_delta = price_target_delta
         self._clob = clob
+        self._pnl_cache = pnl_cache
+        self._enricher = enricher
 
     @property
     def price_target_delta(self) -> float:
@@ -93,6 +108,12 @@ class OperatorService:
         carries its legs (a list of :class:`PositionLeg`); for
         today's single-leg strategies the list has one entry.
 
+        When a :class:`PositionEnricher` was injected, the
+        returned positions are enriched with the live midpoint
+        from Redis so the operator UI sees up-to-the-second
+        PnL. The DB is the system of record; Redis is the
+        live overlay.
+
         Returns:
             List of :class:`Position`, ordered most-recently-opened
             first.
@@ -100,18 +121,30 @@ class OperatorService:
         conn = await async_connection.get_async_connection()
         try:
             crud = PositionCrud(conn)
-            return await crud.get_open_positions()
+            positions = await crud.get_open_positions()
         finally:
             await conn.close()
+        if self._enricher is not None:
+            return await self._enricher.enrich_many(positions)
+        return positions
 
     async def get_position(self, position_id: int) -> Position | None:
-        """Return a single position by id (any status), or ``None`` if not found."""
+        """Return a single position by id (any status), or ``None`` if not found.
+
+        Enriched with the live midpoint from Redis when a
+        :class:`PositionEnricher` was injected.
+        """
         conn = await async_connection.get_async_connection()
         try:
             crud = PositionCrud(conn)
-            return await crud.get_by_id(position_id)
+            position = await crud.get_by_id(position_id)
         finally:
             await conn.close()
+        if position is None:
+            return None
+        if self._enricher is not None:
+            return await self._enricher.enrich(position)
+        return position
 
     # ------------------------------------------------------------------
     # Statistics
@@ -171,6 +204,8 @@ class OperatorService:
             closed_positions = await crud.get_closed_positions()
         finally:
             await conn.close()
+        if self._enricher is not None:
+            open_positions = await self._enricher.enrich_many(open_positions)
 
         unrealized = 0.0
         open_fees = 0.0
@@ -212,13 +247,24 @@ class OperatorService:
     # ------------------------------------------------------------------
 
     async def _fetch_and_update_current_price(self, leg: PositionLeg) -> float | None:
-        """Best-effort: read the CLOB midpoint and cache it on the leg row.
+        """Best-effort: read the CLOB midpoint and publish it to Redis.
+
+        Replaces the legacy ``position_legs.current_price`` DB
+        write. The midpoint is the source of truth for the
+        live PnL; Redis is the live cache; the DB's
+        ``current_price`` column stays at the entry price for
+        open legs and the trading service writes ``exit_price``
+        on close.
 
         Args:
             leg: The leg to refresh.
 
         Returns:
-            The fetched midpoint, or ``None`` if the call failed.
+            The fetched midpoint, or ``None`` if the call
+            failed. The leg's in-memory ``current_price`` is
+            also patched in place (so the close path that
+            called this method sees the fresh value without
+            re-reading Redis).
         """
         try:
             mid = await asyncio.to_thread(self._clob.get_midpoint_price, leg.token_id)
@@ -239,13 +285,12 @@ class OperatorService:
             )
             return None
 
-        conn = await async_connection.get_async_connection()
-        try:
-            crud = PositionCrud(conn)
-            await crud.update_leg_price(leg.id, mid)
-            await conn.commit()
-        finally:
-            await conn.close()
+        if self._pnl_cache is not None:
+            await self._pnl_cache.write(leg.id, mid)
+        # Patch the in-memory leg so the caller (and any code
+        # holding a reference) sees the fresh value without
+        # going through the enricher.
+        object.__setattr__(leg, "current_price", mid)
         return mid
 
     async def close_position_manual(self, position_id: int) -> CloseResult:
@@ -375,6 +420,11 @@ class OperatorService:
             await conn.commit()
         finally:
             await conn.close()
+        # Drop the cached midpoint so the next refresh doesn't
+        # show stale data. The DB's ``exit_price`` is now the
+        # source of truth for this leg.
+        if self._pnl_cache is not None:
+            await self._pnl_cache.clear(leg.id)
 
         return CloseResult(
             position_id=leg.position_id,

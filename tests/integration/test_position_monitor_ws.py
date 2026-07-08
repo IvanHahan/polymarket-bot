@@ -444,15 +444,27 @@ async def test_unknown_event_type_does_not_crash(
 
 
 @pytest.mark.integration
-async def test_persists_price_to_db(
+async def test_persists_price_to_redis(
     ws_server: MockWSServer, db_file: str, patch_clob_url: None
 ) -> None:
-    """The fire-and-forget price persist must write to the DB so the
-    operator UI sees live P&L on refresh. Exercises the postgres
-    autocommit=False commit-before-close fix end-to-end.
+    """The fire-and-forget price persist must publish the live midpoint to Redis.
+
+    Replaces the legacy ``position_legs.current_price`` DB
+    write. Redis is the live PnL cache; the DB column for
+    ``current_price`` is no longer touched by the monitor
+    (the trading service writes ``exit_price`` on close).
+    The operator UI's next refresh reads the Redis value
+    via :class:`PositionEnricher`.
     """
+    import fakeredis.aioredis
+
+    from weather_forecast.services.pnl_cache import PnlCache
+
+    fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
+
     _, leg_id = await _insert_position(token_id="tk-int-1", entry_price=0.50)
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(), pnl_cache=pnl_cache)
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -466,15 +478,16 @@ async def test_persists_price_to_db(
                 }
             ]
         )
-        # Poll the DB until the persist lands (it's fire-and-forget)
+        # Poll the Redis cache until the persist lands (fire-and-forget).
         price: float | None = None
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
-            price = await _read_leg_current_price(leg_id)
+            price = await pnl_cache.read(leg_id)
             if price is not None:
                 break
             await asyncio.sleep(0.02)
         assert price == pytest.approx(0.5)
+        await fake_redis.aclose()
     finally:
         await svc.stop()
 

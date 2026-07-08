@@ -127,6 +127,12 @@ class Settings(BaseSettings):
     # Database
     database_url: str = Field(default="sqlite:///data/trades.db")
 
+    # Redis (PnL cache + position lock). The default points at a
+    # local redis; the docker-compose stack overrides this to
+    # ``redis://redis:6379/0`` so the bot and redis share the
+    # compose network.
+    redis_url: str = Field(default="redis://localhost:6379/0")
+
     # Logging
     log_level: Literal["DEBUG", "INFO", "WARN", "ERROR"] = "INFO"
     log_format: Literal["json", "text"] = "json"

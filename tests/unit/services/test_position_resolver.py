@@ -1168,3 +1168,154 @@ class TestRedeemFlow:
             finally:
                 await svc.stop()
 
+
+# ===========================================================================
+# Redis lock on resolve (cross-service deadlock prevention)
+# ===========================================================================
+
+
+class TestRedisLockOnResolve:
+    """``_check_position`` acquires a Redis lock for the position.
+
+    The lock prevents the trading service from racing the
+    resolver on the same parent row. The trading service is
+    bus-serialized, but cross-service races (trading vs
+    resolver) still need DB-level coordination. The lock
+    spans the leg writes and the on-chain redeem pass.
+    """
+
+    @pytest.fixture
+    def fake_redis(self) -> Any:
+        import fakeredis.aioredis
+
+        return fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    async def _run_resolve_with_lock(
+        self,
+        redis_client: Any,
+        *,
+        winning_outcome: str = "YES",
+    ) -> tuple[Any, Any]:
+        """Run ``_check_position`` with a resolver that has ``redis`` injected.
+
+        Returns ``(fake_redis, position)``.
+        """
+        gamma = _FakeGamma()
+        gamma.set_responses(
+            {"cond-A": _resolution("cond-A", winning_outcome=winning_outcome)}
+        )
+        from weather_forecast.services.redeemer import MockRedeemer
+
+        mr = MockRedeemer()
+        pos = _position(
+            position_id=55,
+            run_id="r55",
+            legs=[_leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(
+                ResolverConfig(), gamma, redeemer=mr, redis=redis_client
+            )
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+            finally:
+                await svc.stop()
+        return redis_client, pos
+
+    async def test_resolve_acquires_and_releases_lock(
+        self, fake_redis: Any
+    ) -> None:
+        from weather_forecast.db import position_lock
+
+        await self._run_resolve_with_lock(fake_redis)
+        # The lock was acquired and released by the resolve flow.
+        assert (await fake_redis.exists(position_lock._key(55))) == 0
+
+    async def test_resolve_waits_for_existing_lock(
+        self, fake_redis: Any
+    ) -> None:
+        """A pre-existing lock is respected: the resolve flow waits."""
+        import asyncio
+        import time
+
+        from weather_forecast.db import position_lock
+
+        # Pre-acquire the lock for position 55.
+        holder = await position_lock.acquire(fake_redis, 55)
+
+        async def release_holder() -> None:
+            await asyncio.sleep(0.05)
+            await holder.release()
+
+        release_task = asyncio.create_task(release_holder())
+        start = time.monotonic()
+        await self._run_resolve_with_lock(fake_redis)
+        elapsed = time.monotonic() - start
+        await release_task
+
+        # The resolve waited for the holder to release (~50ms).
+        assert elapsed >= 0.04
+
+    async def test_resolve_skips_on_lock_timeout(
+        self, fake_redis: Any
+    ) -> None:
+        """A long-held lock makes the resolve give up and retry on the next tick.
+
+        The resolver's ``_check_position`` calls
+        ``position_lock.acquire`` with the default 5s
+        timeout. We patch the module-level ``acquire`` symbol
+        to delegate to the real one with a 50ms timeout so the
+        test runs fast. The lock is held by ``holder``, so the
+        patched acquire times out and the resolve flow
+        returns without writing to the DB.
+        """
+        from weather_forecast.db import position_lock
+
+        # Save the real acquire before patching, then wrap it with
+        # a short-timeout version. The wrapper calls the real
+        # function (saved in the closure) so the patch doesn't
+        # recurse into itself.
+        real_acquire = position_lock.acquire
+
+        async def short_acquire(
+            redis: Any, position_id: int, **_kwargs: Any
+        ) -> Any:
+            return await real_acquire(redis, position_id, timeout=0.05)
+
+        # Pre-acquire the lock for longer than the test will wait.
+        holder = await position_lock.acquire(fake_redis, 55)
+        try:
+            gamma = _FakeGamma()
+            gamma.set_responses(
+                {"cond-A": _resolution("cond-A", winning_outcome="YES")}
+            )
+            from weather_forecast.services.redeemer import MockRedeemer
+
+            mr = MockRedeemer()
+            pos = _position(
+                position_id=55,
+                run_id="r55",
+                legs=[
+                    _leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)
+                ],
+            )
+            with _patched_db([pos]):
+                svc = PositionResolverService(
+                    ResolverConfig(), gamma, redeemer=mr, redis=fake_redis
+                )
+                await svc.start()
+                try:
+                    # Patch acquire to use a short timeout. The
+                    # resolve will time out and return without
+                    # writing to the DB.
+                    with patch.object(position_lock, "acquire", short_acquire):
+                        await svc._check_position(pos, gamma.responses["cond-A"])
+                    # The mock redeemer should not have been called
+                    # — the resolve skipped on the lock timeout.
+                    assert mr.calls == []
+                finally:
+                    await svc.stop()
+        finally:
+            await holder.release()
+

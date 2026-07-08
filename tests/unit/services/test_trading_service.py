@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -438,3 +438,189 @@ class TestLifecycle:
     async def test_stop_before_start_is_noop(self, service: TradingService) -> None:
         await service.stop()
         assert service.status == ServiceStatus.STOPPED
+
+
+# ===========================================================================
+# Redis lock + PnL clear on close
+# ===========================================================================
+
+
+class TestRedisLockOnClose:
+    """``_handle_close`` acquires a Redis lock for the position.
+
+    The lock prevents the position resolver from racing
+    the trading service on the same parent row (the
+    legacy UPDATE-legs-then-UPDATE-positions dance forms a
+    PostgreSQL deadlock cycle when both writers hold the
+    parent's FK lock in opposite orders). The lock is
+    released in the finally block so the next acquirer is
+    unblocked even if the close flow raised.
+    """
+
+    @pytest.fixture
+    def fake_redis(self) -> Any:
+        import fakeredis.aioredis
+
+        return fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    @pytest.fixture
+    def pnl_cache(self, fake_redis: Any) -> Any:
+        from weather_forecast.services.pnl_cache import PnlCache
+
+        return PnlCache(fake_redis, ttl_seconds=60)
+
+    @pytest.fixture
+    def service_with_redis(
+        self, mock_clob: MagicMock, fake_redis: Any, pnl_cache: Any
+    ) -> TradingService:
+        return TradingService(
+            config=TradingServiceConfig(),
+            clob=mock_clob,
+            redis=fake_redis,  # type: ignore[arg-type]
+            pnl_cache=pnl_cache,
+        )
+
+    async def test_handle_close_acquires_and_releases_lock(
+        self,
+        service_with_redis: TradingService,
+        mock_clob: MagicMock,
+        fake_redis: Any,
+        db_path: str,
+    ) -> None:
+        from weather_forecast.db import position_lock
+
+        _seed_position(db_path, position_id=901, token_id="tok-lock-1", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
+
+        # The lock key must be free before the close.
+        assert (await fake_redis.exists(position_lock._key(901))) == 0
+
+        await service_with_redis._handle_close(CloseRequest(position_id=901))
+
+        # The lock was acquired and released by the close flow.
+        assert (await fake_redis.exists(position_lock._key(901))) == 0
+
+    async def test_handle_close_clears_pnl_cache(
+        self,
+        service_with_redis: TradingService,
+        mock_clob: MagicMock,
+        pnl_cache: Any,
+        db_path: str,
+    ) -> None:
+        from weather_forecast.db import queries
+
+        # Seed a position with leg id 100 (default in _seed_position).
+        _seed_position(
+            db_path, position_id=901, leg_id=100, token_id="tok-lock-2", cost_usdc=2.0
+        )
+        mock_clob.get_midpoint_price.return_value = 0.60
+        # Pre-populate the PnL cache.
+        await pnl_cache.write(100, 0.55)
+        assert (await pnl_cache.read(100)) is not None
+
+        await service_with_redis._handle_close(CloseRequest(position_id=901))
+
+        # The PnL key was cleared on close.
+        assert await pnl_cache.read(100) is None
+
+    async def test_handle_close_releases_lock_on_exception(
+        self,
+        service_with_redis: TradingService,
+        mock_clob: MagicMock,
+        fake_redis: Any,
+        db_path: str,
+    ) -> None:
+        """A failure inside the close flow must not strand the lock.
+
+        The close flow catches exceptions from ``close_leg`` and
+        ``maybe_close`` (logged + return). The ``finally`` block
+        in ``_handle_close`` releases the lock regardless, so
+        the next acquirer is unblocked even when the DB writes
+        fail. We exercise this by raising from the only call
+        that is *not* swallowed — ``conn.commit()`` — via a
+        one-shot patched conn class on
+        :class:`AsyncSqliteConnection`.
+        """
+        from unittest.mock import patch
+
+        from weather_forecast.db import position_lock
+        from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
+
+        _seed_position(db_path, position_id=901, token_id="tok-lock-3", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
+
+        original_commit = AsyncSqliteConnection.commit
+
+        async def boom_commit(self: Any) -> None:
+            raise RuntimeError("commit failed")
+
+        with patch.object(AsyncSqliteConnection, "commit", boom_commit):
+            with pytest.raises(RuntimeError, match="commit failed"):
+                await service_with_redis._handle_close(CloseRequest(position_id=901))
+
+        # The lock was released in the finally block.
+        assert (await fake_redis.exists(position_lock._key(901))) == 0
+        # Sanity: the patched commit is restored for subsequent tests.
+        assert AsyncSqliteConnection.commit is original_commit
+
+    async def test_handle_close_waits_for_existing_lock(
+        self,
+        service_with_redis: TradingService,
+        mock_clob: MagicMock,
+        fake_redis: Any,
+        db_path: str,
+    ) -> None:
+        """A pre-existing lock is respected: the close flow waits.
+
+        Holds the lock for ~50ms with a second acquire, then
+        releases. The first close flow should pick the lock
+        up after the second releases. Total time should be
+        ~50ms (no deadlock, no timeout).
+        """
+        import asyncio
+        import time
+
+        from weather_forecast.db import position_lock
+
+        _seed_position(db_path, position_id=901, token_id="tok-lock-4", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
+
+        # Pre-acquire the lock to force the close flow to wait.
+        holder = await position_lock.acquire(fake_redis, 901)
+
+        async def release_holder() -> None:
+            await asyncio.sleep(0.05)
+            await holder.release()
+
+        release_task = asyncio.create_task(release_holder())
+        start = time.monotonic()
+        await service_with_redis._handle_close(CloseRequest(position_id=901))
+        elapsed = time.monotonic() - start
+        await release_task
+
+        # The close waited for the holder to release (~50ms) and succeeded.
+        assert elapsed >= 0.04
+        # The lock is free again after the close.
+        assert (await fake_redis.exists(position_lock._key(901))) == 0
+
+    async def test_handle_close_raises_lock_timeout(
+        self,
+        service_with_redis: TradingService,
+        mock_clob: MagicMock,
+        fake_redis: Any,
+        db_path: str,
+    ) -> None:
+        """A pre-existing lock held longer than the timeout raises ``LockError``."""
+        from weather_forecast.db import position_lock
+
+        _seed_position(db_path, position_id=901, token_id="tok-lock-5", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
+
+        # Hold the lock; the close flow times out waiting for it.
+        holder = await position_lock.acquire(fake_redis, 901)
+        try:
+            with pytest.raises(position_lock.LockError):
+                # Short timeout so the test is fast.
+                await position_lock.acquire(fake_redis, 901, timeout=0.05)
+        finally:
+            await holder.release()

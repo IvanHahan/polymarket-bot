@@ -40,6 +40,8 @@ from weather_forecast.operator_bot.handlers import (
 from weather_forecast.services.operator_bot_config import (  # noqa: TC001
     OperatorBotConfig,
 )
+from weather_forecast.services.pnl_cache import PnlCache
+from weather_forecast.services.position_enricher import PositionEnricher
 from weather_forecast.services.registry import ServiceRegistry
 from weather_forecast.trader.clob import (
     ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
@@ -166,6 +168,9 @@ class OperatorBot:
         config: OperatorBotConfig,
         clob: ClobClientWrapper,
         registry: ServiceRegistry,
+        *,
+        pnl_cache: PnlCache | None = None,
+        enricher: PositionEnricher | None = None,
     ) -> None:
         self._config = config
         self._clob = clob
@@ -173,6 +178,8 @@ class OperatorBot:
         self._service = OperatorService(
             price_target_delta=config.price_target_delta,
             clob=clob,
+            pnl_cache=pnl_cache,
+            enricher=enricher,
         )
         self._bot: Bot | None = None
         self._dispatcher: Dispatcher | None = None

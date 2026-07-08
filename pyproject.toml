@@ -34,6 +34,7 @@ dependencies = [
     "apscheduler>=3.10.0",
     "pyyaml>=6.0.0",
     "loguru",
+    "redis>=5.0.0",
 ]
 
 [project.optional-dependencies]
@@ -46,6 +47,7 @@ dev = [
     "mypy>=1.10.0",
     "types-pyyaml>=6.0.0",
     "websocket-server>=0.6.0",
+    "fakeredis[lua]>=2.20.0",
 ]
 
 [project.scripts]
@@ -86,6 +88,16 @@ indent-style = "space"
 # package — keeping the imports at module scope makes the runtime
 # wiring obvious in a single read.
 "src/weather_forecast/operator_bot/**/*.py" = ["TC001", "TC002", "TC003"]
+# Same justification for the service modules: Position / PositionLeg /
+# PnlCache / PositionEnricher are referenced from runtime method calls
+# (e.g. ``leg.gross_pnl``, ``self._pnl_cache.write(...)``,
+# ``self._enricher.enrich_many(...)``) as well as type hints. Keeping
+# the imports at module scope makes the wiring obvious.
+"src/weather_forecast/services/trading_service.py" = ["TC001", "TC002", "TC003"]
+"src/weather_forecast/services/position_monitor.py" = ["TC001", "TC002", "TC003"]
+"src/weather_forecast/services/position_resolver.py" = ["TC001", "TC002", "TC003"]
+"src/weather_forecast/operator/service.py" = ["TC001", "TC002", "TC003"]
+"src/weather_forecast/main.py" = ["TC001", "TC002", "TC003"]
 
 [tool.mypy]
 python_version = "3.12"
