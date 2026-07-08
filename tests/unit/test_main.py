@@ -41,6 +41,7 @@ def _settings(
             stop_loss_delta=stop_loss_delta,
         ),
         position_resolver=ResolverConfig(),
+        redis_url="redis://localhost:6379/0",
     )
 
 
@@ -57,6 +58,7 @@ class TestBuildServices:
         watcher) are registered."""
         with (
             patch("weather_forecast.main.start_scheduler") as mock_start,
+            patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
             patch("weather_forecast.services.telegrambot.OperatorBotService") as mock_bot_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
             patch(
@@ -71,6 +73,7 @@ class TestBuildServices:
             mock_scheduler = MagicMock()
             mock_scheduler.service_id = "scheduler"
             mock_start.return_value = mock_scheduler
+            mock_build_redis.return_value = MagicMock()
             mock_trade = MagicMock()
             mock_trade.service_id = "trading"
             mock_trade_cls.return_value = mock_trade
@@ -86,7 +89,7 @@ class TestBuildServices:
             mock_watcher = MagicMock()
             mock_watcher.service_id = "position_watcher"
             mock_watcher_cls.return_value = mock_watcher
-            registry = _build_services(_settings())
+            registry, _ = asyncio.run(_build_services(_settings()))
         assert "scheduler" in registry
         assert "trading" in registry
         assert "operator_bot" in registry
@@ -100,6 +103,7 @@ class TestBuildServices:
         """``settings.position_monitor.price_target_delta`` is passed in the config."""
         with (
             patch("weather_forecast.main.start_scheduler"),
+            patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
             patch(
                 "weather_forecast.services.position_monitor.PositionMonitorService"
             ) as mock_svc_cls,
@@ -107,10 +111,11 @@ class TestBuildServices:
             patch("weather_forecast.services.trading_service.TradingService"),
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
+            mock_build_redis.return_value = MagicMock()
             mock_svc = MagicMock()
             mock_svc.service_id = "price_monitor"
             mock_svc_cls.return_value = mock_svc
-            _build_services(_settings(price_target_delta=0.42))
+            asyncio.run(_build_services(_settings(price_target_delta=0.42)))
         args, _ = mock_svc_cls.call_args
         config = args[0]
         assert config.price_target_delta == 0.42
@@ -119,6 +124,7 @@ class TestBuildServices:
         """The watcher is constructed with the monitor instance."""
         with (
             patch("weather_forecast.main.start_scheduler"),
+            patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
             patch(
                 "weather_forecast.services.position_monitor.PositionMonitorService"
             ) as mock_mon_cls,
@@ -127,13 +133,14 @@ class TestBuildServices:
             patch("weather_forecast.services.trading_service.TradingService"),
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
+            mock_build_redis.return_value = MagicMock()
             mock_mon = MagicMock()
             mock_mon.service_id = "price_monitor"
             mock_mon_cls.return_value = mock_mon
             mock_watcher = MagicMock()
             mock_watcher.service_id = "position_watcher"
             mock_watcher_cls.return_value = mock_watcher
-            _build_services(_settings())
+            asyncio.run(_build_services(_settings()))
         args, _ = mock_watcher_cls.call_args
         assert args[0] is mock_mon
 
@@ -159,7 +166,7 @@ class TestAmainAsyncFlow:
             patch("weather_forecast.main.start_scheduler") as mock_start,
         ):
             mock_registry = AsyncMock()
-            mock_build.return_value = mock_registry
+            mock_build.return_value = (mock_registry, MagicMock())
             mock_scheduler = MagicMock()
             mock_start.return_value = mock_scheduler
 
@@ -186,7 +193,7 @@ class TestAmainAsyncFlow:
             patch("weather_forecast.main.start_scheduler") as mock_start,
         ):
             mock_registry = AsyncMock()
-            mock_build.return_value = mock_registry
+            mock_build.return_value = (mock_registry, MagicMock())
             mock_start.return_value = MagicMock()
 
             task = asyncio.create_task(amain())
@@ -220,7 +227,7 @@ class TestAmainAsyncFlow:
         ):
             mock_registry = AsyncMock()
             mock_registry.start_all.side_effect = RuntimeError("boot failed")
-            mock_build.return_value = mock_registry
+            mock_build.return_value = (mock_registry, MagicMock())
             mock_scheduler = MagicMock()
             mock_start.return_value = mock_scheduler
 

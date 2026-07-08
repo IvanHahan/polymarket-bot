@@ -1,23 +1,29 @@
 # docker-compose.yml — production stack for the Weather Forecast Trading Bot.
-# Authority: ADR-005 (docs/adrs/adr-005-postgres-deployment.md) and ADR-007
-# (docs/adrs/adr-007-in-process-operator-bot.md).
+# Authority: ADR-005 (docs/adrs/adr-005-postgres-deployment.md), ADR-007
+# (docs/adrs/adr-007-in-process-operator-bot.md), and the Redis-as-PnL-cache
+# decision (T-061 PR 8).
 #
-# Brings up two services from one shared `.env`:
+# Brings up three services from one shared `.env`:
 #   postgres : postgres:16-alpine, data on named volume `weather_pgdata`,
-#               health via `pg_isready`.
-#   bot      : the multi-stage image from ./Dockerfile, gated on postgres
-#               being healthy, forecast cache bind-mounted, auto-restarts.
-#               Runs the scheduler + (when OPERATOR__ENABLED=true) the
-#               operator bot in one process (ADR-007).
+#               health via `pg_isready`. System of record for positions.
+#   redis    : redis:7-alpine, data on named volume `weather_redisdata`,
+#               health via `redis-cli ping`. Live PnL cache + per-position
+#               lock. Single instance (no Redlock cluster — the bot is
+#               single-process for now).
+#   bot      : the multi-stage image from ./Dockerfile, gated on both
+#               postgres and redis being healthy, auto-restarts. Runs the
+#               scheduler + (when OPERATOR__ENABLED=true) the operator bot
+#               in one process (ADR-007).
 #
 # Quick start (operator):
 #   cp .env.example .env   # then edit POSTGRES_PASSWORD + wallet key
 #   docker compose up -d
-#   docker compose ps                          # both (healthy)
+#   docker compose ps                          # all three (healthy)
 #   docker compose exec postgres psql -U bot -d weather -c '\dt'
+#   docker compose exec redis redis-cli ping   # PONG
 #
 # Single `.env` strategy (operator decision 2026-06-11): the same file feeds
-# both services. `.env` is excluded from the image by `.dockerignore` and is
+# every service. `.env` is excluded from the image by `.dockerignore` and is
 # only ever read at runtime via `env_file`.
 
 services:
@@ -41,6 +47,24 @@ services:
       retries: 5
       start_period: 20s
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # No password: the redis service is on the compose network only
+    # (not exposed to the host). The bot connects via the internal
+    # ``redis:6379`` DNS name. For a public deploy, add
+    # ``--requirepass ${REDIS_PASSWORD}`` and the matching
+    # ``redis_url=redis://:password@redis:6379/0``.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    volumes:
+      - weather_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
   bot:
     build:
       context: .
@@ -51,10 +75,16 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       # Override the local-dev sqlite default (`.env.example`) so the containerized
       # bot talks to the compose postgres service. Creds interpolate from .env.
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      # Compose-network redis (overrides REDIS_URL from .env when set; the
+      # explicit override here keeps the bot on the same network as the
+      # redis service without requiring the operator to edit .env).
+      REDIS_URL: redis://redis:6379/0
     # Operator bot (T-045; see ADR-007): runs in-process with the scheduler
     # so it can read the in-memory GlobalScheduler singleton. Enable by
     # setting OPERATOR__ENABLED=true + token + chat id in .env; the bot
@@ -67,3 +97,4 @@ services:
 
 volumes:
   weather_pgdata:
+  weather_redisdata:

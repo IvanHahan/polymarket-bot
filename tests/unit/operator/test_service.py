@@ -1276,9 +1276,26 @@ class TestWritePathsCommit:
     after a manual close.
     """
 
-    async def test_fetch_and_update_current_price_commits(self, mock_clob: MagicMock) -> None:
-        """``_fetch_and_update_current_price`` must commit the price write."""
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+    async def test_fetch_and_update_current_price_writes_to_redis(
+        self, mock_clob: MagicMock
+    ) -> None:
+        """``_fetch_and_update_current_price`` must publish the midpoint to Redis.
+
+        Replaces the legacy DB-write regression: the live
+        midpoint now lives in Redis, not the ``position_legs``
+        row. The DB is touched only at open (entry price) and
+        close (exit price). The in-memory leg is also patched
+        so the caller sees the fresh value without re-reading.
+        """
+        import fakeredis.aioredis
+
+        from weather_forecast.services.pnl_cache import PnlCache
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
+        service = OperatorService(
+            price_target_delta=0.20, clob=mock_clob, pnl_cache=pnl_cache
+        )
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -1296,24 +1313,19 @@ class TestWritePathsCommit:
             status="open",
             opened_at="2026-07-04T00:00:00",
         )
-        fake = _CommitTrackingConn()
 
-        async def fake_get_conn(*_args: Any, **_kwargs: Any) -> _CommitTrackingConn:
-            return fake
-
-        from weather_forecast.db import async_connection as ac
-
-        with patch.object(ac, "get_async_connection", fake_get_conn):
-            result = await service._fetch_and_update_current_price(leg)
+        result = await service._fetch_and_update_current_price(leg)
 
         assert result == 0.50  # mock_clob default midpoint
-        assert fake.commits == 1, "expected exactly one commit (postgres autocommit=False)"
-        assert fake.closes == 1, "expected exactly one close after commit"
-        # The UPDATE was issued
-        assert any("UPDATE position_legs" in sql for sql, _ in fake.executes)
+        # The midpoint was published to Redis
+        cached = await pnl_cache.read(leg.id)
+        assert cached == pytest.approx(0.50)
+        # The in-memory leg was patched so the caller sees the fresh value
+        assert leg.current_price == pytest.approx(0.50)
+        await fake_redis.aclose()
 
     async def test_close_leg_commits(self, mock_clob: MagicMock) -> None:
-        """``_close_leg`` must commit the close write.
+        """``_close_leg`` must commit the close write and clear the Redis PnL key.
 
         Uses a commit-tracking fake connection that mirrors the
         production postgres shape (``close`` does NOT commit). Without
@@ -1321,10 +1333,22 @@ class TestWritePathsCommit:
         close and the leg stays "open" in the DB.
 
         ``_close_leg`` makes two writes: ``_fetch_and_update_current_price``
-        (UPDATE current_price) and ``close_leg`` (UPDATE status='closed',
-        exit_price, fees). Both must commit, so we expect 2 commits.
+        (publishes midpoint to Redis — no DB commit) and ``close_leg``
+        (UPDATE status='closed', exit_price, fees in the DB). Only
+        the ``close_leg`` DB write must commit on the postgres path.
+        The PnL Redis key is cleared on close so the next refresh
+        doesn't show stale data.
         """
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        import fakeredis.aioredis
+
+        from weather_forecast.services.pnl_cache import PnlCache
+
+        fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+        pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
+        await pnl_cache.write(1, 0.55)  # pre-existing cached price
+        service = OperatorService(
+            price_target_delta=0.20, clob=mock_clob, pnl_cache=pnl_cache
+        )
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -1353,15 +1377,158 @@ class TestWritePathsCommit:
             result = await service._close_leg(leg)
 
         assert result.success is True
-        # Two writes happen: midpoint cache update + close_leg.
-        # Both must commit on the postgres path; without these commits
-        # the position close was rolled back (the original bug).
-        assert fake.commits == 2, (
-            "expected two commits (midpoint update + close_leg) on the "
-            "postgres path; without them the position close is rolled back"
+        # Exactly one DB commit: the close_leg UPDATE. The midpoint
+        # update went to Redis (no DB write).
+        assert fake.commits == 1, (
+            "expected one commit (close_leg UPDATE) on the postgres path; "
+            "without it the position close is rolled back"
         )
-        assert fake.closes == 2, "expected one close per write"
+        assert fake.closes == 1, "expected one close after the commit"
         # The close UPDATE was issued and sets status='closed'
         assert any("status = 'closed'" in sql for sql, _ in fake.executes), (
             "close_leg must set status='closed'"
         )
+        # The Redis PnL key was cleared
+        assert await pnl_cache.read(1) is None
+        await fake_redis.aclose()
+
+
+# ===========================================================================
+# Enricher integration
+# ===========================================================================
+
+
+class TestEnricherIntegration:
+    """When a :class:`PositionEnricher` is injected, the operator service
+    uses live Redis PnL prices for every read.
+
+    The enricher is the read-side overlay on top of the DB: the
+    DB has the entry price (and ``exit_price`` once the leg is
+    closed), Redis has the live midpoint written by the price
+    monitor on every WS tick. The service enriches the DB-only
+    position with the Redis value before computing PnL.
+    """
+
+    @pytest.fixture
+    def fake_redis(self) -> Any:
+        import fakeredis.aioredis
+
+        return fakeredis.aioredis.FakeRedis(decode_responses=True)
+
+    @pytest.fixture
+    def pnl_cache(self, fake_redis: Any) -> Any:
+        from weather_forecast.services.pnl_cache import PnlCache
+
+        return PnlCache(fake_redis, ttl_seconds=60)
+
+    @pytest.fixture
+    def service_with_enricher(
+        self, mock_clob: MagicMock, pnl_cache: Any
+    ) -> OperatorService:
+        from weather_forecast.services.position_enricher import PositionEnricher
+
+        return OperatorService(
+            price_target_delta=0.20,
+            clob=mock_clob,
+            pnl_cache=pnl_cache,
+            enricher=PositionEnricher(pnl_cache=pnl_cache),
+        )
+
+    async def test_list_open_positions_enriched(
+        self,
+        service_with_enricher: OperatorService,
+        mock_clob: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """``list_open_positions`` patches ``current_price`` from Redis."""
+        from weather_forecast.db import async_connection as ac
+
+        temp_db = str(tmp_path / "enricher_list.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        try:
+            await _seed_open_position(
+                seed, position_id=1, current_price=0.50, entry_price=0.50, cost_usdc=2.0
+            )
+        finally:
+            await seed.close()
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+
+        # Pre-populate the PnL cache with a live price.
+        # The leg seeded above has id=1 (default in _seed_open_position).
+        await service_with_enricher._pnl_cache.write(1, 0.75)
+
+        positions = await service_with_enricher.list_open_positions()
+        assert len(positions) == 1
+        assert positions[0].legs[0].current_price == pytest.approx(0.75)
+
+    async def test_compute_statistics_uses_enriched_prices(
+        self,
+        service_with_enricher: OperatorService,
+        mock_clob: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """``compute_statistics`` reflects the live Redis PnL, not the DB entry price.
+
+        Position: YES leg, entry 0.50, cost 2.0, current DB 0.50.
+        Without enrichment, PnL = 2.0 * (0.50/0.50 - 1) = 0.
+        With Redis at 0.75, PnL = 2.0 * (0.75/0.50 - 1) = 1.0.
+        """
+        from weather_forecast.db import async_connection as ac
+
+        temp_db = str(tmp_path / "enricher_stats.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        try:
+            await _seed_open_position(
+                seed, position_id=1, current_price=0.50, entry_price=0.50, cost_usdc=2.0
+            )
+        finally:
+            await seed.close()
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+
+        # No Redis write → compute_statistics uses the DB value (PnL = 0).
+        view_db_only = await service_with_enricher.compute_statistics()
+        assert view_db_only.unrealized_pnl == 0.0
+
+        # Add a Redis write → compute_statistics uses the live value (PnL = 1.0).
+        await service_with_enricher._pnl_cache.write(1, 0.75)
+        view_enriched = await service_with_enricher.compute_statistics()
+        assert view_enriched.unrealized_pnl == pytest.approx(1.0)
+
+    async def test_get_position_enriched(
+        self,
+        service_with_enricher: OperatorService,
+        mock_clob: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        """``get_position`` patches ``current_price`` from Redis."""
+        from weather_forecast.db import async_connection as ac
+
+        temp_db = str(tmp_path / "enricher_get.db")
+        seed = await async_connection.get_async_connection(temp_db)
+        try:
+            await _seed_open_position(
+                seed, position_id=1, current_price=0.50, entry_price=0.50, cost_usdc=2.0
+            )
+        finally:
+            await seed.close()
+        monkeypatch.setattr(
+            ac,
+            "get_async_connection",
+            _make_patched_get_async_connection(temp_db, ac),
+        )
+
+        await service_with_enricher._pnl_cache.write(1, 0.65)
+        pos = await service_with_enricher.get_position(1)
+        assert pos is not None
+        assert pos.legs[0].current_price == pytest.approx(0.65)

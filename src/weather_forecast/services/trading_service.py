@@ -40,16 +40,21 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from weather_forecast.db import position_lock
 from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import EventType, Listener, get_bus
 from weather_forecast.models.position import PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
+from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
+    from redis.asyncio import Redis
+
     from weather_forecast.db.async_connection import AsyncConnection
+    from weather_forecast.db.position_lock import PositionLock
     from weather_forecast.trader.clob import ClobClientWrapper
 
 from loguru import logger
@@ -195,12 +200,26 @@ class TradingService(Service):
     Args:
         config: Service-specific configuration.
         clob: A configured :class:`ClobClientWrapper` (sync).
+        redis: The shared async Redis client. Used to
+            serialise close flows across processes via
+            :mod:`weather_forecast.db.position_lock`. When
+            ``None`` (test default) the service falls back
+            to a no-op lock — the in-process asyncio bus
+            is already a single-writer, so the cross-process
+            protection is not needed for unit tests.
+        pnl_cache: The :class:`PnlCache` used to clear
+            cached midpoint prices when a leg is closed
+            (so the operator's next refresh doesn't show
+            stale data). ``None`` in unit tests.
     """
 
     def __init__(
         self,
         config: TradingServiceConfig,
         clob: ClobClientWrapper,
+        *,
+        redis: Redis | None = None,
+        pnl_cache: PnlCache | None = None,
     ) -> None:
         super().__init__("trading", "Trading Service")
         self._config = config
@@ -214,6 +233,8 @@ class TradingService(Service):
         self._listeners: list[Listener] = []
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._open_lock = asyncio.Lock()
+        self._redis = redis
+        self._pnl_cache = pnl_cache
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -428,9 +449,20 @@ class TradingService(Service):
         Failures on individual legs are logged but do not abort the
         others. After all legs are closed the position aggregate is
         marked closed.
+
+        The entire close flow is wrapped in a Redis-backed
+        per-position lock so the
+        :class:`~weather_forecast.services.position_resolver.PositionResolverService`
+        cannot race the trading service on the same parent row
+        (the legacy "UPDATE legs then UPDATE positions" dance
+        forms a deadlock cycle on PostgreSQL when both writers
+        hold the parent's FK lock in opposite orders). The lock
+        is held across the CLOB orders and the DB writes so the
+        resolver cannot interleave between legs.
         """
         conn = await get_async_connection()
         crud = PositionCrud(conn)
+        lock: PositionLock | None = None
         try:
             position = await crud.get_by_id(req.position_id)
             if position is None:
@@ -447,25 +479,31 @@ class TradingService(Service):
                 )
                 return
 
-            for leg in open_legs:
-                exit_price = await self._resolve_exit_price_for_leg(leg)
-                if exit_price is None:
-                    continue
-                result = await self._place_order(
-                    leg.token_id, exit_price, leg.shares, "SELL", fee_rate=leg.fee_rate
-                )
-                if result is None:
-                    continue
-                close_fee = self._close_fee_for_leg_for_position(leg, exit_price)
-                await self._record_close_leg(
-                    conn,
-                    req.position_id,
-                    leg.id,
-                    exit_price,
-                    leg.token_id,
-                    leg.condition_id,
-                    close_fee,
-                )
+            if self._redis is not None:
+                lock = await position_lock.acquire(self._redis, req.position_id)
+            try:
+                for leg in open_legs:
+                    exit_price = await self._resolve_exit_price_for_leg(leg)
+                    if exit_price is None:
+                        continue
+                    result = await self._place_order(
+                        leg.token_id, exit_price, leg.shares, "SELL", fee_rate=leg.fee_rate
+                    )
+                    if result is None:
+                        continue
+                    close_fee = self._close_fee_for_leg_for_position(leg, exit_price)
+                    await self._record_close_leg(
+                        conn,
+                        req.position_id,
+                        leg.id,
+                        exit_price,
+                        leg.token_id,
+                        leg.condition_id,
+                        close_fee,
+                    )
+            finally:
+                if lock is not None:
+                    await lock.release()
         finally:
             await conn.close()
 
@@ -586,6 +624,11 @@ class TradingService(Service):
             close_fee,
         )
         await conn.commit()
+        # Drop the cached midpoint so the next refresh doesn't
+        # show stale data. The DB's ``exit_price`` is now the
+        # source of truth for this leg; Redis is no longer used.
+        if self._pnl_cache is not None:
+            await self._pnl_cache.clear(leg_id)
         self._bus.emit(
             EventType.POSITION_CLOSED,
             {

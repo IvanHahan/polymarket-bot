@@ -65,7 +65,7 @@ from loguru import logger
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from weather_forecast.db import async_connection
+from weather_forecast.db import async_connection, position_lock
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.models.resolution import MarketResolution, PositionResolutionEvent
@@ -73,6 +73,9 @@ from weather_forecast.services.redeemer import Redeemer, RedeemError
 from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
+    from redis.asyncio import Redis
+
+    from weather_forecast.db.position_lock import PositionLock
     from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.models.position import Position, PositionLeg
 
@@ -146,6 +149,13 @@ class PositionResolverService(Service):
             (with ``simulated=settings.clob.dry_run``) so the bot
             gets DRY_RUN parity out of the box; a future PR will add
             a real ``web3.py``-based redeemer.
+        redis: The shared async Redis client. Used to acquire
+            a per-position lock around the resolve flow so the
+            :class:`~weather_forecast.services.trading_service.TradingService`
+            cannot race the resolver on the same parent row.
+            ``None`` in unit tests (no lock is taken; the
+            in-process asyncio bus already serialises test
+            flows).
     """
 
     def __init__(
@@ -153,12 +163,15 @@ class PositionResolverService(Service):
         config: ResolverConfig,
         gamma: GammaClient,
         redeemer: Redeemer | None = None,
+        *,
+        redis: Redis | None = None,
     ) -> None:
         super().__init__("position_resolver", "Position Resolver")
         self._config = config
         self._gamma = gamma
         self._redeemer = redeemer
         self._bus = get_bus()
+        self._redis = redis
         self._positions_by_condition: dict[str, list[Position]] = {}
         self._poll_task: asyncio.Task[None] | None = None
         self._last_poll_at: datetime | None = None
@@ -445,10 +458,7 @@ class PositionResolverService(Service):
         if market_resolution.not_found:
             self._not_found_streak[condition_id] = self._not_found_streak.get(condition_id, 0) + 1
             streak = self._not_found_streak[condition_id]
-            if (
-                streak >= self._not_found_threshold
-                and condition_id not in self._unknown_emitted
-            ):
+            if streak >= self._not_found_threshold and condition_id not in self._unknown_emitted:
                 self._unknown_emitted.add(condition_id)
                 logger.warning(
                     "PositionResolver: condition {} not found on Gamma after {} "
@@ -530,6 +540,16 @@ class PositionResolverService(Service):
         :attr:`EventType.POSITION_RESOLVED` + :attr:`EventType.POSITION_CLOSED`
         bus events.
 
+        The entire resolve flow is wrapped in a Redis-backed
+        per-position lock (when ``redis`` was provided to the
+        constructor) so the
+        :class:`~weather_forecast.services.trading_service.TradingService`
+        cannot race the resolver on the same parent row — the
+        legacy "UPDATE legs then UPDATE positions" dance forms a
+        deadlock cycle on PostgreSQL when both writers hold the
+        parent's FK lock in opposite orders. The lock is held
+        across the leg writes and the on-chain redeem pass.
+
         Args:
             position: The position to finalise.
             market_resolution: The Gamma-sourced resolution for the
@@ -547,109 +567,128 @@ class PositionResolverService(Service):
         if not open_legs:
             return
 
-        # Decide per-leg outcomes and persist.
-        total_payout = 0.0
-        any_leg_resolved = False
-        # Track winning legs separately for the on-chain redeem
-        # pass (after all DB writes, so a redeem failure doesn't
-        # leave the DB in an inconsistent state).
-        winning_legs: list[PositionLeg] = []
-        for leg in open_legs:
-            if leg.condition_id != market_resolution.condition_id:
-                # Multi-leg position with a leg on a different market;
-                # that leg is resolved by a separate _check_position
-                # call (one per market in the watch list).
-                continue
-            if leg.direction == winning:
-                outcome: Literal["won", "lost"] = "won"
-                payout = float(leg.shares)
-                winning_legs.append(leg)
-            else:
-                outcome = "lost"
-                payout = 0.0
-            # Winning legs' simulated flag is updated by the redeem
-            # pass below (we don't know it until the redeem returns).
-            # Losing legs are never redeemed → simulated=False (real
-            # DB row; no on-chain action occurred because there's
-            # nothing to redeem).
-            await self._write_leg_resolution(leg.id, outcome, payout, simulated=False)
-            total_payout += payout
-            any_leg_resolved = True
-
-        # On-chain redeem pass (winning legs only). Runs after all
-        # leg writes so a redeem failure doesn't roll back the DB.
-        # Each leg's ``simulated`` flag is set to the redeemer
-        # result's ``simulated`` field; on retry exhaustion the leg
-        # is left with ``simulated=False`` (real) and
-        # POSITION_REDEEM_FAILED is emitted.
-        for leg in winning_legs:
-            await self._redeem_leg(leg)
-
-        if not any_leg_resolved:
-            # No leg on this position was tied to the resolved
-            # market (defensive — the watch list should map
-            # condition_id -> only positions that have a leg on it,
-            # but a multi-market position could have one leg on this
-            # market and one on another; the other leg is processed
-            # by a separate call).
-            return
-
-        # Update the position aggregate and emit events.
+        # Acquire the per-position lock so the trading service
+        # cannot race the resolver on the same parent row.
+        lock: PositionLock | None = None
+        if self._redis is not None:
+            try:
+                lock = await position_lock.acquire(self._redis, position.id)
+            except position_lock.LockError:
+                logger.warning(
+                    "PositionResolver: lock for position {} held by another writer; "
+                    "skipping resolve on this tick (will retry)",
+                    position.id,
+                )
+                return
         try:
-            await self._maybe_close_position(position.id)
-        except Exception:
-            logger.exception("PositionResolver: maybe_close failed for position {}", position.id)
-            return
+            # Decide per-leg outcomes and persist.
+            total_payout = 0.0
+            any_leg_resolved = False
+            # Track winning legs separately for the on-chain redeem
+            # pass (after all DB writes, so a redeem failure doesn't
+            # leave the DB in an inconsistent state).
+            winning_legs: list[PositionLeg] = []
+            for leg in open_legs:
+                if leg.condition_id != market_resolution.condition_id:
+                    # Multi-leg position with a leg on a different market;
+                    # that leg is resolved by a separate _check_position
+                    # call (one per market in the watch list).
+                    continue
+                if leg.direction == winning:
+                    outcome: Literal["won", "lost"] = "won"
+                    payout = float(leg.shares)
+                    winning_legs.append(leg)
+                else:
+                    outcome = "lost"
+                    payout = 0.0
+                # Winning legs' simulated flag is updated by the redeem
+                # pass below (we don't know it until the redeem returns).
+                # Losing legs are never redeemed → simulated=False (real
+                # DB row; no on-chain action occurred because there's
+                # nothing to redeem).
+                await self._write_leg_resolution(leg.id, outcome, payout, simulated=False)
+                total_payout += payout
+                any_leg_resolved = True
 
-        # Reload the position so we emit the post-resolution
-        # ``resolution_outcome`` aggregate (won / lost / mixed) on
-        # the event payload.
-        try:
-            reloaded = await self._reload_position(position.id)
-        except Exception:
-            logger.exception(
-                "PositionResolver: reload failed for position {}; emitting with stale aggregate",
-                position.id,
+            # On-chain redeem pass (winning legs only). Runs after all
+            # leg writes so a redeem failure doesn't roll back the DB.
+            # Each leg's ``simulated`` flag is set to the redeemer
+            # result's ``simulated`` field; on retry exhaustion the leg
+            # is left with ``simulated=False`` (real) and
+            # POSITION_REDEEM_FAILED is emitted.
+            for leg in winning_legs:
+                await self._redeem_leg(leg)
+
+            if not any_leg_resolved:
+                # No leg on this position was tied to the resolved
+                # market (defensive — the watch list should map
+                # condition_id -> only positions that have a leg on it,
+                # but a multi-market position could have one leg on this
+                # market and one on another; the other leg is processed
+                # by a separate call).
+                return
+
+            # Update the position aggregate and emit events.
+            try:
+                await self._maybe_close_position(position.id)
+            except Exception:
+                logger.exception(
+                    "PositionResolver: maybe_close failed for position {}", position.id
+                )
+                return
+
+            # Reload the position so we emit the post-resolution
+            # ``resolution_outcome`` aggregate (won / lost / mixed) on
+            # the event payload.
+            try:
+                reloaded = await self._reload_position(position.id)
+            except Exception:
+                logger.exception(
+                    "PositionResolver: reload failed for position {}; emitting with stale aggregate",
+                    position.id,
+                )
+                reloaded = None
+            updated = reloaded if reloaded is not None else position
+
+            # ``updated.resolution_outcome`` is the @property aggregate
+            # over its legs. If the resolver has resolved only some of
+            # a multi-leg position's markets so far, this can be
+            # ``mixed`` or ``None`` — we emit it as-is so the notifier
+            # (PR 6) can render the partial state. The final emit
+            # happens after the last market resolves.
+            outcome_aggregate: str = updated.resolution_outcome or "mixed"
+            event = PositionResolutionEvent(
+                position_id=updated.id,
+                run_id=updated.run_id,
+                condition_id=market_resolution.condition_id,
+                outcome=outcome_aggregate,  # type: ignore[arg-type]
+                payout_usdc=float(updated.resolution_payout_usdc),
+                resolved_at=datetime.now(UTC),
             )
-            reloaded = None
-        updated = reloaded if reloaded is not None else position
-
-        # ``updated.resolution_outcome`` is the @property aggregate
-        # over its legs. If the resolver has resolved only some of
-        # a multi-leg position's markets so far, this can be
-        # ``mixed`` or ``None`` — we emit it as-is so the notifier
-        # (PR 6) can render the partial state. The final emit
-        # happens after the last market resolves.
-        outcome_aggregate: str = updated.resolution_outcome or "mixed"
-        event = PositionResolutionEvent(
-            position_id=updated.id,
-            run_id=updated.run_id,
-            condition_id=market_resolution.condition_id,
-            outcome=outcome_aggregate,  # type: ignore[arg-type]
-            payout_usdc=float(updated.resolution_payout_usdc),
-            resolved_at=datetime.now(UTC),
-        )
-        self._bus.emit(EventType.POSITION_RESOLVED, event.model_dump())
-        # Re-emit under POSITION_CLOSED so the existing
-        # PositionWatcher → monitor.refresh() chain drops the WS
-        # subscription. The token_id / condition_id in the payload
-        # are the resolved market's; the existing watcher's _on_change
-        # ignores the payload and just calls monitor.refresh() so
-        # the value doesn't matter.
-        self._bus.emit(
-            EventType.POSITION_CLOSED,
-            {
-                "position_id": updated.id,
-                "token_id": open_legs[0].token_id if open_legs else "",
-                "condition_id": market_resolution.condition_id,
-            },
-        )
-        logger.info(
-            "PositionResolver: position {} resolved (outcome={}, payout=${:.2f} USDC)",
-            updated.id,
-            event.outcome,
-            event.payout_usdc,
-        )
+            self._bus.emit(EventType.POSITION_RESOLVED, event.model_dump())
+            # Re-emit under POSITION_CLOSED so the existing
+            # PositionWatcher → monitor.refresh() chain drops the WS
+            # subscription. The token_id / condition_id in the payload
+            # are the resolved market's; the existing watcher's _on_change
+            # ignores the payload and just calls monitor.refresh() so
+            # the value doesn't matter.
+            self._bus.emit(
+                EventType.POSITION_CLOSED,
+                {
+                    "position_id": updated.id,
+                    "token_id": open_legs[0].token_id if open_legs else "",
+                    "condition_id": market_resolution.condition_id,
+                },
+            )
+            logger.info(
+                "PositionResolver: position {} resolved (outcome={}, payout=${:.2f} USDC)",
+                updated.id,
+                event.outcome,
+                event.payout_usdc,
+            )
+        finally:
+            if lock is not None:
+                await lock.release()
 
     # ------------------------------------------------------------------
     # DB write helpers (kept private so the resolver owns the path)

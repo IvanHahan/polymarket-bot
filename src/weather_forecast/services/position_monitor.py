@@ -63,6 +63,7 @@ from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.service import Service, ServiceStatus
 
 # ---------------------------------------------------------------------------
@@ -302,7 +303,12 @@ class PositionMonitorService(Service):
     manages its own sub-task rather than a long-running ``_run``).
     """
 
-    def __init__(self, config: PriceMonitorConfig) -> None:
+    def __init__(
+        self,
+        config: PriceMonitorConfig,
+        *,
+        pnl_cache: PnlCache | None = None,
+    ) -> None:
         super().__init__("price_monitor", "WebSocket Price Monitor")
         self._config = config
         self._positions: dict[int, Position] = {}
@@ -310,6 +316,13 @@ class PositionMonitorService(Service):
         self._ws: Any | None = None
         self._ws_task: asyncio.Task[None] | None = None
         self._pending_price_persists: dict[int, asyncio.Task[None]] = {}
+        # The cache the monitor writes the live midpoint into on
+        # every WS tick. ``None`` in unit tests that don't care
+        # about the PnL side effect; the monitor then falls back
+        # to a no-op (no write at all, not even a DB write — the
+        # DB column for ``current_price`` is no longer touched
+        # here, the trading service writes ``exit_price`` on close).
+        self._pnl_cache = pnl_cache
 
     # ------------------------------------------------------------------
     # Lifecycle (overrides the base class — see ADR-008)
@@ -482,8 +495,12 @@ class PositionMonitorService(Service):
         position, and emits ``position_closed`` — the watcher forwards
         it to :meth:`refresh`, which realigns the watch list with the DB.
 
-        The leg's ``current_price`` is persisted to the DB on every tick
-        so the operator Telegram UI sees live P&L on refresh.
+        The leg's live midpoint is written to Redis on every tick
+        so the operator Telegram UI sees live P&L on refresh. The
+        ``position_legs.current_price`` DB column is no longer
+        touched by this service — it stays at the entry price for
+        open legs and the trading service writes ``exit_price`` on
+        close.
         """
         if isinstance(message, bytes):
             try:
@@ -557,26 +574,24 @@ class PositionMonitorService(Service):
             self._positions.pop(position.id, None)
 
     async def _persist_leg_price(self, leg_id: int, price: float) -> None:
-        """Write the leg's current price to the DB (fire-and-forget).
+        """Write the leg's live midpoint to Redis (fire-and-forget).
 
-        The PostgreSQL backend ships with ``autocommit=False`` and
-        ``conn.close()`` does not commit, so an explicit
-        ``await conn.commit()`` is required before close. The SQLite
-        backend's ``close()`` commits as a side effect, so the extra
-        commit is a no-op there. Without it, every price tick would
-        be rolled back and the operator UI would see frozen P&L
-        (T-NNN regression).
+        Replaces the legacy ``position_legs.current_price`` DB
+        write. Redis is the live PnL cache; the DB is the system
+        of record and is touched only at open (entry price) and
+        close (exit price). The operator's ``/refresh`` button
+        and the next position-load read the Redis value via
+        :class:`~weather_forecast.services.position_enricher.PositionEnricher`.
+
+        No-op when no ``PnlCache`` was injected (unit-test
+        path). Errors are swallowed inside ``PnlCache.write``
+        — a missed write means the next refresh sees the
+        previous value (or the entry price on a fresh
+        position), which is acceptable for a best-effort
+        fire-and-forget path.
         """
-        try:
-            conn = await async_connection.get_async_connection()
-            try:
-                crud = PositionCrud(conn)
-                await crud.update_leg_price(leg_id, price)
-                await conn.commit()
-            finally:
-                await conn.close()
-        except Exception:
-            logger.exception("Persist leg price failed for leg {}", leg_id)
+        if self._pnl_cache is not None:
+            await self._pnl_cache.write(leg_id, price)
 
     def _find_by_token(
         self,
