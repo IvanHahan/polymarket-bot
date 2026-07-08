@@ -369,10 +369,10 @@ def _format_resolution_unknown(payload: dict[str, Any]) -> str:
             f"consecutive poll{'s' if streak != 1 else ''}."
         )
         return (
-            f"⚠️ *Resolution unknown \\#{position_id}* (market removed)\n"
+            f"⚠️ *Resolution unknown \\#{position_id}* \\(market removed\\)\n"
             f"Market: `{escape_md2(condition_id[:8])}`"
             f"{escape_md2(detail)}\n"
-            f"Position left *open* — close manually via the bot."
+            f"Position left *open* — close manually via the bot\\."
         )
 
     # Legacy / generic case: market closed but no winning outcome.
@@ -388,8 +388,8 @@ def _format_resolution_unknown(payload: dict[str, Any]) -> str:
 
     return (
         f"⚠️ *Resolution unknown \\#{position_id}*{escape_md2(invalid_reason)}\n"
-        f"Market: `{escape_md2(condition_id[:8])}` closed but no winner.\n"
-        f"Position left *open* — review in the bot."
+        f"Market: `{escape_md2(condition_id[:8])}` closed but no winner\\.\n"
+        f"Position left *open* — review in the bot\\."
     )
 
 
@@ -410,14 +410,14 @@ def _format_redeem_failed(payload: dict[str, Any]) -> str:
 
     lines = [
         "❌ *Redeem failed*",
-        f"Leg: `#{leg_id}` (position `#{position_id}`)",
+        f"Leg: `#{leg_id}` \\(position `#{position_id}`\\)",
         f"Token: `{escape_md2(token_id[:12])}` \\| Shares: `{shares}`",
         f"Attempts: `{attempts}`",
     ]
     if last_error:
         lines.append(f"Last error: `{escape_md2(str(last_error)[:120])}`")
-    lines.append("Position is marked `won` in DB but the USDC transfer is pending.")
-    lines.append("Retry manually or check wallet \\/ RPC health.")
+    lines.append("Position is marked `won` in DB but the USDC transfer is pending\\.")
+    lines.append("Retry manually or check wallet \\/ RPC health\\.")
     return "\n".join(lines)
 
 
