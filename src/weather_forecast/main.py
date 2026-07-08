@@ -70,8 +70,10 @@ async def _build_services(
         lifetime of the process.
     """
     from weather_forecast.db.redis_client import build_redis
+    from weather_forecast.events import set_bus
     from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.operator_bot.bot import OperatorBot
+    from weather_forecast.redis_events import RedisEventBus
     from weather_forecast.services.pnl_cache import PnlCache
     from weather_forecast.services.position_enricher import PositionEnricher
     from weather_forecast.services.position_monitor import PositionMonitorService
@@ -88,6 +90,11 @@ async def _build_services(
     services.register(scheduler)
     clob = ClobClientWrapper(settings.clob)
     redis = await build_redis(settings.redis_url)
+    # Install the Redis-backed bus before any service is constructed —
+    # every Service reads the singleton via get_bus() in its __init__.
+    # See weather_forecast.redis_events for why Streams (durable,
+    # cross-restart) replace the in-process EventBus here.
+    set_bus(RedisEventBus(redis))
     pnl_cache = PnlCache(redis)
     position_enricher = PositionEnricher(pnl_cache=pnl_cache)
     services.register(
@@ -153,9 +160,12 @@ async def amain() -> None:
     services (each service.start() returns once its task is
     scheduled — it does not block for the service's lifetime), then
     blocks on a shutdown event until SIGTERM/SIGINT. The finally block
-    stops all services and closes the shared Redis client.
+    stops all services, cancels the event bus's Redis consumer tasks,
+    and closes the shared Redis client — in that order, since the bus
+    tasks hold a reference to the same connection.
     """
     from weather_forecast.db.redis_client import close_redis
+    from weather_forecast.events import get_bus
 
     settings = get_settings()
     services, redis = await _build_services(settings)
@@ -179,6 +189,7 @@ async def amain() -> None:
             await services.stop_all()
         except Exception:  # noqa: BLE001
             logger.exception("Error during service shutdown")
+        await get_bus().aclose()
         await close_redis(redis)
 
 

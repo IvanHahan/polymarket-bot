@@ -29,11 +29,16 @@ Design
 
 Lifecycle
 ---------
-The bus is constructed in :func:`weather_forecast.main.amain` and passed
-to services via constructor injection. It is **not** a
-:class:`~weather_forecast.service.Service` — it has no async body, no
-failure mode, and no useful status. It is infrastructure, like
-``Settings`` or ``ClobClientWrapper``.
+Production code obtains the bus via :func:`get_bus` rather than
+constructing :class:`EventBus` directly. By default ``get_bus()``
+lazily creates an in-process :class:`EventBus` — this is what every
+unit test gets. :func:`weather_forecast.main._build_services` installs
+a :class:`~weather_forecast.redis_events.RedisEventBus` instead via
+:func:`set_bus`, before any service is constructed, so real runs get
+durable cross-restart delivery over Redis Streams while unit tests
+keep the simple synchronous in-memory bus with zero setup. Both
+implementations satisfy :class:`EventBusProtocol`, so service code
+that only calls ``get_bus()`` never needs to know which one it got.
 
 Example
 -------
@@ -56,7 +61,7 @@ import enum
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from loguru import logger
 
@@ -129,6 +134,51 @@ class Listener:
     handler: EventHandler
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_received_at: datetime | None = None
+
+
+@runtime_checkable
+class EventBusProtocol(Protocol):
+    """Structural interface shared by :class:`EventBus` and
+    :class:`~weather_forecast.redis_events.RedisEventBus`.
+
+    :func:`get_bus` returns this type. Service code should depend on
+    the protocol (or just call ``get_bus()`` without annotating the
+    result) rather than importing either concrete class, so it works
+    unchanged whichever backend :func:`set_bus` installed.
+
+    ``emit`` stays synchronous and fire-and-forget on both
+    implementations — a publish that needs a stronger guarantee
+    (awaited until the write actually lands) should call
+    :meth:`publish` instead. See :mod:`weather_forecast.redis_events`
+    for why this split exists.
+    """
+
+    def on(self, event_type: str, handler: EventHandler) -> None: ...
+
+    def off(self, event_type: str, handler: EventHandler) -> None: ...
+
+    def add_listener(self, name: str, event_type: str, handler: EventHandler) -> Listener: ...
+
+    def remove_listener(self, listener: Listener) -> None: ...
+
+    def get_listeners(self) -> list[Listener]: ...
+
+    def emit(self, event_type: str, payload: Any) -> None: ...
+
+    async def publish(self, event_type: str, payload: Any) -> None: ...
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop | None = None) -> None: ...
+
+    def clear(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+    def subscribers(self, event_type: str) -> list[EventHandler]: ...
+
+    @property
+    def failed_emits(self) -> int: ...
+
+    def __contains__(self, event_type: str) -> bool: ...
 
 
 class EventBus:
@@ -263,6 +313,29 @@ class EventBus:
         for listener in self._listeners.get(event_type, ()):
             listener.last_received_at = now
 
+    async def publish(self, event_type: str, payload: Any) -> None:
+        """Async alias for :meth:`emit`.
+
+        Exists so callers written against :class:`EventBusProtocol`
+        (e.g. the trading-critical publish sites that want a
+        guarantee the write actually happened before continuing) can
+        ``await bus.publish(...)`` regardless of whether ``get_bus()``
+        returned this class or
+        :class:`~weather_forecast.redis_events.RedisEventBus`. For
+        the in-memory bus, dispatch is already synchronous and
+        in-process, so there is nothing to await — this just calls
+        :meth:`emit`.
+        """
+        self.emit(event_type, payload)
+
+    async def aclose(self) -> None:
+        """No-op, for interface parity with ``RedisEventBus.aclose``.
+
+        The in-memory bus owns no background tasks or connections to
+        tear down.
+        """
+        return
+
     def _emit_async(self, handler: EventHandler, payload: Any) -> None:
         """Schedule an async handler on the appropriate event loop."""
         loop = self._main_loop
@@ -331,20 +404,35 @@ class EventBus:
 # Singleton accessor
 # ---------------------------------------------------------------------------
 
-_bus_instance: EventBus | None = None
+_bus_instance: EventBusProtocol | None = None
 
 
-def get_bus() -> EventBus:
-    """Return the process-global :class:`EventBus` singleton.
+def get_bus() -> EventBusProtocol:
+    """Return the process-global event bus singleton.
 
-    The bus is created lazily on first access. Production code should
-    always call ``get_bus()`` rather than passing a ``bus`` reference
-    through constructors and function parameters.
+    Lazily creates an in-process :class:`EventBus` on first access if
+    nothing else has installed a bus via :func:`set_bus`. Production
+    code should always call ``get_bus()`` rather than passing a
+    ``bus`` reference through constructors and function parameters.
     """
     global _bus_instance
     if _bus_instance is None:
         _bus_instance = EventBus()
     return _bus_instance
+
+
+def set_bus(bus: EventBusProtocol) -> None:
+    """Install *bus* as the process-global singleton.
+
+    Called once from :func:`weather_forecast.main._build_services`
+    with a :class:`~weather_forecast.redis_events.RedisEventBus`
+    before any service is constructed (services read the singleton
+    in their ``__init__`` via :func:`get_bus`). Not needed by tests,
+    which get the default in-memory :class:`EventBus` unless they
+    call this explicitly.
+    """
+    global _bus_instance
+    _bus_instance = bus
 
 
 def reset_bus() -> None:
@@ -353,4 +441,13 @@ def reset_bus() -> None:
     _bus_instance = None
 
 
-__all__ = ["EventBus", "EventHandler", "EventType", "Listener", "get_bus", "reset_bus"]
+__all__ = [
+    "EventBus",
+    "EventBusProtocol",
+    "EventHandler",
+    "EventType",
+    "Listener",
+    "get_bus",
+    "reset_bus",
+    "set_bus",
+]

@@ -275,7 +275,7 @@ def _format_closed(position: Position) -> str:
     reason = position.close_reason
     reason_text = _format_close_reason(reason)
 
-    lines = [f"{emoji} *\\#{position.id} closed* ({reason_text})"]
+    lines = [f"{emoji} *\\#{position.id} closed* \\({escape_md2(reason_text)}\\)"]
     leg = position.legs[0] if position.legs else None
     if leg:
         lines.append(

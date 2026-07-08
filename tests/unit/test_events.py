@@ -9,7 +9,15 @@ import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.events import EventBus, EventType, Listener
+from weather_forecast.events import (
+    EventBus,
+    EventBusProtocol,
+    EventType,
+    Listener,
+    get_bus,
+    reset_bus,
+    set_bus,
+)
 
 
 def _noop(_payload: Any) -> None:
@@ -490,3 +498,57 @@ class TestEventType:
         assert received == []
         bus.emit(EventType.POSITION_RESOLVED, {"position_id": 2})
         assert received == [{"position_id": 2}]
+
+
+# ---------------------------------------------------------------------------
+# publish / aclose (interface parity with RedisEventBus)
+# ---------------------------------------------------------------------------
+
+
+class TestPublishAndAclose:
+    async def test_publish_delivers_like_emit(self) -> None:
+        bus = EventBus()
+        received: list[Any] = []
+        bus.on("evt", lambda p: received.append(p))
+        await bus.publish("evt", {"n": 1})
+        assert received == [{"n": 1}]
+
+    async def test_aclose_is_a_harmless_noop(self) -> None:
+        bus = EventBus()
+        handler = lambda _p: None  # noqa: E731
+        bus.on("evt", handler)
+        await bus.aclose()  # must not raise
+        # Unlike RedisEventBus.aclose(), this does not tear down state.
+        assert bus.subscribers("evt") == [handler]
+
+
+# ---------------------------------------------------------------------------
+# get_bus / set_bus / reset_bus singleton wiring
+# ---------------------------------------------------------------------------
+
+
+class TestSingleton:
+    @pytest.fixture(autouse=True)
+    def _reset(self) -> Any:
+        reset_bus()
+        yield
+        reset_bus()
+
+    def test_get_bus_lazily_creates_an_event_bus(self) -> None:
+        bus = get_bus()
+        assert isinstance(bus, EventBus)
+        assert get_bus() is bus
+
+    def test_set_bus_installs_a_custom_instance(self) -> None:
+        custom = EventBus()
+        set_bus(custom)
+        assert get_bus() is custom
+
+    def test_reset_bus_drops_the_installed_instance(self) -> None:
+        set_bus(EventBus())
+        reset_bus()
+        # get_bus() lazily creates a fresh default again.
+        assert isinstance(get_bus(), EventBus)
+
+    def test_event_bus_satisfies_the_protocol(self) -> None:
+        assert isinstance(EventBus(), EventBusProtocol)

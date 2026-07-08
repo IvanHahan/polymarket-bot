@@ -544,7 +544,13 @@ class WeatherStrategy(Strategy):
             return False
 
         # ---- Emit signal ----
-        get_bus().emit(
+        # Awaited (publish(), not emit()'s fire-and-forget): this job
+        # runs inside a fresh asyncio.run() per APScheduler trigger
+        # (see jobs/scheduler.py), so a fire-and-forget task scheduled
+        # near the end of the coroutine risks being cancelled by
+        # asyncio.run()'s cleanup before its XADD ever executes. This
+        # is the actual trading signal — worth the extra await.
+        await get_bus().publish(
             EventType.POSITION_OPEN_REQUEST,
             {
                 "run_id": run_id,

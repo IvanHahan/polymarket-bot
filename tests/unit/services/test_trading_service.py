@@ -397,6 +397,74 @@ class TestPositionClosedEmission:
 
 
 # ===========================================================================
+# Redelivery idempotency (T-062: Redis-backed bus is at-least-once)
+# ===========================================================================
+
+
+class TestRedeliveryIdempotency:
+    """Handlers must tolerate being called twice with the same payload.
+
+    The Redis-backed event bus (``weather_forecast.redis_events``)
+    guarantees at-least-once delivery: a message can be redelivered
+    if the process dies after a handler finishes but before the
+    stream entry is acked. These tests simulate that redelivery
+    directly (calling the handler twice) without depending on Redis,
+    proving the existing DB-state checks are sufficient — no CLOB
+    order is ever placed twice for the same request.
+    """
+
+    async def test_duplicate_open_request_does_not_double_buy(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        req = OpenRequest(
+            run_id="r-redelivered",
+            legs=[
+                OpenLeg(
+                    condition_id="c-redelivered",
+                    token_id="tok-redelivered",
+                    side="BUY_YES",
+                    price=0.50,
+                    ratio=0.10,
+                )
+            ],
+        )
+
+        await service._handle_open(req)
+        await service._handle_open(req)  # simulated redelivery of the same event
+
+        assert mock_clob.place_market_order.call_count == 1
+        conn = connection.get_connection(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT COUNT(*) FROM positions WHERE run_id = ?", ("r-redelivered",)
+            ).fetchone()
+        finally:
+            conn.close()
+        assert rows[0] == 1
+
+    async def test_duplicate_close_request_does_not_double_sell(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        _seed_position(db_path, position_id=950, token_id="tok-close-redelivered", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
+
+        req = CloseRequest(position_id=950)
+        await service._handle_close(req)
+        await service._handle_close(req)  # simulated redelivery of the same event
+
+        # One BUY (from _seed_position is a direct DB insert, not a CLOB
+        # call) + one SELL from the first close. The redelivered close
+        # finds no open legs left and returns before placing a second SELL.
+        assert mock_clob.place_market_order.call_count == 1
+
+
+# ===========================================================================
 # _spawn / _cancel_pending
 # ===========================================================================
 
