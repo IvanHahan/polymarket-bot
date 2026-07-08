@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING
 from weather_forecast.db import async_connection
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.engine.fees import compute_taker_fee
-from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.events import EventType, get_bus
+from weather_forecast.models.position import CloseReason, Position, PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.operator.models import (
     CloseResult,
@@ -293,7 +294,12 @@ class OperatorService:
         object.__setattr__(leg, "current_price", mid)
         return mid
 
-    async def close_position_manual(self, position_id: int) -> CloseResult:
+    async def close_position_manual(
+        self,
+        position_id: int,
+        *,
+        reason: CloseReason = CloseReason.MANUAL,
+    ) -> CloseResult:
         """Close one position manually.
 
         For a single-leg position, this closes the one leg. For a
@@ -303,6 +309,8 @@ class OperatorService:
 
         Args:
             position_id: The position row id to close.
+            reason: The close reason to persist on the position
+                aggregate (defaults to ``CloseReason.MANUAL``).
 
         Returns:
             A :class:`CloseResult` describing the outcome.
@@ -328,7 +336,7 @@ class OperatorService:
         last_status = ""
         last_error: str | None = None
         for leg in position.open_legs:
-            result = await self._close_leg(leg)
+            result = await self._close_leg(leg, reason=reason)
             if result.success:
                 any_success = True
                 last_exit_price = result.exit_price
@@ -349,10 +357,24 @@ class OperatorService:
             conn = await async_connection.get_async_connection()
             try:
                 crud = PositionCrud(conn)
-                await crud.maybe_close(position_id)
+                await crud.maybe_close(position_id, reason=reason)
                 await conn.commit()
             finally:
                 await conn.close()
+
+            # Reload the position so we can report realized P&L.
+            closed_position = await self.get_position(position_id)
+            net_pnl = closed_position.net_pnl if closed_position is not None else None
+
+            get_bus().emit(
+                EventType.POSITION_CLOSED,
+                {
+                    "position_id": position_id,
+                    "reason": reason.value,
+                },
+            )
+        else:
+            net_pnl = None
 
         return CloseResult(
             position_id=position_id,
@@ -360,11 +382,23 @@ class OperatorService:
             order_id=last_order_id,
             status=last_status or "unknown",
             exit_price=last_exit_price,
+            net_pnl=net_pnl,
+            reason=reason,
             error_message=None if any_success else (last_error or "no legs closed"),
         )
 
-    async def _close_leg(self, leg: PositionLeg) -> CloseResult:
-        """Close a single leg: refresh midpoint, submit CLOB order, mark closed."""
+    async def _close_leg(
+        self,
+        leg: PositionLeg,
+        *,
+        reason: CloseReason = CloseReason.MANUAL,
+    ) -> CloseResult:
+        """Close a single leg: refresh midpoint, submit CLOB order, mark closed.
+
+        The ``reason`` is passed through to the aggregate close but is
+        not used for the single-leg result; it is captured here for
+        symmetry with the public close API.
+        """
         mid = await self._fetch_and_update_current_price(leg)
         exit_price = mid if mid is not None else leg.current_price
 
@@ -376,6 +410,7 @@ class OperatorService:
                     "no current price available (midpoint fetch failed and "
                     "no cached price on the leg)"
                 ),
+                reason=reason,
             )
 
         # Closing a long = SELL the held tokens for USDC. The SELL amount
@@ -400,6 +435,7 @@ class OperatorService:
                 success=False,
                 error_message=f"order submission raised: {exc}",
                 exit_price=exit_price,
+                reason=reason,
             )
 
         if order_result.status not in SUCCESS_ORDER_STATUSES:
@@ -410,6 +446,7 @@ class OperatorService:
                 status=order_result.status,
                 error_message=f"order status: {order_result.status}",
                 exit_price=exit_price,
+                reason=reason,
             )
 
         close_fee = self._close_fee_for_leg(leg, exit_price)
@@ -432,6 +469,7 @@ class OperatorService:
             order_id=order_result.order_id,
             status=order_result.status,
             exit_price=exit_price,
+            reason=reason,
         )
 
     async def close_all_positions(self) -> CloseResults:

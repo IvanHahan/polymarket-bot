@@ -1082,6 +1082,32 @@ None currently.
 **Current highest number:** T-054
 **Next task:** T-055
 
+## T-055 — [feature] Close reason on position aggregate — enum, DB column, bus payload, Telegram display
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-08, completed 2026-07-08
+- Scope: scope.md § In Scope (position management, observability)
+- Design: design.md §3.2 (Database Layer, Services Layer — Trading, Monitor, Resolver, Telegram)
+- Acceptance criteria:
+  - ✅ `CloseReason` StrEnum with 4 values: `manual`, `take_profit`, `stop_loss`, `resolution`
+  - ✅ `Position.close_reason: CloseReason | None = None` field; `from_db_rows` loads with enum validation (invalid values → `None`)
+  - ✅ `positions` table gains `close_reason TEXT` with CHECK constraint in `schema.sql`
+  - ✅ `PositionCrud.maybe_close()` stamps reason via `COALESCE(?, close_reason)` (first-writer-wins idempotency)
+  - ✅ `PositionCrud.mark_resolved_leg()` defaults to `CloseReason.RESOLUTION`
+  - ✅ Sync `queries.py::maybe_close_position()` updated with optional `reason` param
+  - ✅ `CloseRequest` and `PositionClosedEvent` carry `reason` on the event bus
+  - ✅ `PositionMonitorService._on_exit` emits `POSITION_CLOSE` with `reason` from `ExitSignal.reason`
+  - ✅ `PositionResolverService._check_position` emits `POSITION_CLOSED` with `reason: "resolution"`
+  - ✅ `OperatorService.close_position_manual` emits `POSITION_CLOSED` event (was missing before — minor bug), reports `net_pnl` and `reason` on `CloseResult`
+  - ✅ Telegram `_format_closed` uses 💰/💸/💵 emojis based on net P&L sign; shows human-readable reason
+  - ✅ `_format_resolved` uses 💸 for lost (was 📉 — consistent with loss emoji)
+  - ✅ `operator_bot/formatting.py::format_close_result` shows profit/loss emoji + reason + net P&L
+  - ✅ All 1088 unit tests pass (was 1078, +10 new); ruff + mypy clean on all 10 modified source files
+- Evidence: Branch `feature/close-reason` (18 modified files, uncommitted). See `docs/handoff.md` for full diff breakdown.
+- Dependencies: None (additive, backwards-compatible)
+- Notes: Decisions documented in handoff §Decisions Made (D1–D5). No schema migration needed — the column is additive and `docker compose down -v` is the established pattern for schema changes.
+
+
 ---
 
 ## Changelog

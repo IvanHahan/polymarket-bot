@@ -168,3 +168,74 @@ class TestPositionResolutionPayoutDefaults:
         )
         assert pos.resolution_outcome == "won"
         assert pos.resolution_payout_usdc == 1.5
+
+
+class TestCloseReason:
+    """The close reason enum carries the expected string values."""
+
+    def test_values(self) -> None:
+        from weather_forecast.models.position import CloseReason
+
+        assert CloseReason.MANUAL.value == "manual"
+        assert CloseReason.TAKE_PROFIT.value == "take_profit"
+        assert CloseReason.STOP_LOSS.value == "stop_loss"
+        assert CloseReason.RESOLUTION.value == "resolution"
+
+
+class TestPositionFromDbRows:
+    """Loading a position from DB rows populates the close reason."""
+
+    def test_close_reason_loaded(self) -> None:
+        pos = Position.from_db_rows(
+            {
+                "id": 1,
+                "run_id": "r1",
+                "status": "closed",
+                "opened_at": "2026-07-01T00:00:00",
+                "closed_at": "2026-07-02T00:00:00",
+                "close_reason": "take_profit",
+                "target_delta": 0.20,
+                "stop_loss_delta": 0.20,
+            },
+            [
+                {
+                    "id": 10,
+                    "position_id": 1,
+                    "condition_id": "c1",
+                    "token_id": "tok1",
+                    "direction": "YES",
+                    "entry_price": 0.50,
+                    "current_price": 0.55,
+                    "exit_price": 0.75,
+                    "cost_usdc": 1.0,
+                    "shares": 2.0,
+                    "fee_rate": None,
+                    "fees_paid": 0.0,
+                    "order_id": None,
+                    "status": "closed",
+                    "opened_at": "2026-07-01T00:00:00",
+                    "closed_at": "2026-07-02T00:00:00",
+                    "resolution_outcome": None,
+                    "payout_usdc": None,
+                    "simulated": 0,
+                }
+            ],
+        )
+        assert pos.close_reason == "take_profit"
+
+    def test_invalid_close_reason_ignored(self) -> None:
+        """Unknown reasons are treated as None so bad data doesn't crash the loader."""
+        pos = Position.from_db_rows(
+            {
+                "id": 1,
+                "run_id": "r1",
+                "status": "closed",
+                "opened_at": "2026-07-01T00:00:00",
+                "closed_at": "2026-07-02T00:00:00",
+                "close_reason": "bogus",
+                "target_delta": 0.20,
+                "stop_loss_delta": 0.20,
+            },
+            [],
+        )
+        assert pos.close_reason is None

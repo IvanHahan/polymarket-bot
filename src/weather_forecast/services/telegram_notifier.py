@@ -253,14 +253,29 @@ def _format_opened(position: Position) -> str:
 def _format_closed(position: Position) -> str:
     """Render a MarkdownV2 message for a closed position.
 
-    The leading emoji reflects profitability:
-    - 🟢 if net P&L is non-negative (profitable / break-even)
-    - 🔴 if net P&L is negative (loss)
+    The leading emoji reflects profitability and the reason explains why
+    the position closed:
+    - 💰 if net P&L is positive (profit)
+    - 💸 if net P&L is negative (loss)
+    - 💵 if net P&L is exactly zero (break-even)
     """
     pnl = position.net_pnl
-    emoji = "🟢" if pnl is not None and pnl >= 0 else "🔴"
-    pnl_str = _fmt_money(pnl) if pnl is not None else "N/A"
-    lines = [f"{emoji} *\\#{position.id} closed*"]
+    if pnl is not None:
+        if pnl > 0:
+            emoji = "💰"
+        elif pnl < 0:
+            emoji = "💸"
+        else:
+            emoji = "💵"
+        pnl_str = _fmt_money(pnl)
+    else:
+        emoji = "💵"
+        pnl_str = "N/A"
+
+    reason = position.close_reason
+    reason_text = _format_close_reason(reason)
+
+    lines = [f"{emoji} *\\#{position.id} closed* ({reason_text})"]
     leg = position.legs[0] if position.legs else None
     if leg:
         lines.append(
@@ -271,6 +286,19 @@ def _format_closed(position: Position) -> str:
     else:
         lines.append(f"P&L: `{pnl_str}`")
     return "\n".join(lines)
+
+
+def _format_close_reason(reason: Any) -> str:
+    """Human-readable close reason for Telegram messages."""
+    if reason is None:
+        return "unknown"
+    mapping = {
+        "manual": "manual",
+        "take_profit": "take profit",
+        "stop_loss": "stop loss",
+        "resolution": "market resolution",
+    }
+    return mapping.get(str(reason), str(reason))
 
 
 def _fmt_money(value: float) -> str:
@@ -301,7 +329,7 @@ def _format_resolved(payload: dict[str, Any]) -> str:
     condition_id = str(payload.get("condition_id", ""))
     run_id = str(payload.get("run_id", ""))
 
-    emoji_map = {"won": "🎉", "lost": "📉", "mixed": "⚖️", "invalid": "⚠️"}
+    emoji_map = {"won": "🎉", "lost": "💸", "mixed": "⚖️", "invalid": "⚠️"}
     emoji = emoji_map.get(outcome, "•")
 
     lines = [f"{emoji} *Resolved \\#{position_id}*: `{escape_md2(outcome)}`"]

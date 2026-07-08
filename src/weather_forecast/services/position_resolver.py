@@ -68,6 +68,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from weather_forecast.db import async_connection, position_lock
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.events import EventType, get_bus
+from weather_forecast.models.position import CloseReason
 from weather_forecast.models.resolution import MarketResolution, PositionResolutionEvent
 from weather_forecast.services.redeemer import Redeemer, RedeemError
 from weather_forecast.services.service import Service, ServiceStatus
@@ -630,7 +631,7 @@ class PositionResolverService(Service):
 
             # Update the position aggregate and emit events.
             try:
-                await self._maybe_close_position(position.id)
+                await self._maybe_close_position(position.id, reason=CloseReason.RESOLUTION)
             except Exception:
                 logger.exception(
                     "PositionResolver: maybe_close failed for position {}", position.id
@@ -678,6 +679,7 @@ class PositionResolverService(Service):
                     "position_id": updated.id,
                     "token_id": open_legs[0].token_id if open_legs else "",
                     "condition_id": market_resolution.condition_id,
+                    "reason": CloseReason.RESOLUTION.value,
                 },
             )
             logger.info(
@@ -815,12 +817,17 @@ class PositionResolverService(Service):
             },
         )
 
-    async def _maybe_close_position(self, position_id: int) -> None:
+    async def _maybe_close_position(
+        self,
+        position_id: int,
+        *,
+        reason: CloseReason | None = None,
+    ) -> None:
         """Call :meth:`PositionCrud.maybe_close` on a fresh connection."""
         conn = await async_connection.get_async_connection()
         try:
             crud = PositionCrud(conn)
-            await crud.maybe_close(position_id)
+            await crud.maybe_close(position_id, reason=reason)
             await conn.commit()
         finally:
             await conn.close()

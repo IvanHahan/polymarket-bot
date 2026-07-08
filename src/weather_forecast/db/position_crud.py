@@ -20,7 +20,7 @@ from pydantic import BaseModel
 
 from weather_forecast.db._sql_translation import translate_sql
 from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
-from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.models.position import CloseReason, Position, PositionLeg
 
 # Type alias – shared with queries_async
 AsyncConnection = AsyncSqliteConnection | Any
@@ -367,12 +367,19 @@ class PositionCrud:
                 (leg_id,),
             )
 
-    async def maybe_close(self, position_id: int) -> None:
+    async def maybe_close(
+        self,
+        position_id: int,
+        *,
+        reason: CloseReason | None = None,
+    ) -> None:
         """Mark the position aggregate closed if all its legs are closed."""
         await self._execute(
             """
             UPDATE positions
-            SET status = 'closed', closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP)
+            SET status = 'closed',
+                closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP),
+                close_reason = COALESCE(?, close_reason)
             WHERE id = ?
               AND status = 'open'
               AND NOT EXISTS (
@@ -380,7 +387,7 @@ class PositionCrud:
                   WHERE position_id = ? AND status != 'closed'
               )
             """,
-            (position_id, position_id),
+            (reason.value if reason is not None else None, position_id, position_id),
         )
 
     async def update_leg_price(self, leg_id: int, price: float) -> None:

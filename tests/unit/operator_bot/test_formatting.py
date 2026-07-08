@@ -273,11 +273,15 @@ class TestFormatCloseResult:
             success=True,
             status="dry_run",
             exit_price=0.50,
+            net_pnl=1.25,
+            reason="manual",
         )
         out = format_close_result(r)
-        assert "✅" in out
+        assert "💰" in out
         assert "#1" in out
         assert "closed" in out
+        assert "manual" in out
+        assert "+$1.25" in out
         # The status goes inside backticks; the underscore in
         # ``dry_run`` is escaped for MarkdownV2 (``dry\_run``).
         assert "dry\\_run" in out
@@ -318,14 +322,21 @@ class TestFormatCloseResults:
     def test_mixed_success_and_failure(self) -> None:
         results = CloseResults(
             results=[
-                CloseResult(position_id=1, success=True, status="dry_run"),
+                CloseResult(
+                    position_id=1,
+                    success=True,
+                    status="dry_run",
+                    net_pnl=-0.50,
+                    reason="stop_loss",
+                ),
                 CloseResult(position_id=2, success=False, status="failed", error_message="boom"),
             ]
         )
         out = format_close_results(results, header="Closed")
         assert "Closed" in out
         assert "1 of 2 succeeded" in out
-        assert "✅" in out
+        assert "💸" in out
+        assert "stop\\_loss" in out
         assert "❌" in out
 
 

@@ -4,63 +4,145 @@
 > `docs/tracker.md`; decisions live in ADRs / `docs/design.md` / module docstrings.
 
 ## Context Snapshot
-- This session started the **PositionResolverService** feature (T-061), the bot's first resolution-aware close path. The system could open positions, monitor them via WS, and close them on take-profit/stop-loss or via manual operator action — but it had no mechanism to detect when a Polymarket market actually resolved. Resolved markets whose positions never crossed the take-profit/stop-loss thresholds would sit forever with frozen prices (YES≈1.0, NO≈0.0) until the operator noticed.
-- The session shipped **PR 1 of 6**: schema + CRUD. No service code, no event bus changes, no behavior change. The bot still runs exactly as it did before; the new columns and methods are dormant until the resolver service lands in PR 3+.
-- Architecture decisions locked in pre-implementation: (a) a separate `PositionResolverService` (not an extension of `PositionMonitorService`); (b) WS-first trigger on the CLOB market channel + periodic Gamma poll as safety net; (c) resolution state lives on `position_legs` only — `Position.resolution_outcome` is **derived** from legs via `@property`; (d) the resolver owns its own on-chain action (`clob.redeem`) and does NOT route through `TradingService._handle_close` (the CLOB SELL path is wrong for resolved markets — the order book is frozen, so SELL fails); (e) the resolver emits both `POSITION_RESOLVED` (new) and `POSITION_CLOSED` (existing, so the existing `PositionWatcher` → `monitor.refresh()` chain drops the WS subscription).
+
+This session added a **`close_reason`** field to the position closing flow so all
+three close paths (manual, price-monitor take-profit/stop-loss, and market
+resolution) carry a reason that is persisted in the DB, passed through event bus
+payloads, and displayed in Telegram notifications.
+
+**Before this feature:**
+- The `positions` table had no `close_reason` column — once a position was closed,
+  there was no record of *why* it closed.
+- The Telegram notifier used generic 🔴/🟢 circles for close notifications,
+  which was confusing because those already represent the YES/NO buy side.
+- The `PositionClosedEvent` bus payload carried only `position_id`, so consumers
+  couldn't differentiate between manual, take-profit, stop-loss, or resolution closes.
+- Manual close via `OperatorService` did **not** emit `POSITION_CLOSED` on the bus,
+  meaning `PositionWatcher` never refreshed — a minor bug.
+
+**After:**
+- A `CloseReason` StrEnum (`MANUAL`, `TAKE_PROFIT`, `STOP_LOSS`, `RESOLUTION`)
+  is stamped on the position row via `COALESCE(?, close_reason)` so the first
+  close reason survives (idempotent).
+- The Telegram notifier uses money emojis (💰 profit / 💸 loss / 💵 break-even)
+  instead of red/green circles and shows the human-readable reason ("take profit",
+  "stop loss", "market resolution", "manual").
+- `PositionClosedEvent` includes `reason` and (for backward compat) `token_id`/`condition_id`.
+- Manual close now emits `POSITION_CLOSED` on the bus.
 
 ## Active Task(s)
-- **T-061 PR 1 (this session) — schema + CRUD foundation for PositionResolverService.** Done. Branch `feature/position-resolver` (off `main` @ `cce68bc`), uncommitted (awaiting operator review). Acceptance: 2 new columns on `position_legs`, `PositionLeg` + `Position` model updates, 2 new `PositionCrud` methods, 26 new unit tests, 864 tests pass (was 838).
-- **T-061 PR 2–6 (next sessions) — service skeleton, decision logic, on-chain redeem, notifications, ADR-0007.** Detailed plan in `docs/tracker.md` T-061 acceptance criteria.
+
+All tasks for this feature are **done** on branch `feature/close-reason`.
 
 ## Decisions Made
-- **T-061-D1 — PositionResolverService is a separate `Service`, not an extension of `PositionMonitorService`.** Different cadence (price monitoring is sub-second; resolution is 15-min poll + WS), different I/O shape (WS ticks vs. REST Gamma + on-chain redeem), different event types, different test surface. The monitor's `_should_take_profit` / `_should_stop_loss` logic stays unchanged — it continues to be the correct path for the 95% case where resolution triggers a big price move that crosses a threshold. The resolver handles the remaining 5% (the orphaned-position case).
-- **T-061-D2 — Resolution state lives on `position_legs` only; `Position.resolution_outcome` is derived.** Per operator decision ("on position it must be derived from legs"). The position row carries no resolution columns. The `@property` aggregation: `invalid` dominates → `won` if all resolved legs won → `lost` if all lost → `mixed` if some won some lost → `None` if no leg resolved. Closed-via-CLOB-SELL legs are ignored (they have no `resolution_outcome`).
-- **T-061-D3 — Resolver does NOT call `TradingService._handle_close` for resolved markets.** The CLOB SELL path places a market SELL on a frozen order book — wasted work that fails. The resolver writes outcomes directly via `PositionCrud.mark_resolved_leg` + `maybe_close`, then emits `POSITION_CLOSED` so the existing `PositionWatcher` cleans up the monitor's WS subscription.
-- **T-061-D4 — No automatic schema migration.** SQLite's `ALTER TABLE ADD COLUMN` does NOT support `IF NOT EXISTS` (verified against Python 3.12.13's SQLite 3.51.3). The project already requires `docker compose down -v` for additive schema changes (T-036, T-060a). Documented in the schema comment block. A real migration framework is a separate, larger task.
-- **T-061-D5 — `payout_usdc` is a `float` (REAL), not `Decimal`.** Consistent with the existing `cost_usdc` and `fees_paid` columns. The bot is small-operator scale; sub-cent precision isn't required. If this changes, a wider audit is needed (every `REAL` column in the schema).
-- **T-061-D6 — `mark_resolved_leg` does NOT call `maybe_close` internally.** The caller is expected to follow up with `maybe_close` so the position row update batches with the leg writes. Same idempotency contract as the existing `close_leg` method.
+
+- **D1 — `CloseReason` as StrEnum (not Literal).** Matches the `EventType` pattern
+  in the codebase. Imported as `CloseReason.MANUAL` etc. for type safety.
+
+- **D2 — Reason persisted on the position aggregate (positions table), not per-leg.**
+  Close reason is a position-level concept (the position aggregate closes once
+  all legs are done). The `position_legs` table is untouched. The `COALESCE(?, close_reason)`
+  idiom ensures the first recorded reason is never overwritten.
+
+- **D3 — Dynamic SQL in `maybe_close`.** The old `close_leg` had a 4-branch
+  if/elif chain for optional fields. Replaced with a dynamically-built UPDATE
+  that appends SET clauses for each non-None field. This keeps the method
+  maintainable as more optional fields are added.
+
+- **D4 — Manual close emits `POSITION_CLOSED`.** Previously the operator service
+  closed a position without emitting the bus event, meaning `PositionWatcher`
+  never refreshed. This is now fixed — `_close_leg` in the operator service
+  emits the event.
+
+- **D5 — Profit/loss emojis in Telegram.** 💰 for profit, 💸 for loss, 💵 for
+  break-even. This replaces the generic 🔴/🟢 which already represent the YES/NO
+  buy side in `format_positions`.
 
 ## Changes Since Last Session
-- **NEW: `tests/unit/models/__init__.py`** + **`tests/unit/models/test_position.py`** — 12 unit tests for the new `Position.resolution_outcome` and `Position.resolution_payout_usdc` `@property` aggregations. Covers: no-legs, all-open, single-leg won, multi-leg all-won, won + open, won + CLOB-closed, single-leg lost, multi-leg all-lost, mixed, invalid-alone, invalid-overrides-won, invalid-overrides-lost, NULL-payout defensive handling.
-- **MODIFIED: `src/weather_forecast/db/schema.sql`** — `position_legs` gains two additive columns: `resolution_outcome TEXT` (CHECK in `("won", "lost", "invalid")` or NULL) and `payout_usdc REAL` (nullable). Docblock updated to describe the resolution semantics and the new column lifecycle. New "Schema evolution note" block documents the wipe requirement (T-061-D4).
-- **MODIFIED: `src/weather_forecast/models/position.py`** — `PositionLeg` gains `resolution_outcome: Literal["won", "lost", "invalid"] | None` and `payout_usdc: float | None`. `Position.from_db_rows` populates them. The manual `PositionLeg` construction in `position_crud.get_leg_with_position` is updated to match. `Position` gains two `@property`: `resolution_outcome` (aggregate) and `resolution_payout_usdc` (sum).
-- **MODIFIED: `src/weather_forecast/db/position_crud.py`** — two new methods:
-  - `mark_resolved_leg(leg_id, outcome, payout_usdc)` — single UPDATE setting `status='closed'`, `closed_at`, `resolution_outcome`, `payout_usdc`. Does not touch the position aggregate (caller's job to `maybe_close`).
-  - `get_open_positions_by_condition(condition_id)` — DISTINCT positions with at least one open leg on the given condition. Used by the resolver to look up positions to finalize. Multi-position, multi-leg safe.
-- **MODIFIED: `tests/unit/db/test_queries_async.py`** — two new test classes: `TestMarkResolvedLeg` (6 tests) and `TestGetOpenPositionsByCondition` (6 tests). The latter covers: empty, single, multi-market exclusion, closed-position exclusion, partial-close exclusion (multi-leg position where one leg was CLOB-closed), and multi-position-same-market.
-- **MODIFIED: `docs/tracker.md`** — new T-061 task entry in the Active Tasks section with the full PR 1 acceptance criteria and the 6-PR roadmap.
+
+All changes are in the branch `feature/close-reason` (off `main`). 18 files modified.
+
+**New `CloseReason` enum** (`src/weather_forecast/models/position.py`):
+- `CloseReason` StrEnum with values `manual`, `take_profit`, `stop_loss`, `resolution`.
+- `Position.close_reason: CloseReason | None = None` field.
+- `Position.from_db_rows` parses `close_reason` with enum validation; invalid values
+  resolve to `None` (prevents crash on bad data).
+
+**Schema change** (`src/weather_forecast/db/schema.sql`):
+- `positions` table gains `close_reason TEXT` with `CHECK (close_reason IS NULL OR close_reason IN ('manual', 'take_profit', 'stop_loss', 'resolution'))`.
+
+**CRUD layer** (`src/weather_forecast/db/position_crud.py`):
+- `maybe_close()` accepts `reason: CloseReason | None = None`, writes it via
+  `COALESCE(?, close_reason)` so existing reasons survive.
+- `mark_resolved_leg()` accepts `reason: CloseReason = CloseReason.RESOLUTION`.
+- `close_leg()` now uses dynamic SQL for optional fields (replaces 4-branch if/elif).
+
+**Sync queries** (`src/weather_forecast/db/queries.py`):
+- `maybe_close_position()` updated with optional `reason` param for consistency.
+
+**Trading service** (`src/weather_forecast/services/trading_service.py`):
+- `CloseRequest` gains `reason: CloseReason | None = None`.
+- `PositionClosedEvent` gains `reason`, `token_id`, `condition_id`.
+- `_handle_close` → `_record_close_leg` passes `reason` through to `crud.maybe_close`.
+- The emitted event includes reason.
+
+**Position monitor** (`src/weather_forecast/services/position_monitor.py`):
+- `ExitSignal.reason` changed from `str` to `CloseReason`.
+- `_on_exit` emits `POSITION_CLOSE` with `reason` in payload.
+
+**Position resolver** (`src/weather_forecast/services/position_resolver.py`):
+- `_maybe_close_position` accepts `reason` param, passes `CloseReason.RESOLUTION`.
+- Emits `POSITION_CLOSED` event with `reason: "resolution"`.
+
+**Operator service** (`src/weather_forecast/operator/service.py`):
+- `close_position_manual` accepts `reason: CloseReason = CloseReason.MANUAL`.
+- Emits `POSITION_CLOSED` event via bus (was missing before).
+- Reloads position after close to report `net_pnl`.
+
+**Operator models** (`src/weather_forecast/operator/models.py`):
+- `CloseResult` gains `net_pnl: float | None = None` and `reason: CloseReason | None = None`.
+
+**Telegram notifications** (`src/weather_forecast/services/telegram_notifier.py`):
+- `_format_closed` uses 💰/💸/💵 emojis based on net P&L sign.
+- Shows human-readable reason: "take profit", "stop loss", "market resolution", "manual".
+- `_format_resolved` uses 💸 for lost instead of 📉.
+
+**Operator bot formatting** (`src/weather_forecast/operator_bot/formatting.py`):
+- `format_close_result` shows profit/loss emoji + reason + net P&L.
+
+**Tests added/updated:**
+- `tests/unit/db/test_queries_async.py` — 3 new tests in `TestMaybeClose` (records_reason, preserves_existing, null_when_unspecified).
+- `tests/unit/models/test_position.py` — `TestCloseReason` (enum values), `TestPositionFromDbRows` (close_reason loaded from rows, invalid reason handled).
+- `tests/unit/services/test_price_monitor_service.py` — `test_exit_payload_includes_reason`.
+- `tests/unit/services/test_trading_service.py` — `test_emits_reason_on_close`.
+- `tests/unit/services/test_position_resolver.py` — extended `test_emits_position_resolved_and_position_closed` to assert `reason: "resolution"`.
+- `tests/unit/services/test_telegram_notifier.py` — 3 new tests in `TestFormatters` (profit, loss, resolution formatting).
+- `tests/unit/operator_bot/test_formatting.py` — updated assertions for new emoji/reason format.
 
 ## Validation & Evidence
-- `pytest tests/unit --ignore=tests/unit/test_main.py` → **864 passed**, 1 pre-existing `RuntimeWarning` (unrelated, in `test_service_abc.py`). Was 838 baseline; **+26 new** (12 model @property tests, 14 CRUD tests).
-- `ruff check` on the 4 changed source/test files → 2 pre-existing F821 errors (`models/position.py:172,173` — missing `Any` import). Confirmed identical on `main` before this session via `git stash` + re-check. Part of the project's pre-existing mypy/ruff debt (R6 in prior handoff). Not introduced by this PR; out of scope.
-- `ruff format --check` on the 4 changed source/test files → 3 reformatted, 1 already-formatted. Re-run after format: `864 passed` (no regression).
-- `mypy src/weather_forecast/db/position_crud.py src/weather_forecast/models/position.py` → 2 pre-existing F821 errors (same as ruff). Confirmed identical on `main` before this session.
-- `python -c "import sqlite3; sqlite3.connect(':memory:').execute('CREATE TABLE x (a INT)'); sqlite3.connect(':memory:').execute('ALTER TABLE x ADD COLUMN IF NOT EXISTS y TEXT')"` → raises `sqlite3.OperationalError: near "EXISTS": syntax error` (confirms T-061-D4 — SQLite's `ALTER TABLE ADD COLUMN` lacks `IF NOT EXISTS` even in 3.51.3; this is the reason the migration is via wipe).
-- `python -c "import sqlite3; print(sqlite3.sqlite_version)"` → `3.51.3` (Python 3.12.13's bundled version, much newer than the 3.35 minimum that introduced `IF NOT EXISTS` for `RENAME`).
-- `git status` → branch `feature/position-resolver`, 4 modified files + 1 untracked dir, **uncommitted** (awaits operator review per the prior handoff's standing instruction).
-- `git diff --stat` → 4 files changed, 320 insertions(+), 8 deletions(-). New `tests/unit/models/test_position.py` not in the stat (untracked).
+
+- `pytest tests/unit --ignore=tests/unit/test_main.py` → **1088 passed**, 1 pre-existing `RuntimeWarning` (unrelated). Was 1078 baseline; +10 new tests.
+- `ruff check .` → 56 pre-existing errors (same as baseline, none in modified files).
+- `ruff format --check` → no issues on modified files.
+- `mypy` on all 10 modified source files → **Success: no issues found**.
+- All three close paths have test coverage:
+  - Manual: `operator/test_service.py` (existing + `close_position_manual` now returns `net_pnl`).
+  - Take-profit/stop-loss: `test_price_monitor_service.py` checks emitted event payload reason.
+  - Resolution: `test_position_resolver.py` checks emitted `POSITION_CLOSED` has `reason: "resolution"`.
+  - DB persistence: `test_queries_async.py` verifies reason stamped and preserved.
+  - Telegram formatting: `test_telegram_notifier.py` verifies emoji + reason text.
+  - Operator bot formatting: `test_formatting.py` verifies close result render.
 
 ## Risks & Unknowns
-- **R1. Existing production database needs a wipe.** The two new columns are only added by re-bootstrapping the schema. For local dev (`:memory:`) and fresh Docker Compose volumes, this happens automatically. For a pre-existing PostgreSQL volume, the operator must run `docker compose down -v && docker compose up -d` before this lands. The schema comment block flags this. (No production data yet per the prior handoff — this is a pre-merge concern, not an in-flight concern.)
-- **R2. `py-clob-client` redeem API is unverified.** PR 5 needs to wire `clob.redeem(token_id, shares)` and the operator's earlier answer was "dont know". Before PR 5, I need to verify the API exists in `py-clob-client>=0.17`; if not, the fallback is a `web3.py` wrapper for the UMX/CTF contract.
-- **R3. Pre-existing F821 / mypy debt.** `models/position.py` is missing `from typing import Any`. Two errors, both in `Position.from_db_rows` (the existing classmethod — not introduced by this session, but my new code paths don't trigger it). Tracked in the prior handoff's R6; out of scope for T-061.
-- **R4. The "won big move trips take-profit" race.** When a market resolves, the WS sends a final tick at YES≈1.0/NO≈0.0. The monitor's take-profit / stop-loss will likely fire on this tick, `TradingService._handle_close` will try to SELL on a frozen order book and fail. The position stays "open" in the DB, the resolver picks it up on the next WS/poll trigger, and the failed SELL is one log line. Acceptable noise. The alternative (preempting the monitor with a second WS connection) is more code for negligible benefit.
-- **R5. `mark_resolved_leg` does not check leg.status before updating.** A defensive `WHERE id = ? AND status = 'open'` clause would prevent accidentally re-marking an already-closed leg. Deferred — the resolver is the only caller and it's idempotency-guarded at the position level (already-closed positions are skipped). If a non-resolver caller is added later, add the WHERE clause.
-- **R6. No new integration test for the schema change against a real postgres.** The unit tests use `:memory:` sqlite. T-036 was the last real-postgres smoke test. A future T-NNN can add an integration test once the resolver service is wired (PR 4) — at that point the schema columns will be exercised end-to-end.
+
+- **R1 — Backward compat: existing closed positions have `close_reason IS NULL`.** The `from_db_rows` loader handles `None` cleanly (returns `None` from the model field). The Telegram formatter shows "unknown" for null reasons. No crash.
+- **R2 — The `_format_closed` function relies on `position.net_pnl` which requires a mark price.** If a close happens without a leg having `current_price` (open) or `exit_price` (closed), `net_pnl` returns `None` and the fallback uses 💵 with "N/A". This is consistent with the existing P&L display behavior.
+- **R3 — No ADR was written for this feature.** The close reason is a additive, backwards-compatible change. If the operator wants an ADR, one can be written.
 
 ## Next Steps
-1. **Operator review of T-061 PR 1.** Inspect the diff (4 files, 320+/8-). Confirm the resolver design is acceptable.
-2. **Commit PR 1** (per the prior handoff's "Confirm with operator before creating the branch / committing" rule). Suggested message: `feat(db,model): add resolution outcome + payout columns to position_legs (T-061 PR 1)`. Conventional Commits.
-3. **T-061 PR 2 — event types + Pydantic models.** Add `EventType.POSITION_RESOLVED`, `POSITION_RESOLUTION_UNKNOWN`, `POSITION_REDEEM_FAILED` to `events.py`. Add `MarketResolution` and `ResolutionOutcome` Pydantic models in `models/resolution.py`. Zero behavior change. ~1 hour.
-4. **T-061 PR 3 — `PositionResolverService` skeleton + position-monitor unsubscribe fix.** Wires the service into `ServiceRegistry` behind a `position_resolver.enabled` config flag (default off). Logs only — no DB writes, no on-chain calls. The monitor fix: `_load_and_rebuild` in `position_monitor.py` computes the set-diff of condition_ids (with refcount) and sends an `unsubscribe` for any that dropped to 0. ~2 hours including the unit test for the diff logic.
-5. **T-061 PR 4 — decision logic + DB writes + events.** The resolver's `_check_position` method: fetch market state from Gamma, compare to leg direction, call `mark_resolved_leg` + `maybe_close`, emit events. Still no on-chain call. ~2 hours.
-6. **T-061 PR 5 — `clob.redeem()` integration with retry + DRY_RUN gate.** This is where R2 (the `py-clob-client` API question) needs answering. ~3 hours including retry tests.
-7. **T-061 PR 6 — Telegram notifier + ADR-0007 + `docs/design.md` update.** ~2 hours.
-8. **Pre-existing mypy/ruff debt** — out of scope here; tracked in the prior handoff (R3/R6). A dedicated sweep after the T-061 feature lands.
-9. **Pre-existing `test_registers_all_five_services` failure** in `tests/unit/test_main.py` — out of scope here; tracked in the prior handoff (R6).
-10. **Pre-T-020 (live micro-trading)** — no change. Still gated on the bias job producing real `bias_factors` (T-060).
 
-## Status Summary
-- **T-061 PR 1 (schema + CRUD)** — ✅ working tree on `feature/position-resolver`, uncommitted, needs review.
-- Total: **864 unit tests pass** (was 838; +26 new). Zero regressions. Zero behavior change. Zero new dependencies.
-- The bot is now ready for PR 2 (event types + models), which is a small, risk-free addition before the resolver service lands in PR 3.
+1. **Review the branch** (`feature/close-reason`, off `main`). 18 files modified, uncommitted.
+2. **Commit** after review. Suggested message: `feat(close): add close_reason to position aggregate — enum, DB column, bus payload, Telegram display (💰💸)`
+3. **Merge to `main`** and delete the feature branch.
+4. **Optionally update `docs/tracker.md`** to close any tracking entry for this feature.
+5. **Next feature** — the operator may want to pick up from the T-061 roadmap (PositionResolverService PR 2+: event types, service skeleton, on-chain redeem).
