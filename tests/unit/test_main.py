@@ -120,6 +120,33 @@ class TestBuildServices:
         config = args[0]
         assert config.price_target_delta == 0.42
 
+    def test_installs_redis_event_bus_before_building_services(self) -> None:
+        """``_build_services`` installs a RedisEventBus via set_bus before any
+        service (which reads the singleton via get_bus() in __init__) is
+        constructed."""
+        from weather_forecast.events import get_bus, reset_bus
+        from weather_forecast.redis_events import RedisEventBus
+
+        reset_bus()
+        try:
+            with (
+                patch("weather_forecast.main.start_scheduler"),
+                patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
+                patch("weather_forecast.services.position_monitor.PositionMonitorService"),
+                patch("weather_forecast.services.position_watcher.PositionWatcher"),
+                patch("weather_forecast.services.telegrambot.OperatorBotService"),
+                patch("weather_forecast.services.trading_service.TradingService"),
+                patch("weather_forecast.trader.clob.ClobClientWrapper"),
+            ):
+                fake_redis = MagicMock()
+                mock_build_redis.return_value = fake_redis
+                asyncio.run(_build_services(_settings()))
+            bus = get_bus()
+            assert isinstance(bus, RedisEventBus)
+            assert bus._redis is fake_redis
+        finally:
+            reset_bus()
+
     def test_watcher_receives_monitor_instance(self) -> None:
         """The watcher is constructed with the monitor instance."""
         with (

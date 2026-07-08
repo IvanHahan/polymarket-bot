@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
@@ -534,6 +534,7 @@ class TestEvaluateMarket:
         )
 
         bus = MagicMock()
+        bus.publish = AsyncMock()
         with (
             patch(
                 "weather_forecast.strategies.weather_strategy.compute_ensemble",
@@ -562,8 +563,8 @@ class TestEvaluateMarket:
                 clob,
             )
         assert result is True
-        bus.emit.assert_called_once()
-        args = bus.emit.call_args[0]
+        bus.publish.assert_awaited_once()
+        args = bus.publish.call_args[0]
         assert args[0] == "position_open_request"
         payload = args[1]
         assert payload["run_id"] == "r1"
@@ -598,6 +599,7 @@ class TestEvaluateMarket:
         )
 
         bus = MagicMock()
+        bus.publish = AsyncMock()
         with (
             patch(
                 "weather_forecast.strategies.weather_strategy.compute_ensemble",
@@ -626,7 +628,7 @@ class TestEvaluateMarket:
                 clob,
             )
         assert result is True
-        payload = bus.emit.call_args[0][1]
+        payload = bus.publish.call_args[0][1]
         legs = payload["legs"]
         assert len(legs) == 1
         leg = legs[0]

@@ -348,6 +348,17 @@ class TradingService(Service):
                 return
 
             # ---- Idempotency: drop legs whose token already has an open leg ----
+            # This DB-state check is also what makes redelivery of the same
+            # POSITION_OPEN_REQUEST safe under the Redis-backed bus's
+            # at-least-once delivery (see weather_forecast.redis_events):
+            # if this request already succeeded once and only the XACK was
+            # lost, every leg below is already open and gets dropped, so a
+            # replay is a no-op rather than a duplicate BUY. It does NOT
+            # protect against a crash between placing the CLOB order and
+            # the DB insert below — that gap already existed before Redis
+            # (a mid-handler crash today just loses the process, full
+            # stop); redelivery makes it reachable via replay too, but
+            # closing it is out of scope for this change.
             new_legs: list[OpenLeg] = []
             for leg in req.legs:
                 already = await crud.has_open_leg_for_token(leg.condition_id, leg.token_id)
@@ -439,7 +450,11 @@ class TradingService(Service):
                 len(legs_data),
             )
             await conn.commit()
-            self._bus.emit(EventType.POSITION_OPENED, {"position_id": position.id})
+            # Awaited (not emit()'s fire-and-forget) so the publish is
+            # guaranteed to land before this handler returns — this is
+            # money-moving state, not worth the small window emit()
+            # trades away for zero call-site churn elsewhere.
+            await self._bus.publish(EventType.POSITION_OPENED, {"position_id": position.id})
         finally:
             await conn.close()
 
@@ -465,6 +480,14 @@ class TradingService(Service):
         hold the parent's FK lock in opposite orders). The lock
         is held across the CLOB orders and the DB writes so the
         resolver cannot interleave between legs.
+
+        Idempotency: the ``open_legs`` check below (empty -> return)
+        is what makes redelivery of the same ``position_close`` event
+        safe under the event bus's at-least-once delivery — a replay
+        after every leg is already closed is a no-op, not a duplicate
+        SELL. Same caveat as the open path: a crash between placing a
+        SELL and recording it is a pre-existing gap, not introduced
+        by this change.
         """
         conn = await get_async_connection()
         crud = PositionCrud(conn)
@@ -638,7 +661,8 @@ class TradingService(Service):
         # source of truth for this leg; Redis is no longer used.
         if self._pnl_cache is not None:
             await self._pnl_cache.clear(leg_id)
-        self._bus.emit(
+        # Awaited for the same reason as the POSITION_OPENED publish above.
+        await self._bus.publish(
             EventType.POSITION_CLOSED,
             PositionClosedEvent(
                 position_id=position_id,
