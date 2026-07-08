@@ -211,6 +211,58 @@ class TestExceptionIsolation:
 
 
 # ---------------------------------------------------------------------------
+# Backlog discard: a busy consumer drops piled-up messages, it doesn't
+# queue them for later
+# ---------------------------------------------------------------------------
+
+
+class TestBacklogDiscard:
+    async def test_only_newest_processed_when_backlog_preexists(self, fake_redis: Any) -> None:
+        """If several messages are already queued by the time a
+        consumer group first reads, only the newest is dispatched —
+        the rest are dropped, not run afterward."""
+        for i in range(3):
+            await fake_redis.xadd("events:evt", {"data": _envelope_json("evt", {"n": i})})
+
+        received: list[Any] = []
+        bus = RedisEventBus(fake_redis)
+        bus.add_listener("Svc", "evt", lambda p: received.append(p))
+        await _settle()
+
+        assert received == [{"n": 2}]
+        assert bus.discarded_while_busy == 2
+        await bus.aclose()
+
+    async def test_discarded_messages_are_acked_not_left_pending(self, fake_redis: Any) -> None:
+        """Discarded entries must be ack'd — otherwise they would sit
+        in the group's pending list forever instead of being dropped
+        cleanly."""
+        for i in range(3):
+            await fake_redis.xadd("events:evt", {"data": _envelope_json("evt", {"n": i})})
+
+        bus = RedisEventBus(fake_redis)
+        bus.add_listener("Svc", "evt", lambda _p: None)
+        await _settle()
+        await bus.aclose()
+
+        pending = await fake_redis.xpending("events:evt", "svc")
+        assert pending["pending"] == 0
+
+    async def test_no_discard_when_events_are_spaced_out(self, bus: RedisEventBus) -> None:
+        """The normal, non-backlogged case is unaffected: one event at
+        a time, fully settled between each, is never discarded."""
+        received: list[Any] = []
+        bus.add_listener("Svc", "evt", lambda p: received.append(p))
+        await bus.publish("evt", {"n": 1})
+        await _settle()
+        await bus.publish("evt", {"n": 2})
+        await _settle()
+
+        assert received == [{"n": 1}, {"n": 2}]
+        assert bus.discarded_while_busy == 0
+
+
+# ---------------------------------------------------------------------------
 # Durability: the whole point of Streams over Pub/Sub or the in-memory bus
 # ---------------------------------------------------------------------------
 

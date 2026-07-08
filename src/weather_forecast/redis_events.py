@@ -38,19 +38,29 @@ Design
   handler(s) directly — no thread hop, no ``set_loop()`` needed
   (``set_loop`` is kept as a no-op purely for interface parity, since
   every ``Service`` calls it unconditionally today).
-- **At-least-once delivery.** A message is ``XACK``-ed after its
-  handlers have all run, *regardless of whether a handler raised* —
-  this mirrors the in-memory bus's existing "log and move on"
-  exception isolation rather than introducing redelivery-loop /
-  dead-letter machinery (out of scope for this pass; see AGENTS.md
-  follow-ups). The result: redelivery only happens if the *process*
-  dies between a handler completing and the ``XACK`` landing, not on
-  ordinary handler bugs. Because delivery is at-least-once, handlers
-  that mutate state (``TradingService._on_open_request`` /
-  ``_on_close_request``) must be idempotent against being called
-  twice with the same payload — see the DB-state checks in
-  ``trading_service.py`` (``has_open_leg_for_token`` /
-  "no open legs left") that double as this guard.
+- **At-least-once delivery, but no backlog queue.** A message is
+  ``XACK``-ed after its handlers have all run, *regardless of whether
+  a handler raised* — this mirrors the in-memory bus's existing "log
+  and move on" exception isolation rather than introducing
+  redelivery-loop / dead-letter machinery (out of scope for this
+  pass; see AGENTS.md follow-ups). The result: redelivery only
+  happens if the *process* dies between a handler completing and the
+  ``XACK`` landing, not on ordinary handler bugs. Because delivery is
+  at-least-once, handlers that mutate state
+  (``TradingService._on_open_request`` / ``_on_close_request``) must
+  be idempotent against being called twice with the same payload —
+  see the DB-state checks in ``trading_service.py``
+  (``has_open_leg_for_token`` / "no open legs left") that double as
+  this guard. Separately, a consumer never works through a backlog:
+  if more than one message has accumulated on a ``(event_type,
+  group)`` by the time a read happens (because the previous dispatch
+  was still running), only the *newest* is handed to its handlers —
+  the rest are ``XACK``-ed and dropped *without* running handlers
+  (see :attr:`RedisEventBus.discarded_while_busy`). A consumer that
+  is busy never builds up a queue of stale work to grind through
+  later; it always acts on the freshest state once it comes up for
+  air (a trading signal's value is time-sensitive — an older queued
+  request is never preferable to a newer one for the same decision).
 - **Payloads must be JSON-safe.** Each entry is one
   :class:`~weather_forecast.models.event_envelope.EventEnvelope`,
   stored as a single ``data`` field containing
@@ -102,6 +112,12 @@ _XReadGroupResponse = list[tuple[str, list[tuple[str, dict[str, str]]]]]
 # behind, not a tuned throughput parameter.
 _STREAM_MAXLEN = 10_000
 
+# Max entries fetched per XREADGROUP call. This must comfortably cover
+# any realistic backlog for these low-volume streams so the "discard
+# everything but the oldest" logic in _consume_loop sees the *whole*
+# pile-up in one read, not just a chunk of it.
+_READ_COUNT = 1_000
+
 # Block duration (ms) for each XREADGROUP poll against a real Redis
 # server. Just caps how long a consumer loop can be blocked inside one
 # call — cancellation (service stop) interrupts it immediately
@@ -150,6 +166,7 @@ class RedisEventBus:
         # event_type -> Listener metadata, for get_listeners() / status screens.
         self._listeners: dict[str, list[Listener]] = {}
         self._failed_emits = 0
+        self._discarded_while_busy = 0
         self._consumer_name = f"{socket.gethostname()}-{id(self)}"
 
     # ------------------------------------------------------------------
@@ -294,6 +311,16 @@ class RedisEventBus:
         """Count of publish failures and handler exceptions since construction."""
         return self._failed_emits
 
+    @property
+    def discarded_while_busy(self) -> int:
+        """Count of messages dropped because a backlog built up while busy.
+
+        See the "no backlog queue" section of the module docstring.
+        Distinct from :attr:`failed_emits`: these are not errors, just
+        the deliberate "process the oldest, drop the rest" policy.
+        """
+        return self._discarded_while_busy
+
     def __contains__(self, event_type: str) -> bool:
         return event_type in self._listeners or any(
             et == event_type for et, _group in self._handlers
@@ -341,7 +368,7 @@ class RedisEventBus:
                         group,
                         self._consumer_name,
                         {stream: ">"},
-                        count=10,
+                        count=_READ_COUNT,
                         block=_BLOCK_MS,
                     ),
                 )
@@ -362,8 +389,29 @@ class RedisEventBus:
                 continue
 
             for _stream_name, messages in response:
-                for message_id, fields in messages:
-                    await self._dispatch(stream, group, event_type, message_id, fields)
+                if not messages:
+                    continue
+                # Only the newest message is dispatched; anything else
+                # that piled up while the previous dispatch was still
+                # running is dropped, not queued for a later turn — a
+                # busy consumer always acts on the freshest state, not
+                # stale queued-up ones. See the "no backlog queue"
+                # section of the module docstring.
+                message_id, fields = messages[-1]
+                stale = messages[:-1]
+                if stale:
+                    self._discarded_while_busy += len(stale)
+                    for stale_id, _stale_fields in stale:
+                        await self._redis.xack(stream, group, stale_id)
+                    logger.info(
+                        "RedisEventBus: dropping {} message(s) on {!r}/{!r} (busy); "
+                        "processing only the newest ({!r})",
+                        len(stale),
+                        event_type,
+                        group,
+                        message_id,
+                    )
+                await self._dispatch(stream, group, event_type, message_id, fields)
 
     async def _dispatch(
         self,
