@@ -532,6 +532,33 @@ class TestMessageHandling:
             finally:
                 await svc.stop()
 
+    async def test_exit_payload_includes_reason(self) -> None:
+        """A take-profit exit signal carries the reason on the bus."""
+        leg = _leg(
+            token_id="tk-1",
+            direction="YES",
+            entry_price=0.20,
+            current_price=0.50,
+            fee_rate=0.05,
+            fees_paid=0.0,
+        )
+        pos = _position(legs=[leg], target_delta=0.20)
+        received: list[Any] = []
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._bus.on("position_close", lambda p: received.append(p))
+        with _patched_db([pos]), _ws_cm([[]]):
+            await svc.start()
+            try:
+                msg = json.dumps(
+                    {"event_type": "last_trade_price", "asset_id": "tk-1", "price": "0.45"}
+                )
+                await svc._handle_message(msg)
+            finally:
+                await svc.stop()
+        assert len(received) == 1
+        assert received[0]["position_id"] == 1
+        assert received[0]["reason"] == "take_profit"
+
     async def test_unknown_token_id_ignored(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):

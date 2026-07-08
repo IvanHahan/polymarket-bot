@@ -356,6 +356,23 @@ class TestPositionClosedEmission:
         payload = self._handler.call_args[0][0]
         assert payload["position_id"] == 901
 
+    async def test_emits_reason_on_close(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        _seed_position(db_path, position_id=902, token_id="tok-close-reason", cost_usdc=2.0)
+        mock_clob.get_midpoint_price.return_value = 0.60
+
+        req = CloseRequest(position_id=902, reason="take_profit")
+        await service._handle_close(req)
+
+        self._handler.assert_called_once()
+        payload = self._handler.call_args[0][0]
+        assert payload["position_id"] == 902
+        assert payload["reason"] == "take_profit"
+
     async def test_does_not_emit_on_nonexistent_position(
         self,
         service: TradingService,
@@ -510,9 +527,7 @@ class TestRedisLockOnClose:
         from weather_forecast.db import queries
 
         # Seed a position with leg id 100 (default in _seed_position).
-        _seed_position(
-            db_path, position_id=901, leg_id=100, token_id="tok-lock-2", cost_usdc=2.0
-        )
+        _seed_position(db_path, position_id=901, leg_id=100, token_id="tok-lock-2", cost_usdc=2.0)
         mock_clob.get_midpoint_price.return_value = 0.60
         # Pre-populate the PnL cache.
         await pnl_cache.write(100, 0.55)

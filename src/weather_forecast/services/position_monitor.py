@@ -62,7 +62,7 @@ from weather_forecast.db import async_connection
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.events import EventType, get_bus
-from weather_forecast.models.position import Position, PositionLeg
+from weather_forecast.models.position import CloseReason, Position, PositionLeg
 from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.service import Service, ServiceStatus
 
@@ -149,7 +149,7 @@ class ExitSignal:
         current_price: The current market price (the leg's tick).
         target_delta: The price move that triggered the signal.
         direction: ``"YES"`` or ``"NO"`` — the leg's direction.
-        reason: ``"take_profit"`` or ``"stop_loss"``.
+        reason: CloseReason.
     """
 
     def __init__(
@@ -162,7 +162,7 @@ class ExitSignal:
         current_price: float,
         target_delta: float,
         direction: str,
-        reason: str,
+        reason: CloseReason,
     ) -> None:
         self.token_id = token_id
         self.condition_id = condition_id
@@ -209,10 +209,7 @@ def _position_estimated_net_pnl(position: Position) -> float | None:
     """
     total = 0.0
     for leg in position.legs:
-        if leg.status == "closed":
-            price = leg.exit_price
-        else:
-            price = leg.current_price
+        price = leg.exit_price if leg.status == "closed" else leg.current_price
         if price is None or leg.entry_price <= 0:
             return None
         if leg.direction == "YES":
@@ -553,7 +550,7 @@ class PositionMonitorService(Service):
                     current_price=current_price,
                     target_delta=position.target_delta,
                     direction=leg.direction,
-                    reason="take_profit",
+                    reason=CloseReason.TAKE_PROFIT,
                 )
             )
             self._positions.pop(position.id, None)
@@ -568,7 +565,7 @@ class PositionMonitorService(Service):
                     current_price=current_price,
                     target_delta=position.stop_loss_delta,
                     direction=stop_leg.direction,
-                    reason="stop_loss",
+                    reason=CloseReason.STOP_LOSS,
                 )
             )
             self._positions.pop(position.id, None)
@@ -608,11 +605,16 @@ class PositionMonitorService(Service):
         """Emit ``position_close`` on the bus for the ``TradingService``.
 
         The close handler closes every open leg of the position at the
-        current midpoint, so only the ``position_id`` is needed.
+        current midpoint, so only the ``position_id`` is needed. The
+        ``reason`` is preserved so the position aggregate can record why
+        the close happened.
         """
         self._bus.emit(
             EventType.POSITION_CLOSE,
-            {"position_id": signal.position_id},
+            {
+                "position_id": signal.position_id,
+                "reason": signal.reason.value,
+            },
         )
 
 

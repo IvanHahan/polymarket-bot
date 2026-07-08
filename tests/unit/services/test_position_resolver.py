@@ -196,8 +196,8 @@ class _FakeConn:
                     break
             return _FakeCursor([])
         if "UPDATE POSITIONS" in sql_upper and "NOT EXISTS" in sql_upper:
-            # maybe_close: params = (position_id, position_id)
-            position_id = params[0]
+            # maybe_close: params = (reason, position_id, position_id)
+            position_id = params[1]
             target_pos = next((r for r in self._position_rows if r["id"] == position_id), None)
             all_legs_closed = all(
                 r["status"] == "closed" for r in self._leg_rows if r["position_id"] == position_id
@@ -362,9 +362,7 @@ class TestStartStop:
     async def test_stop_cancels_poll_task(self) -> None:
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(
-                ResolverConfig(poll_interval_seconds=60), _fake_gamma()
-            )
+            svc = PositionResolverService(ResolverConfig(poll_interval_seconds=60), _fake_gamma())
             await svc.start()
             assert svc._poll_task is not None
             await svc.stop()
@@ -467,9 +465,7 @@ class TestPollBehaviour:
         """
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
-            svc = PositionResolverService(
-                ResolverConfig(poll_interval_seconds=1), _fake_gamma()
-            )
+            svc = PositionResolverService(ResolverConfig(poll_interval_seconds=1), _fake_gamma())
             await svc.start()
             try:
                 with patch.object(
@@ -782,9 +778,7 @@ class TestCheckConditionNotFound:
             await svc.start()
             try:
                 # Poll 1: not_found (streak 1)
-                gamma.set_responses(
-                    {"cond-A": self._not_found_resolution("cond-A")}
-                )
+                gamma.set_responses({"cond-A": self._not_found_resolution("cond-A")})
                 await svc._check_condition("cond-A")
                 assert svc._not_found_streak.get("cond-A") == 1
                 # Poll 2: market reappears as active (not resolved yet)
@@ -904,6 +898,10 @@ class TestCheckPosition:
                 assert payload["condition_id"] == "cond-A"
                 assert payload["outcome"] == "won"
                 assert payload["payout_usdc"] == 3.0
+                # The POSITION_CLOSED event carries a resolution reason.
+                payload_c = closed[0][1]
+                assert payload_c["position_id"] == 45
+                assert payload_c["reason"] == "resolution"
             finally:
                 await svc.stop()
 
@@ -991,9 +989,7 @@ class TestRedeemFlow:
             legs=[_leg(leg_id=10, direction="YES", condition_id="cond-A", shares=3.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(
-                ResolverConfig(), gamma, redeemer=None
-            )
+            svc = PositionResolverService(ResolverConfig(), gamma, redeemer=None)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
@@ -1005,6 +1001,7 @@ class TestRedeemFlow:
                 assert updated.legs[0].simulated is False
             finally:
                 await svc.stop()
+
     async def test_redeem_on_resolution_false_skips_call(self) -> None:
         """``config.redeem_on_resolution=False`` is a kill switch that
         records the outcome but skips the on-chain call.
@@ -1074,9 +1071,7 @@ class TestRedeemFlow:
             legs=[_leg(leg_id=13, direction="YES", condition_id="cond-A", shares=5.0)],
         )
         # Use very short retry delays so the test runs fast.
-        cfg = ResolverConfig(
-            redeem_retry_delays=[0.01, 0.01, 0.01]
-        )
+        cfg = ResolverConfig(redeem_retry_delays=[0.01, 0.01, 0.01])
         with _patched_db([pos]):
             svc = PositionResolverService(cfg, gamma, redeemer=mr)
             await svc.start()
@@ -1106,9 +1101,7 @@ class TestRedeemFlow:
             run_id="r54",
             legs=[_leg(leg_id=14, direction="YES", condition_id="cond-A", shares=6.0)],
         )
-        cfg = ResolverConfig(
-            redeem_retry_delays=[0.01, 0.01]
-        )
+        cfg = ResolverConfig(redeem_retry_delays=[0.01, 0.01])
         received: list[tuple[str, Any]] = []
         with _patched_db([pos]):
             svc = PositionResolverService(cfg, gamma, redeemer=mr)
@@ -1123,9 +1116,7 @@ class TestRedeemFlow:
                 # were recorded because every call raised.
                 assert mr.calls == []
                 # POSITION_REDEEM_FAILED was emitted.
-                failed = [
-                    e for e in received if e[0] == EventType.POSITION_REDEEM_FAILED
-                ]
+                failed = [e for e in received if e[0] == EventType.POSITION_REDEEM_FAILED]
                 assert len(failed) == 1
                 payload = failed[0][1]
                 assert payload["leg_id"] == 14
@@ -1201,9 +1192,7 @@ class TestRedisLockOnResolve:
         Returns ``(fake_redis, position)``.
         """
         gamma = _FakeGamma()
-        gamma.set_responses(
-            {"cond-A": _resolution("cond-A", winning_outcome=winning_outcome)}
-        )
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome=winning_outcome)})
         from weather_forecast.services.redeemer import MockRedeemer
 
         mr = MockRedeemer()
@@ -1213,9 +1202,7 @@ class TestRedisLockOnResolve:
             legs=[_leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)],
         )
         with _patched_db([pos]):
-            svc = PositionResolverService(
-                ResolverConfig(), gamma, redeemer=mr, redis=redis_client
-            )
+            svc = PositionResolverService(ResolverConfig(), gamma, redeemer=mr, redis=redis_client)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
@@ -1223,18 +1210,14 @@ class TestRedisLockOnResolve:
                 await svc.stop()
         return redis_client, pos
 
-    async def test_resolve_acquires_and_releases_lock(
-        self, fake_redis: Any
-    ) -> None:
+    async def test_resolve_acquires_and_releases_lock(self, fake_redis: Any) -> None:
         from weather_forecast.db import position_lock
 
         await self._run_resolve_with_lock(fake_redis)
         # The lock was acquired and released by the resolve flow.
         assert (await fake_redis.exists(position_lock._key(55))) == 0
 
-    async def test_resolve_waits_for_existing_lock(
-        self, fake_redis: Any
-    ) -> None:
+    async def test_resolve_waits_for_existing_lock(self, fake_redis: Any) -> None:
         """A pre-existing lock is respected: the resolve flow waits."""
         import asyncio
         import time
@@ -1257,9 +1240,7 @@ class TestRedisLockOnResolve:
         # The resolve waited for the holder to release (~50ms).
         assert elapsed >= 0.04
 
-    async def test_resolve_skips_on_lock_timeout(
-        self, fake_redis: Any
-    ) -> None:
+    async def test_resolve_skips_on_lock_timeout(self, fake_redis: Any) -> None:
         """A long-held lock makes the resolve give up and retry on the next tick.
 
         The resolver's ``_check_position`` calls
@@ -1278,27 +1259,21 @@ class TestRedisLockOnResolve:
         # recurse into itself.
         real_acquire = position_lock.acquire
 
-        async def short_acquire(
-            redis: Any, position_id: int, **_kwargs: Any
-        ) -> Any:
+        async def short_acquire(redis: Any, position_id: int, **_kwargs: Any) -> Any:
             return await real_acquire(redis, position_id, timeout=0.05)
 
         # Pre-acquire the lock for longer than the test will wait.
         holder = await position_lock.acquire(fake_redis, 55)
         try:
             gamma = _FakeGamma()
-            gamma.set_responses(
-                {"cond-A": _resolution("cond-A", winning_outcome="YES")}
-            )
+            gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome="YES")})
             from weather_forecast.services.redeemer import MockRedeemer
 
             mr = MockRedeemer()
             pos = _position(
                 position_id=55,
                 run_id="r55",
-                legs=[
-                    _leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)
-                ],
+                legs=[_leg(leg_id=15, direction="YES", condition_id="cond-A", shares=2.0)],
             )
             with _patched_db([pos]):
                 svc = PositionResolverService(
@@ -1318,4 +1293,3 @@ class TestRedisLockOnResolve:
                     await svc.stop()
         finally:
             await holder.release()
-

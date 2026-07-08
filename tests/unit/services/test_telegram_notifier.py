@@ -20,6 +20,7 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.events import EventType, reset_bus
 from weather_forecast.services.telegram_notifier import (
     TelegramNotifier,
+    _format_closed,
     _format_redeem_failed,
     _format_resolution_unknown,
     _format_resolved,
@@ -263,7 +264,135 @@ class TestOnRedeemFailed:
 
 
 class TestFormatters:
+    def test_format_closed_profit(self) -> None:
+        from weather_forecast.models.position import Position
+
+        pos = Position.from_db_rows(
+            {
+                "id": 1,
+                "run_id": "r1",
+                "status": "closed",
+                "opened_at": "2026-07-01T00:00:00",
+                "closed_at": "2026-07-02T00:00:00",
+                "close_reason": "take_profit",
+                "target_delta": 0.20,
+                "stop_loss_delta": 0.20,
+            },
+            [
+                {
+                    "id": 10,
+                    "position_id": 1,
+                    "condition_id": "c1",
+                    "token_id": "tok1",
+                    "direction": "YES",
+                    "entry_price": 0.50,
+                    "current_price": None,
+                    "exit_price": 0.75,
+                    "cost_usdc": 1.0,
+                    "shares": 2.0,
+                    "fee_rate": None,
+                    "fees_paid": 0.0,
+                    "order_id": None,
+                    "status": "closed",
+                    "opened_at": "2026-07-01T00:00:00",
+                    "closed_at": "2026-07-02T00:00:00",
+                    "resolution_outcome": None,
+                    "payout_usdc": None,
+                    "simulated": 0,
+                }
+            ],
+        )
+        text = _format_closed(pos)
+        assert "💰" in text
+        assert "take profit" in text
+        assert "+$0.50" in text
+
+    def test_format_closed_loss(self) -> None:
+        from weather_forecast.models.position import Position
+
+        pos = Position.from_db_rows(
+            {
+                "id": 2,
+                "run_id": "r2",
+                "status": "closed",
+                "opened_at": "2026-07-01T00:00:00",
+                "closed_at": "2026-07-02T00:00:00",
+                "close_reason": "stop_loss",
+                "target_delta": 0.20,
+                "stop_loss_delta": 0.20,
+            },
+            [
+                {
+                    "id": 11,
+                    "position_id": 2,
+                    "condition_id": "c2",
+                    "token_id": "tok2",
+                    "direction": "YES",
+                    "entry_price": 0.50,
+                    "current_price": None,
+                    "exit_price": 0.30,
+                    "cost_usdc": 1.0,
+                    "shares": 2.0,
+                    "fee_rate": None,
+                    "fees_paid": 0.0,
+                    "order_id": None,
+                    "status": "closed",
+                    "opened_at": "2026-07-01T00:00:00",
+                    "closed_at": "2026-07-02T00:00:00",
+                    "resolution_outcome": None,
+                    "payout_usdc": None,
+                    "simulated": 0,
+                }
+            ],
+        )
+        text = _format_closed(pos)
+        assert "💸" in text
+        assert "stop loss" in text
+        assert "-$0.40" in text or "-$0.4" in text
+
+    def test_format_closed_resolution(self) -> None:
+        from weather_forecast.models.position import Position
+
+        pos = Position.from_db_rows(
+            {
+                "id": 3,
+                "run_id": "r3",
+                "status": "closed",
+                "opened_at": "2026-07-01T00:00:00",
+                "closed_at": "2026-07-02T00:00:00",
+                "close_reason": "resolution",
+                "target_delta": 0.20,
+                "stop_loss_delta": 0.20,
+            },
+            [
+                {
+                    "id": 12,
+                    "position_id": 3,
+                    "condition_id": "c3",
+                    "token_id": "tok3",
+                    "direction": "YES",
+                    "entry_price": 0.50,
+                    "current_price": None,
+                    "exit_price": 0.50,
+                    "cost_usdc": 1.0,
+                    "shares": 2.0,
+                    "fee_rate": None,
+                    "fees_paid": 0.0,
+                    "order_id": None,
+                    "status": "closed",
+                    "opened_at": "2026-07-01T00:00:00",
+                    "closed_at": "2026-07-02T00:00:00",
+                    "resolution_outcome": None,
+                    "payout_usdc": None,
+                    "simulated": 0,
+                }
+            ],
+        )
+        text = _format_closed(pos)
+        assert "market resolution" in text
+
     def test_format_resolved_won(self) -> None:
+
         text = _format_resolved(
             {
                 "position_id": 1,

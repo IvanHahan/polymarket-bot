@@ -305,7 +305,11 @@ def close_position_leg(
             )
 
 
-def maybe_close_position(conn: sqlite3.Connection, position_id: int) -> None:
+def maybe_close_position(
+    conn: sqlite3.Connection,
+    position_id: int,
+    reason: str | None = None,
+) -> None:
     """Mark the position aggregate as closed if all its legs are closed.
 
     Helper called by the close path after closing one or more legs. The
@@ -316,12 +320,15 @@ def maybe_close_position(conn: sqlite3.Connection, position_id: int) -> None:
         conn: An open sqlite3 / psycopg connection (the caller owns
             the transaction; this function only issues a single UPDATE).
         position_id: The position row to potentially close.
+        reason: Optional close reason to stamp on the aggregate.
     """
     cursor = _execute(
         conn,
         """
         UPDATE positions
-        SET status = 'closed', closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP)
+        SET status = 'closed',
+            closed_at = COALESCE(closed_at, CURRENT_TIMESTAMP),
+            close_reason = COALESCE(?, close_reason)
         WHERE id = ?
           AND status = 'open'
           AND NOT EXISTS (
@@ -329,7 +336,7 @@ def maybe_close_position(conn: sqlite3.Connection, position_id: int) -> None:
               WHERE position_id = ? AND status != 'closed'
           )
         """,
-        (position_id, position_id),
+        (reason, position_id, position_id),
     )
     del cursor  # silence unused warnings on backends that don't expose rowcount
 

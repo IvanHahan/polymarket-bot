@@ -18,7 +18,7 @@ import pytest
 from weather_forecast.db import async_connection, queries_async
 from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
-from weather_forecast.models.position import Position
+from weather_forecast.models.position import CloseReason, Position
 
 
 @pytest.fixture
@@ -276,6 +276,30 @@ class TestMaybeClose:
         cur = await conn.execute("SELECT status FROM positions WHERE id = ?", (pos.id,))
         row = await cur.fetchone()
         assert row["status"] == "closed"
+
+    async def test_records_close_reason(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id, reason=CloseReason.TAKE_PROFIT)
+        cur = await conn.execute(
+            "SELECT status, close_reason FROM positions WHERE id = ?",
+            (pos.id,),
+        )
+        row = await cur.fetchone()
+        assert row["status"] == "closed"
+        assert row["close_reason"] == "take_profit"
+
+    async def test_existing_reason_is_preserved(self, crud: PositionCrud, conn: Any) -> None:
+        pos = await crud.create(run_id="r1", legs=[_sample_leg()])
+        await crud.close_leg(pos.legs[0].id, exit_price=0.55)
+        await crud.maybe_close(pos.id, reason=CloseReason.TAKE_PROFIT)
+        await crud.maybe_close(pos.id, reason=CloseReason.MANUAL)
+        cur = await conn.execute(
+            "SELECT close_reason FROM positions WHERE id = ?",
+            (pos.id,),
+        )
+        row = await cur.fetchone()
+        assert row["close_reason"] == "take_profit"
 
 
 # ---------------------------------------------------------------------------

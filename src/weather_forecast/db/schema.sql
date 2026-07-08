@@ -59,7 +59,9 @@ CREATE TABLE IF NOT EXISTS positions (
     opened_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     closed_at TIMESTAMP,
     target_delta REAL NOT NULL DEFAULT 0.20,
-    stop_loss_delta REAL NOT NULL DEFAULT 0.20
+    stop_loss_delta REAL NOT NULL DEFAULT 0.20,
+    close_reason TEXT
+        CHECK (close_reason IN ('manual', 'take_profit', 'stop_loss', 'resolution') OR close_reason IS NULL)
 );
 
 -- ---------------------------------------------------------------------------

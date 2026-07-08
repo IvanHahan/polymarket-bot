@@ -18,9 +18,20 @@ YES+NO lock, a cross-bucket weather bet) without a schema change.
 
 from __future__ import annotations
 
-from typing import Literal
+import enum
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
+
+
+class CloseReason(enum.StrEnum):
+    """Why a position was closed."""
+
+    MANUAL = "manual"
+    TAKE_PROFIT = "take_profit"
+    STOP_LOSS = "stop_loss"
+    RESOLUTION = "resolution"
+
 
 PositionStatus = Literal["open", "closed"]
 LegDirection = Literal["YES", "NO"]
@@ -59,6 +70,9 @@ class PositionLeg(BaseModel):
             legs can have some open and some closed (partial close).
         opened_at: ISO-formatted timestamp string from the DB.
         closed_at: ISO-formatted timestamp string, or ``None`` while open.
+        resolution_outcome: Set by the resolver when a market resolves.
+        payout_usdc: Realized payout from token redemption (resolver only).
+        simulated: Whether the on-chain redeem was simulated.
     """
 
     id: int
@@ -146,6 +160,7 @@ class Position(BaseModel):
             :func:`maybe_close_position` after each leg close.
         opened_at: ISO-formatted timestamp string from the DB.
         closed_at: ISO-formatted timestamp string, or ``None`` while open.
+        close_reason: Why the position was closed (``None`` while open).
         target_delta: Price improvement required (per leg) to trigger
             a take-profit exit signal from the position monitor.
         stop_loss_delta: Adverse price move (per leg) that triggers
@@ -161,6 +176,7 @@ class Position(BaseModel):
     status: PositionStatus = "open"
     opened_at: str
     closed_at: str | None = None
+    close_reason: CloseReason | None = None
     target_delta: float = 0.20
     stop_loss_delta: float = 0.20
     legs: list[PositionLeg] = Field(default_factory=list)
@@ -219,6 +235,17 @@ class Position(BaseModel):
             closed_at=(
                 str(position_row["closed_at"])
                 if position_row.get("closed_at") is not None
+                else None
+            ),
+            close_reason=(
+                position_row["close_reason"]
+                if position_row.get("close_reason")
+                in (
+                    CloseReason.MANUAL,
+                    CloseReason.TAKE_PROFIT,
+                    CloseReason.STOP_LOSS,
+                    CloseReason.RESOLUTION,
+                )
                 else None
             ),
             target_delta=float(position_row.get("target_delta") or 0.20),
@@ -342,6 +369,7 @@ class Position(BaseModel):
 
 
 __all__ = [
+    "CloseReason",
     "LegDirection",
     "Position",
     "PositionLeg",

@@ -45,7 +45,7 @@ from weather_forecast.db.async_connection import get_async_connection
 from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import EventType, Listener, get_bus
-from weather_forecast.models.position import PositionLeg
+from weather_forecast.models.position import CloseReason, PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.service import Service, ServiceStatus
@@ -107,13 +107,16 @@ class OpenRequest(BaseModel):
 class CloseRequest(BaseModel):
     """Payload for ``position_close`` events.
 
-    Carries only the ``position_id``; the service closes **every** open
+    Carries the ``position_id``; the service closes **every** open
     leg of that position (selling the tokens held on each). Used by both
     the WebSocket monitor's auto take-profit/stop-loss and any manual
-    close initiator.
+    close initiator. The optional ``reason`` is persisted on the position
+    aggregate so Telegram messages and operator UIs can explain the
+    close trigger.
     """
 
     position_id: int = Field(gt=0)
+    reason: CloseReason | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +143,9 @@ class PositionClosedEvent(BaseModel):
     """
 
     position_id: int = Field(gt=0)
+    reason: CloseReason | None = None
+    token_id: str | None = None
+    condition_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -500,6 +506,7 @@ class TradingService(Service):
                         leg.token_id,
                         leg.condition_id,
                         close_fee,
+                        reason=req.reason,
                     )
             finally:
                 if lock is not None:
@@ -586,6 +593,8 @@ class TradingService(Service):
         token_id: str,
         condition_id: str,
         close_fee: float = 0.0,
+        *,
+        reason: CloseReason | None = None,
     ) -> None:
         """Mark a leg closed; if all legs closed, close the position aggregate.
 
@@ -608,7 +617,7 @@ class TradingService(Service):
             return
 
         try:
-            await crud.maybe_close(position_id)
+            await crud.maybe_close(position_id, reason=reason)
         except Exception as exc:
             logger.exception(
                 "TradingService: maybe_close_position failed for {}: {}",
@@ -631,11 +640,12 @@ class TradingService(Service):
             await self._pnl_cache.clear(leg_id)
         self._bus.emit(
             EventType.POSITION_CLOSED,
-            {
-                "position_id": position_id,
-                "token_id": token_id,
-                "condition_id": condition_id,
-            },
+            PositionClosedEvent(
+                position_id=position_id,
+                reason=reason,
+                token_id=token_id,
+                condition_id=condition_id,
+            ).model_dump(),
         )
 
     @staticmethod

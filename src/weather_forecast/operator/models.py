@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pydantic import BaseModel, Field
 
 from weather_forecast.models.position import (
+    CloseReason,
     LegDirection,
     Position,
     PositionLeg,
@@ -33,6 +34,7 @@ PositionView = Position
 TradeSide = LegDirection
 
 __all__ = [
+    "CloseReason",
     "CloseResult",
     "CloseResults",
     "LegDirection",
@@ -63,6 +65,10 @@ class CloseResult:
             ``"submitted"``, ``"partially_filled"``, ``"failed"``).
         exit_price: Price at which the close was submitted, or
             ``None`` if the order was not submitted.
+        net_pnl: Realized net P&L after the close, or ``None`` if
+            the position could not be reloaded.
+        reason: Why the close was requested (``manual`` for operator
+            actions).
         error_message: Human-readable error, or ``None`` on success.
     """
 
@@ -71,6 +77,8 @@ class CloseResult:
     order_id: str = ""
     status: str = "unknown"
     exit_price: float | None = None
+    net_pnl: float | None = None
+    reason: CloseReason | None = None
     error_message: str | None = None
 
 
