@@ -37,14 +37,21 @@ RUN apt-get update \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install the project so its [project].dependencies get resolved into the venv,
-# then drop the package itself: the runtime ships the app from /app/src (see header).
+# Install external dependencies — only pyproject.toml is needed for resolution,
+# so this layer stays cached across source edits.  A stub package is created so
+# `pip install .` (which reads pyproject.toml's [project].dependencies) succeeds;
+# the stub and the package itself are removed immediately — the runtime ships
+# the real source from /app/src (see header).
 COPY pyproject.toml README.md ./
+RUN mkdir -p src/weather_forecast && touch src/weather_forecast/__init__.py
+RUN pip install --no-cache-dir . \
+ && pip uninstall -y weather-forecast \
+ && rm -rf src/
+
+# Now copy the application source (does not invalidate the pip layer above).
 COPY src/        ./src/
 COPY config/     ./config/
 COPY scripts/    ./scripts/
-RUN pip install --no-cache-dir . \
- && pip uninstall -y weather-forecast
 
 # Trim the venv IN THE BUILDER so the subsequent COPY --from=builder copies a lean venv.
 # (Doing `rm` in a later runtime layer would NOT reclaim space — Docker layers.)
