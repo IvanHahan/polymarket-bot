@@ -39,7 +39,7 @@ from weather_forecast.models.forecast import EnsembleForecast, Forecast
 BASE_URL_FORECAST = "https://api.open-meteo.com/v1/forecast"
 BASE_URL_ECMWF = "https://api.open-meteo.com/v1/ecmwf"
 BASE_URL_GFS = "https://api.open-meteo.com/v1/gfs"
-BASE_URL_ARCHIVE = "https://archive-api.open-meteo.com/v1/archive"
+BASE_URL_ARCHIVE = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 
 DEFAULT_FORECAST_DAYS = 2
 DEFAULT_TEMPERATURE_UNIT = "celsius"
@@ -159,19 +159,25 @@ async def _http_get_with_retry(
                 # a JSON object, never a bare list/scalar.
                 return cast("dict[str, Any]", response.json())
             if 400 <= response.status_code < 500 and response.status_code != 429:
+                body = response.text[:500] if response.text else ""
                 raise OpenMeteoHTTPError(
-                    f"HTTP {response.status_code} from {url}",
+                    f"HTTP {response.status_code} from {url}: {body}",
                     status_code=response.status_code,
                 )
+            body = response.text[:500] if response.text else ""
             raise OpenMeteoHTTPError(
-                f"HTTP {response.status_code} from {url}",
+                f"HTTP {response.status_code} from {url}: {body}",
                 status_code=response.status_code,
             )
         except (httpx.RequestError, OpenMeteoHTTPError, json.JSONDecodeError) as exc:
             last_exception = exc
-            if isinstance(exc, OpenMeteoHTTPError) and exc.status_code is not None:
-                if 400 <= exc.status_code < 500 and exc.status_code != 429:
-                    raise
+            if (
+                isinstance(exc, OpenMeteoHTTPError)
+                and exc.status_code is not None
+                and 400 <= exc.status_code < 500
+                and exc.status_code != 429
+            ):
+                raise
             if attempt < len(delays) - 1:
                 await asyncio.sleep(delay)
             continue
@@ -305,7 +311,7 @@ def _parse_hourly_to_daily_max(
 
 ARCHIVE_MODEL_MAP: dict[str, str] = {
     "best_match": "best_match",
-    "ecmwf": "ecmwf",
+    "ecmwf": "ecmwf_ifs",
     "gfs": "gfs_seamless",
 }
 
@@ -329,10 +335,12 @@ def _parse_archive_response(
     forecasts: list[Forecast] = []
     for model in models:
         archive_name = ARCHIVE_MODEL_MAP.get(model, model)
-        if model == "best_match":
+        temps = daily.get(f"temperature_2m_max_{archive_name}")
+        if not temps and model == "best_match":
+            # The API omits the "best_match" suffix when it is the only
+            # requested model, but includes it (temperature_2m_max_best_match)
+            # when multiple models are requested.
             temps = daily.get("temperature_2m_max")
-        else:
-            temps = daily.get(f"temperature_2m_max_{archive_name}")
 
         if not isinstance(temps, list) or not temps:
             logger.warning("No temperature data for model {} in archive response", model)
@@ -651,8 +659,6 @@ class OpenMeteoClient:
             if archive_name not in archive_models:
                 archive_models.append(archive_name)
 
-        extra_models = [m for m in archive_models if m != "best_match"]
-
         params: dict[str, Any] = {
             "latitude": lat,
             "longitude": lon,
@@ -662,8 +668,8 @@ class OpenMeteoClient:
             "temperature_unit": DEFAULT_TEMPERATURE_UNIT,
             "timezone": DEFAULT_TIMEZONE,
         }
-        if extra_models:
-            params["models"] = ",".join(extra_models)
+        if archive_models:
+            params["models"] = ",".join(archive_models)
 
         raw: dict[str, Any] = await _http_get_with_retry(
             client,

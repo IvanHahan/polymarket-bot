@@ -651,15 +651,15 @@ class TestFetchHistoricalEnsemble:
 
     @respx.mock
     async def test_fetches_and_parses(self, client: OpenMeteoClient) -> None:
-        url = "https://archive-api.open-meteo.com/v1/archive"
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
         respx.get(url).mock(
             return_value=httpx.Response(
                 200,
                 json={
                     "daily": {
                         "time": ["2024-06-01", "2024-06-02"],
-                        "temperature_2m_max": [22.0, 24.5],
-                        "temperature_2m_max_ecmwf": [21.5, 23.8],
+                        "temperature_2m_max_best_match": [22.0, 24.5],
+                        "temperature_2m_max_ecmwf_ifs": [21.5, 23.8],
                         "temperature_2m_max_gfs_seamless": [22.3, 25.0],
                     }
                 },
@@ -684,14 +684,14 @@ class TestFetchHistoricalEnsemble:
 
     @respx.mock
     async def test_applies_model_mapping(self, client: OpenMeteoClient) -> None:
-        url = "https://archive-api.open-meteo.com/v1/archive"
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
         respx.get(url).mock(
             return_value=httpx.Response(
                 200,
                 json={
                     "daily": {
                         "time": ["2024-06-01"],
-                        "temperature_2m_max": [22.0],
+                        "temperature_2m_max_best_match": [22.0],
                         "temperature_2m_max_gfs_seamless": [23.0],
                     }
                 },
@@ -714,14 +714,14 @@ class TestFetchHistoricalEnsemble:
 
     @respx.mock
     async def test_default_date_range(self, client: OpenMeteoClient) -> None:
-        url = "https://archive-api.open-meteo.com/v1/archive"
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
         respx.get(url).mock(
             return_value=httpx.Response(
                 200,
                 json={
                     "daily": {
                         "time": ["2024-06-01"],
-                        "temperature_2m_max": [22.0],
+                        "temperature_2m_max_best_match": [22.0],
                     }
                 },
             )
@@ -740,7 +740,7 @@ class TestFetchHistoricalEnsemble:
 
     @respx.mock
     async def test_http_error_propagates(self, client: OpenMeteoClient) -> None:
-        url = "https://archive-api.open-meteo.com/v1/archive"
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
         respx.get(url).mock(return_value=httpx.Response(500))
 
         async with httpx.AsyncClient() as http:
@@ -759,14 +759,14 @@ class TestFetchHistoricalEnsemble:
         self, client: OpenMeteoClient, best_match_response: dict[str, Any]
     ) -> None:
         """Second historical call with the same args hits the in-memory cache."""
-        url = "https://archive-api.open-meteo.com/v1/archive"
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
         route = respx.get(url).mock(
             return_value=httpx.Response(
                 200,
                 json={
                     "daily": {
                         "time": ["2024-06-01"],
-                        "temperature_2m_max": [22.0],
+                        "temperature_2m_max_best_match": [22.0],
                     }
                 },
             )
@@ -783,3 +783,55 @@ class TestFetchHistoricalEnsemble:
             )
 
         assert route.call_count == 1
+
+    @respx.mock
+    async def test_best_match_fallback_no_suffix(self, client: OpenMeteoClient) -> None:
+        """If best_match is requested alone, the API omits the model suffix."""
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+        respx.get(url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "daily": {
+                        "time": ["2024-06-01"],
+                        "temperature_2m_max": [22.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            ensemble = await client.fetch_historical_ensemble(
+                http,
+                "London",
+                51.5,
+                -0.13,
+                models=["best_match"],
+                start_date=date(2024, 6, 1),
+                end_date=date(2024, 6, 1),
+            )
+
+        assert "best_match" in ensemble.model_forecasts
+        assert ensemble.model_forecasts["best_match"].temperatures == [22.0]
+
+    @respx.mock
+    async def test_http_error_includes_response_body(self, client: OpenMeteoClient) -> None:
+        """HTTP errors surface the API's reason text so failures are actionable."""
+        url = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+        respx.get(url).mock(
+            return_value=httpx.Response(
+                400,
+                json={"reason": "Invalid model xyz", "error": True},
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            with pytest.raises(OpenMeteoHTTPError, match="Invalid model xyz"):
+                await client.fetch_historical_ensemble(
+                    http,
+                    "London",
+                    51.5,
+                    -0.13,
+                    start_date=date(2024, 6, 1),
+                    end_date=date(2024, 6, 1),
+                )
