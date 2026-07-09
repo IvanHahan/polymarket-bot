@@ -20,6 +20,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.dispatcher.event.bases import CancelHandler
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     Message,
     TelegramObject,  # noqa: TC002  (used at runtime in __call__)
@@ -78,6 +79,8 @@ class ErrorMiddleware(BaseMiddleware):
                     await event.answer("Operation failed: internal error", show_alert=False)
                 elif hasattr(event, "message") and event.message is not None:
                     await event.message.answer("Operation failed: internal error\\.")
+            except TelegramBadRequest:
+                logger.debug("Error reply skipped: callback query expired")
             except Exception:  # noqa: BLE001
                 logger.exception("Failed to send error reply")
             return None

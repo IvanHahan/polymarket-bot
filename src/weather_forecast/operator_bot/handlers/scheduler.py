@@ -133,7 +133,10 @@ async def on_scheduler_view(callback: CallbackQuery, scheduler: GlobalScheduler)
         await callback.answer("Operation failed: internal error", show_alert=True)
         return
     await _safe_edit(callback, text, keyboard)
-    await callback.answer()
+    try:
+        await callback.answer()
+    except TelegramBadRequest:
+        logger.debug("on_scheduler_view: callback query expired, skipping answer")
 
 
 # ---------------------------------------------------------------------------
