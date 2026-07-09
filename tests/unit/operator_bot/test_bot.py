@@ -407,33 +407,48 @@ class TestPositionsHandler:
 
 
 class TestCloseIndividual:
-    """``pos:close:<id>`` closes one position."""
+    """``pos:close:<id>`` shows confirmation; Yes closes one position."""
 
-    async def test_close_one_position(self, mock_service: MagicMock) -> None:
+    async def test_request_shows_confirmation_keyboard(self) -> None:
         from weather_forecast.operator_bot.handlers.close import on_close_position
 
         message = _make_message(text="placeholder")
         callback = _make_callback(chat_id=111, callback_data="pos:close:7", message=message)
         callback_data = _make_callback_data(action="close", id=7)
-        await on_close_position(callback, callback_data, service=mock_service)
+        state = _make_state()
+        await on_close_position(callback, callback_data, state=state)
+        message.edit_text.assert_awaited_once()
+        kwargs = message.edit_text.await_args.kwargs
+        assert "reply_markup" in kwargs
+        state.set_state.assert_awaited_once()
+
+    async def test_confirmed_yes_runs_single(self, mock_service: MagicMock) -> None:
+        from weather_forecast.operator_bot.callbacks import ConfirmCallback
+        from weather_forecast.operator_bot.handlers.close import on_confirm_yes
+
+        message = _make_message(text="placeholder")
+        callback = _make_callback(chat_id=111, callback_data="confirm:close:1:7", message=message)
+        callback_data = ConfirmCallback(action="close", yes=True, id=7)
+        state = _make_state()
+        await on_confirm_yes(callback, callback_data, state=state, service=mock_service)
         mock_service.close_position_manual.assert_awaited_once_with(7)
+        state.clear.assert_awaited_once()
         message.edit_text.assert_awaited_once()
         callback.answer.assert_awaited_once()
 
-    async def test_close_one_position_logs_error_on_exception(
-        self, mock_service: MagicMock
-    ) -> None:
+    async def test_confirmed_yes_logs_error_on_exception(self, mock_service: MagicMock) -> None:
         """If the service raises, the handler answers with a generic error."""
-        from weather_forecast.operator_bot.handlers.close import on_close_position
+        from weather_forecast.operator_bot.callbacks import ConfirmCallback
+        from weather_forecast.operator_bot.handlers.close import on_confirm_yes
 
         mock_service.close_position_manual = AsyncMock(side_effect=RuntimeError("boom"))
         message = _make_message(text="placeholder")
-        callback = _make_callback(chat_id=111, callback_data="pos:close:7", message=message)
-        callback_data = _make_callback_data(action="close", id=7)
-        await on_close_position(callback, callback_data, service=mock_service)
-        # No edit_text was called.
+        callback = _make_callback(chat_id=111, callback_data="confirm:close:1:7", message=message)
+        callback_data = ConfirmCallback(action="close", yes=True, id=7)
+        state = _make_state()
+        await on_confirm_yes(callback, callback_data, state=state, service=mock_service)
         message.edit_text.assert_not_called()
-        # Callback was answered with an error alert.
+        state.clear.assert_awaited_once()
         callback.answer.assert_awaited_once()
         kwargs = callback.answer.await_args.kwargs
         assert kwargs.get("show_alert") is True
@@ -446,9 +461,9 @@ class TestCloseIndividual:
         callback.message = None
         callback.answer = AsyncMock()
         callback_data = _make_callback_data(action="close", id=1)
-        await on_close_position(callback, callback_data, service=mock_service)
+        state = _make_state()
+        await on_close_position(callback, callback_data, state=state)
         callback.answer.assert_awaited_once()
-        # The service was NOT called.
         mock_service.close_position_manual.assert_not_called()
 
 

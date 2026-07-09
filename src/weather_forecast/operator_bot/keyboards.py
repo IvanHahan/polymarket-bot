@@ -315,13 +315,16 @@ def listeners_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
-    """Confirmation keyboard for destructive batch actions.
+def confirm_keyboard(action: str, *, position_id: int = 0) -> InlineKeyboardMarkup:
+    """Confirmation keyboard for destructive close actions.
 
     Args:
-        action: One of ``"close_all"`` or ``"close_profitable"`` —
-            used in the ``ConfirmCallback.action`` field so the
-            handler knows which batch to run.
+        action: One of ``"close"``, ``"close_all"``, or
+            ``"close_profitable"`` — used in the
+            ``ConfirmCallback.action`` field so the handler knows
+            which close to run.
+        position_id: Required when ``action == "close"`` — the
+            position row id to close on confirmation.
 
     Returns:
         A two-button :class:`InlineKeyboardMarkup` (Yes / Cancel).
@@ -331,7 +334,9 @@ def confirm_keyboard(action: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton(
                     text="✅ Yes, do it",
-                    callback_data=ConfirmCallback(action=action, yes=True).pack(),
+                    callback_data=ConfirmCallback(
+                        action=action, yes=True, id=position_id
+                    ).pack(),
                 ),
                 InlineKeyboardButton(
                     text="↩️ Cancel",

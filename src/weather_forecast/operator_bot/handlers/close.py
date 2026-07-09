@@ -1,16 +1,15 @@
 """Close handlers: single + batch (with FSM confirmation).
 
 Flow:
-    - "Close #N"   -> ``close_position_manual(N)`` immediately
+    - "Close #N"   -> show confirmation keyboard; on Yes, run
+                      ``close_position_manual(N)``
     - "Close all"  -> show confirmation keyboard; on Yes, run
                       ``close_all_positions()``
     - "Close profitable" -> show confirmation keyboard; on Yes, run
                            ``close_profitable_positions()``
 
-Destructive batch actions go through a two-tap confirmation flow
-backed by aiogram's FSM (the ``ConfirmFSM`` StatesGroup). Single
-positions do not require a confirmation step because the operator
-already explicitly tapped a per-row button.
+All manual close actions go through a two-tap confirmation flow
+backed by aiogram's FSM (the ``ConfirmFSM`` StatesGroup).
 """
 
 from __future__ import annotations
@@ -68,27 +67,36 @@ class ConfirmFSM(StatesGroup):
 
 
 # ---------------------------------------------------------------------------
-# Single-position close (no confirmation)
+# Single-position close — start the confirmation flow
 # ---------------------------------------------------------------------------
 
 
 async def on_close_position(
     callback: CallbackQuery,
     callback_data: PositionsCallback,
-    service: OperatorService,
+    state: FSMContext,
 ) -> None:
-    """Close one position by id. No confirmation step (per-position button)."""
+    """Show the confirmation keyboard for closing one position."""
     if callback.message is None:
         await callback.answer()
         return
+    position_id = callback_data.id
+    await state.set_state(ConfirmFSM.confirming)
+    text = (
+        f"Close position *\\#{position_id}*\\? A SELL order will be "
+        "submitted at the current CLOB midpoint\\."
+    )
     try:
-        result = await service.close_position_manual(callback_data.id)
-        text = format_close_result(result)
-        await callback.message.edit_text(text)  # type: ignore[union-attr]
+        await callback.message.edit_text(  # type: ignore[union-attr]
+            text,
+            reply_markup=confirm_keyboard("close", position_id=position_id),
+        )
     except Exception:  # noqa: BLE001
-        logger.exception("on_close_position failed for id={}", callback_data.id)
-        await callback.answer("Operation failed: internal error", show_alert=True)
-        return
+        logger.warning("edit_text failed; sending fresh confirmation message")
+        await callback.message.answer(
+            text,
+            reply_markup=confirm_keyboard("close", position_id=position_id),
+        )
     await callback.answer()
 
 
@@ -165,6 +173,16 @@ async def on_confirm_yes(
         await callback.answer()
         return
     try:
+        if callback_data.action == "close":
+            result = await service.close_position_manual(callback_data.id)
+            await state.clear()
+            try:
+                await callback.message.edit_text(format_close_result(result))  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                logger.warning("edit_text failed; sending fresh result message")
+                await callback.message.answer(format_close_result(result))
+            await callback.answer()
+            return
         if callback_data.action == "close_all":
             results = await service.close_all_positions()
             header = "Closed all positions:"

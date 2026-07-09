@@ -43,7 +43,7 @@ async def cmd_help(message: Message) -> None:
         "\\- /status \\— scheduler / services status\n"
         "\\- /help \\— this message\n\n"
         "*Notes*\n"
-        "\\- All close actions are *manual* \\(no auto\\-exit\\)\n"
+        "\\- All close actions are *manual* \\(no auto\\-exit\\) and require confirmation\n"
         '\\- "Close profitable" uses the same threshold as the auto\\-exit monitor\n'
         "\\- The bot is gated to a chat\\-id allowlist; unauthorised "
         "requests are silently dropped\n"
