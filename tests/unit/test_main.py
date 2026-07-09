@@ -54,8 +54,8 @@ class TestBuildServices:
     """Tests for the service registry builder."""
 
     def test_registers_all_six_services(self) -> None:
-        """All seven services (scheduler, trading, bot, notifier, monitor, resolver,
-        watcher) are registered."""
+        """All eight services (redis, scheduler, trading, bot, notifier, monitor,
+        resolver, watcher) are registered."""
         with (
             patch("weather_forecast.main.start_scheduler") as mock_start,
             patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
@@ -89,7 +89,8 @@ class TestBuildServices:
             mock_watcher = MagicMock()
             mock_watcher.service_id = "position_watcher"
             mock_watcher_cls.return_value = mock_watcher
-            registry, _ = asyncio.run(_build_services(_settings()))
+            registry = asyncio.run(_build_services(_settings()))
+        assert "redis" in registry
         assert "scheduler" in registry
         assert "trading" in registry
         assert "operator_bot" in registry
@@ -97,7 +98,7 @@ class TestBuildServices:
         assert "price_monitor" in registry
         assert "position_resolver" in registry
         assert "position_watcher" in registry
-        assert len(registry) == 7
+        assert len(registry) == 8
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.position_monitor.price_target_delta`` is passed in the config."""
@@ -193,7 +194,7 @@ class TestAmainAsyncFlow:
             patch("weather_forecast.main.start_scheduler") as mock_start,
         ):
             mock_registry = AsyncMock()
-            mock_build.return_value = (mock_registry, MagicMock())
+            mock_build.return_value = mock_registry
             mock_scheduler = MagicMock()
             mock_start.return_value = mock_scheduler
 
@@ -220,7 +221,7 @@ class TestAmainAsyncFlow:
             patch("weather_forecast.main.start_scheduler") as mock_start,
         ):
             mock_registry = AsyncMock()
-            mock_build.return_value = (mock_registry, MagicMock())
+            mock_build.return_value = mock_registry
             mock_start.return_value = MagicMock()
 
             task = asyncio.create_task(amain())
@@ -254,7 +255,7 @@ class TestAmainAsyncFlow:
         ):
             mock_registry = AsyncMock()
             mock_registry.start_all.side_effect = RuntimeError("boot failed")
-            mock_build.return_value = (mock_registry, MagicMock())
+            mock_build.return_value = mock_registry
             mock_scheduler = MagicMock()
             mock_start.return_value = mock_scheduler
 

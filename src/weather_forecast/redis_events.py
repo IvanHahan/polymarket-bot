@@ -93,6 +93,7 @@ from typing import TYPE_CHECKING, Any, cast
 import redis.exceptions
 from loguru import logger
 
+from weather_forecast.db import redis_client as db_redis_client
 from weather_forecast.events import EventHandler, Listener
 from weather_forecast.models.event_envelope import EventEnvelope
 
@@ -122,7 +123,21 @@ _READ_COUNT = 1_000
 # server. Just caps how long a consumer loop can be blocked inside one
 # call — cancellation (service stop) interrupts it immediately
 # regardless of this value.
-_BLOCK_MS = 5_000
+#
+# This MUST stay safely *below* the shared client's
+# ``db.redis_client.SOCKET_TIMEOUT_SECONDS``: that's a client-side
+# socket read timeout enforced by redis-py itself, independent of the
+# server-side BLOCK argument above. If BLOCK_MS were allowed to reach
+# (or exceed) the socket timeout, the client would raise a spurious
+# ``redis.exceptions.TimeoutError`` on essentially every empty poll —
+# the client-side deadline fires before the server's own block
+# naturally expires, which looks exactly like a Redis outage in the
+# logs but is really just this constant being misconfigured relative
+# to the client's timeout (this bit us in production once already).
+# Deriving from the shared constant (rather than a second hardcoded
+# number) means the two can't drift back out of sync.
+_BLOCK_MARGIN_SECONDS = 1.0
+_BLOCK_MS = int((db_redis_client.SOCKET_TIMEOUT_SECONDS - _BLOCK_MARGIN_SECONDS) * 1000)
 
 # Explicit yield after an empty read. Real Redis honours ``block`` and
 # so already suspends the coroutine for up to _BLOCK_MS; this sleep is

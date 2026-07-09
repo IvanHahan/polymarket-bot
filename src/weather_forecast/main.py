@@ -20,8 +20,6 @@ from weather_forecast.jobs.scheduler import start_scheduler
 from weather_forecast.services import ServiceRegistry
 
 if TYPE_CHECKING:
-    from redis.asyncio import Redis
-
     from weather_forecast.config import Settings
 
 from loguru import logger
@@ -29,11 +27,16 @@ from loguru import logger
 
 async def _build_services(
     settings: Settings,
-) -> tuple[ServiceRegistry, Redis]:
+) -> ServiceRegistry:
     """Build the :class:`ServiceRegistry` for the current run.
 
     Registers every long-lived service the process should own:
 
+    - The ``RedisService`` — owns the one shared Redis connection used
+      by every other consumer below (locks, PnL cache, the event bus).
+      Registered **first** so it starts first and — since ``stop_all``
+      runs in reverse registration order — closes **last**, after
+      every service that depends on it has finished shutting down.
     - The ``GlobalScheduler`` — runs the trading pipeline on a cron
       schedule via APScheduler.
     - The ``TradingService`` — event-driven trade executor. Subscribes
@@ -57,19 +60,16 @@ async def _build_services(
       events start flowing.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
-    starts first, last registered stops first. The scheduler is
-    registered first so it starts before dependent services. The
-    watcher is registered after the monitor and resolver so their
-    sub-tasks stop first on shutdown.
+    starts first, last registered stops first. The watcher is
+    registered after the monitor and resolver so their sub-tasks stop
+    first on shutdown.
 
     Returns:
-        A ``(services, redis)`` tuple. The Redis client is
-        returned alongside the registry so :func:`amain` can
-        close it in the shutdown ``finally`` block; the
-        services hold a reference to the same client for the
-        lifetime of the process.
+        The populated :class:`ServiceRegistry`. ``amain`` drives its
+        whole lifecycle (including the Redis connection, via
+        ``RedisService``) through ``start_all`` / ``stop_all`` — there
+        is no separate resource for the caller to close by hand.
     """
-    from weather_forecast.db.redis_client import build_redis
     from weather_forecast.events import set_bus
     from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.operator_bot.bot import OperatorBot
@@ -80,16 +80,24 @@ async def _build_services(
     from weather_forecast.services.position_resolver import PositionResolverService
     from weather_forecast.services.position_watcher import PositionWatcher
     from weather_forecast.services.redeemer import MockRedeemer, Redeemer, Web3Redeemer
+    from weather_forecast.services.redis_service import RedisService
     from weather_forecast.services.telegram_notifier import TelegramNotifier
     from weather_forecast.services.telegrambot import OperatorBotService
     from weather_forecast.services.trading_service import TradingService
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
+    redis_service = RedisService(settings.redis_url)
+    # Started directly (not deferred to start_all()) because the
+    # services constructed below need a live client right now; the
+    # registry still owns closing it (see RedisService's docstring).
+    await redis_service.start()
+    services.register(redis_service)
+    redis = redis_service.client
+
     scheduler = start_scheduler()
     services.register(scheduler)
     clob = ClobClientWrapper(settings.clob)
-    redis = await build_redis(settings.redis_url)
     # Install the Redis-backed bus before any service is constructed —
     # every Service reads the singleton via get_bus() in its __init__.
     # See weather_forecast.redis_events for why Streams (durable,
@@ -149,26 +157,28 @@ async def _build_services(
     resolver = PositionResolverService(settings.position_resolver, gamma, redeemer, redis=redis)
     services.register(resolver)
     services.register(PositionWatcher(monitor, resolver))
-    return services, redis
+    return services
 
 
 async def amain() -> None:
     """Async main: drive the event loop, supervise services.
 
-    Builds the service registry (which creates and registers the
-    scheduler alongside every other long-lived service), starts all
-    services (each service.start() returns once its task is
-    scheduled — it does not block for the service's lifetime), then
-    blocks on a shutdown event until SIGTERM/SIGINT. The finally block
-    stops all services, cancels the event bus's Redis consumer tasks,
-    and closes the shared Redis client — in that order, since the bus
-    tasks hold a reference to the same connection.
+    Builds the service registry (which creates and registers
+    ``RedisService`` and the scheduler alongside every other
+    long-lived service), starts all services (each service.start()
+    returns once its task is scheduled — it does not block for the
+    service's lifetime), then blocks on a shutdown event until
+    SIGTERM/SIGINT. The finally block first cancels the event bus's
+    Redis consumer tasks (so nothing is still trying to read from
+    Redis once services start tearing down), then stops all services
+    — which, since ``RedisService`` was registered first, closes the
+    shared Redis connection **last**, after everything that depends
+    on it has finished shutting down.
     """
-    from weather_forecast.db.redis_client import close_redis
     from weather_forecast.events import get_bus
 
     settings = get_settings()
-    services, redis = await _build_services(settings)
+    services = await _build_services(settings)
 
     loop = asyncio.get_running_loop()
     shutdown_event = asyncio.Event()
@@ -185,12 +195,11 @@ async def amain() -> None:
         logger.info("All services started; awaiting shutdown signal")
         await shutdown_event.wait()
     finally:
+        await get_bus().aclose()
         try:
             await services.stop_all()
         except Exception:  # noqa: BLE001
             logger.exception("Error during service shutdown")
-        await get_bus().aclose()
-        await close_redis(redis)
 
 
 def configure_loguru(settings: Settings) -> None:

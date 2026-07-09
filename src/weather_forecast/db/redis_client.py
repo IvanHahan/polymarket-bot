@@ -1,22 +1,25 @@
 """Async Redis client singleton.
 
-One :class:`redis.asyncio.Redis` instance is built in
-:func:`weather_forecast.main._build_services` from
-:attr:`Settings.redis_url` and shared with every consumer
-(position monitor, trading service, position resolver,
-operator service). The client uses ``decode_responses=True``
-so callers get ``str`` instead of ``bytes`` from ``get`` /
-``mget`` / etc., and ``retry_on_timeout=True`` so a brief
-network blip doesn't surface as an exception in the fire-and-
-forget price-persist path.
+One :class:`redis.asyncio.Redis` instance is built and owned by
+:class:`weather_forecast.services.redis_service.RedisService`, which
+:func:`weather_forecast.main._build_services` constructs from
+:attr:`Settings.redis_url` and registers with the
+:class:`~weather_forecast.services.registry.ServiceRegistry` like any
+other long-lived service; every other consumer (position monitor,
+trading service, position resolver, operator service, the Redis-backed
+event bus) shares that same instance via ``RedisService.client``. The
+client uses ``decode_responses=True`` so callers get ``str`` instead of
+``bytes`` from ``get`` / ``mget`` / etc., and ``retry_on_timeout=True``
+so a brief network blip doesn't surface as an exception in the
+fire-and-forget price-persist path.
 
-The client is closed in :func:`amain`'s ``finally`` block via
-:func:`close_redis` (or directly with ``await redis.aclose()``)
-so a clean shutdown doesn't leak connections.
+``RedisService.stop()`` (driven by ``ServiceRegistry.stop_all()``)
+closes the connection via :func:`close_redis` so a clean shutdown
+doesn't leak connections.
 
-This module owns only the singleton factory. The high-level
-Redis primitives (locks, PnL cache) live in their own modules
-and take a ``Redis`` instance as a constructor argument.
+This module owns only the singleton factory. The high-level Redis
+primitives (locks, PnL cache) live in their own modules and take a
+``Redis`` instance as a constructor argument.
 """
 
 from __future__ import annotations
@@ -27,6 +30,20 @@ from loguru import logger
 
 if TYPE_CHECKING:
     import redis.asyncio as aioredis
+
+
+# Client-side socket read timeout (seconds), shared by every command on
+# this client — including the event bus's blocking ``XREADGROUP``. This
+# is a hard per-socket-read deadline enforced by redis-py itself,
+# independent of anything the server does. Any blocking command issued
+# on this client (``XREADGROUP ... BLOCK=n``) MUST pass a block duration
+# safely *below* this value, or the client raises a spurious
+# ``redis.exceptions.TimeoutError`` the instant this deadline elapses,
+# even though the server-side block hasn't expired and nothing is
+# actually wrong — see ``weather_forecast.redis_events._BLOCK_MS``,
+# which derives its value from this constant to keep the two in sync.
+SOCKET_TIMEOUT_SECONDS = 2.0
+SOCKET_CONNECT_TIMEOUT_SECONDS = 2.0
 
 
 async def build_redis(url: str) -> aioredis.Redis:
@@ -50,8 +67,8 @@ async def build_redis(url: str) -> aioredis.Redis:
         url,
         decode_responses=True,
         retry_on_timeout=True,
-        socket_timeout=2.0,
-        socket_connect_timeout=2.0,
+        socket_timeout=SOCKET_TIMEOUT_SECONDS,
+        socket_connect_timeout=SOCKET_CONNECT_TIMEOUT_SECONDS,
     )
 
 
