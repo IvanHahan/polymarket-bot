@@ -21,19 +21,24 @@ service that publishes to or subscribes from the bus has shut down,
 but before ``RedisService`` closes the Redis connection those consumer
 tasks (cancelled here) were reading from.
 
-``start()`` is called directly (not deferred to ``start_all()``)
-immediately after construction in ``_build_services``, for the same
-reason as ``RedisService``: services constructed right after it need
-``get_bus()`` to already return the installed bus. The later
-``start_all()`` call is a safe no-op — it's already ``RUNNING`` by
-then.
+The bus is installed eagerly in :meth:`__init__`, not :meth:`start` —
+constructing a :class:`~weather_forecast.redis_events.RedisEventBus`
+and calling :func:`~weather_forecast.events.set_bus` are both plain,
+synchronous, non-blocking calls, so there's no need for the services
+constructed right after this one in ``_build_services`` to wait for
+``start_all()`` before ``get_bus()`` returns the installed instance.
+``start()`` is therefore pure lifecycle bookkeeping — driven
+exclusively by ``ServiceRegistry.start_all()`` / ``stop_all()``, never
+called by hand in ``_build_services`` — except that it also
+transparently reinstalls the bus if :meth:`stop` had previously torn
+it down (the pause/resume path).
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from weather_forecast.services.service import Service
+from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -49,36 +54,41 @@ class EventBusService(Service):
     """
 
     def __init__(self, redis: Redis) -> None:
-        """Initialize the service.
+        """Initialize the service and install the bus.
 
         Args:
             redis: The shared Redis client (from ``RedisService``),
                 passed to the :class:`~weather_forecast.redis_events.RedisEventBus`
-                constructed on :meth:`start`.
+                constructed here.
         """
         super().__init__(service_id="event_bus", name="Event Bus")
         self._redis = redis
         self._installed = False
+        self._install()
+
+    def _install(self) -> None:
+        from weather_forecast.events import set_bus
+        from weather_forecast.redis_events import RedisEventBus
+
+        set_bus(RedisEventBus(self._redis))
+        self._installed = True
 
     async def _run(self) -> None:
         """Unused — EventBusService overrides start/stop directly (no task to own)."""
         raise NotImplementedError("EventBusService uses start/stop overrides")
 
     async def start(self) -> None:
-        """Install the Redis-backed event bus as the process singleton.
+        """Mark the bus running, reinstalling it if previously stopped.
 
-        Idempotent: a no-op if already installed (covers both the
-        eager call from ``_build_services`` and the later no-op pass
-        from ``ServiceRegistry.start_all()``).
+        Idempotent. The bus normally already exists (installed in
+        ``__init__``); this only does real work on the pause/resume
+        path, after :meth:`stop` has torn it down.
         """
-        if self._installed:
+        if self.status == ServiceStatus.RUNNING:
             return
-        from weather_forecast.events import set_bus
-        from weather_forecast.redis_events import RedisEventBus
-
         self._mark_starting()
-        set_bus(RedisEventBus(self._redis))
-        self._installed = True
+        if not self._installed:
+            self._install()
         self._mark_running()
 
     async def stop(self) -> None:

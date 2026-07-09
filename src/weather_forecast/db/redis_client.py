@@ -46,8 +46,16 @@ SOCKET_TIMEOUT_SECONDS = 2.0
 SOCKET_CONNECT_TIMEOUT_SECONDS = 2.0
 
 
-async def build_redis(url: str) -> aioredis.Redis:
-    """Construct the shared async Redis client.
+def build_redis(url: str) -> aioredis.Redis:
+    """Construct the shared Redis client.
+
+    Deliberately **synchronous** — ``redis.asyncio.Redis.from_url``
+    does no I/O of its own; it just builds the client + connection
+    pool object, and the actual TCP connection is opened lazily on the
+    first command. That means :class:`~weather_forecast.services.redis_service.RedisService`
+    can call this straight from ``__init__`` and hand out a working
+    ``client`` to other constructors immediately, without needing an
+    ``await`` (or an event loop) at construction time.
 
     Args:
         url: A ``redis://`` or ``rediss://`` URL (e.g.

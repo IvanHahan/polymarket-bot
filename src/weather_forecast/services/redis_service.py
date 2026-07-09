@@ -15,22 +15,25 @@ so it starts first and — since ``ServiceRegistry.stop_all()`` runs in
 service (locks, PnL cache, trading service, position monitor/resolver)
 has had a chance to finish using the connection.
 
-``start()`` is called directly (not deferred to ``start_all()``)
-immediately after construction in ``_build_services``, because the
-services built right after it (``TradingService``, ``PnlCache``,
-``PositionResolverService``, ``RedisEventBus``) need a live
-:attr:`client` *at construction time*, before the registry's own
-``start_all()`` ever runs (that happens later, once ``amain`` is
-entered). The later ``start_all()`` call is a safe no-op for this
-service — it's already ``RUNNING`` by then, same as any other
-already-started service the registry encounters.
+The client itself is built eagerly in :meth:`__init__`, not
+:meth:`start` — :func:`build_redis` is synchronous (``Redis.from_url``
+does no I/O; the connection opens lazily on the first real command),
+so there's no need for the services constructed right after this one
+in ``_build_services`` (``TradingService``, ``PnlCache``,
+``PositionResolverService``, ``EventBusService``) to wait for
+``start_all()`` before they can read :attr:`client`. ``start()`` is
+therefore pure lifecycle bookkeeping — driven exclusively by
+``ServiceRegistry.start_all()`` / ``stop_all()``, never called by hand
+in ``_build_services`` — except that it also transparently rebuilds
+the client if :meth:`stop` had previously closed it (the
+pause/resume path).
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from weather_forecast.services.service import Service
+from weather_forecast.services.service import Service, ServiceStatus
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -46,26 +49,29 @@ class RedisService(Service):
     """
 
     def __init__(self, redis_url: str) -> None:
-        """Initialize the service.
+        """Initialize the service and build the client.
 
         Args:
             redis_url: A ``redis://`` or ``rediss://`` URL, passed to
-                :func:`~weather_forecast.db.redis_client.build_redis`
-                on :meth:`start`.
+                :func:`~weather_forecast.db.redis_client.build_redis`.
         """
         super().__init__(service_id="redis", name="Redis")
         self._redis_url = redis_url
-        self._client: Redis | None = None
+        from weather_forecast.db.redis_client import build_redis
+
+        self._client: Redis | None = build_redis(redis_url)
 
     @property
     def client(self) -> Redis:
         """The shared Redis client.
 
         Raises:
-            RuntimeError: If accessed before :meth:`start` has run.
+            RuntimeError: If accessed after :meth:`stop` has closed
+                the connection and before a subsequent :meth:`start`
+                has rebuilt it.
         """
         if self._client is None:
-            raise RuntimeError("RedisService.client accessed before start()")
+            raise RuntimeError("RedisService.client accessed while stopped")
         return self._client
 
     async def _run(self) -> None:
@@ -73,18 +79,19 @@ class RedisService(Service):
         raise NotImplementedError("RedisService uses start/stop overrides")
 
     async def start(self) -> None:
-        """Open the shared Redis connection.
+        """Mark the connection running, rebuilding it if previously stopped.
 
-        Idempotent: a no-op if the connection is already open (covers
-        both the eager call from ``_build_services`` and the later
-        no-op pass from ``ServiceRegistry.start_all()``).
+        Idempotent. The client normally already exists (built in
+        ``__init__``); this only does real work on the pause/resume
+        path, after :meth:`stop` has closed it.
         """
-        if self._client is not None:
+        if self.status == ServiceStatus.RUNNING:
             return
-        from weather_forecast.db.redis_client import build_redis
-
         self._mark_starting()
-        self._client = await build_redis(self._redis_url)
+        if self._client is None:
+            from weather_forecast.db.redis_client import build_redis
+
+            self._client = build_redis(self._redis_url)
         self._mark_running()
 
     async def stop(self) -> None:

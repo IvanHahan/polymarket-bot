@@ -94,20 +94,22 @@ async def _build_services(
     from weather_forecast.trader.clob import ClobClientWrapper
 
     services = ServiceRegistry()
+    # RedisService builds its client eagerly in __init__ (see its
+    # docstring for why that's safe) so `.client` is usable by the
+    # constructors below right away — only the Service.start()/stop()
+    # lifecycle itself is left for the registry's start_all()/stop_all()
+    # to drive, later, in amain().
     redis_service = RedisService(settings.redis_url)
-    # Started directly (not deferred to start_all()) because the
-    # services constructed below need a live client right now; the
-    # registry still owns closing it (see RedisService's docstring).
-    await redis_service.start()
     services.register(redis_service)
     redis = redis_service.client
 
-    # Install the Redis-backed bus before any other service is
-    # constructed — every Service reads the singleton via get_bus() in
-    # its __init__. See weather_forecast.redis_events for why Streams
-    # (durable, cross-restart) replace the in-process EventBus here.
+    # Same story for the event bus: EventBusService installs it as the
+    # process singleton in __init__, so get_bus() already returns it
+    # for every service constructed below (each reads the singleton
+    # via get_bus() in its own __init__). See weather_forecast.redis_events
+    # for why Streams (durable, cross-restart) replace the in-process
+    # EventBus here.
     event_bus_service = EventBusService(redis)
-    await event_bus_service.start()
     services.register(event_bus_service)
 
     scheduler = start_scheduler()
