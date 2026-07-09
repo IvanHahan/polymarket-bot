@@ -54,8 +54,8 @@ class TestBuildServices:
     """Tests for the service registry builder."""
 
     def test_registers_all_six_services(self) -> None:
-        """All eight services (redis, scheduler, trading, bot, notifier, monitor,
-        resolver, watcher) are registered."""
+        """All nine services (redis, event_bus, scheduler, trading, bot, notifier,
+        monitor, resolver, watcher) are registered."""
         with (
             patch("weather_forecast.main.start_scheduler") as mock_start,
             patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
@@ -91,6 +91,7 @@ class TestBuildServices:
             mock_watcher_cls.return_value = mock_watcher
             registry = asyncio.run(_build_services(_settings()))
         assert "redis" in registry
+        assert "event_bus" in registry
         assert "scheduler" in registry
         assert "trading" in registry
         assert "operator_bot" in registry
@@ -98,7 +99,7 @@ class TestBuildServices:
         assert "price_monitor" in registry
         assert "position_resolver" in registry
         assert "position_watcher" in registry
-        assert len(registry) == 8
+        assert len(registry) == 9
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.position_monitor.price_target_delta`` is passed in the config."""

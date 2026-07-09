@@ -37,6 +37,13 @@ async def _build_services(
       Registered **first** so it starts first and — since ``stop_all``
       runs in reverse registration order — closes **last**, after
       every service that depends on it has finished shutting down.
+    - The ``EventBusService`` — installs the Redis-backed event bus as
+      the process singleton. Registered **second** (right after
+      ``RedisService``, before every service below that subscribes to
+      or publishes on the bus), so it stops second-to-last: after
+      every publisher/subscriber has shut down, but before
+      ``RedisService`` closes the connection its consumer tasks were
+      reading from.
     - The ``GlobalScheduler`` — runs the trading pipeline on a cron
       schedule via APScheduler.
     - The ``TradingService`` — event-driven trade executor. Subscribes
@@ -66,14 +73,14 @@ async def _build_services(
 
     Returns:
         The populated :class:`ServiceRegistry`. ``amain`` drives its
-        whole lifecycle (including the Redis connection, via
-        ``RedisService``) through ``start_all`` / ``stop_all`` — there
-        is no separate resource for the caller to close by hand.
+        whole lifecycle (including the Redis connection and the event
+        bus, via ``RedisService`` / ``EventBusService``) through
+        ``start_all`` / ``stop_all`` — there is no separate resource
+        for the caller to close by hand.
     """
-    from weather_forecast.events import set_bus
     from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.operator_bot.bot import OperatorBot
-    from weather_forecast.redis_events import RedisEventBus
+    from weather_forecast.services.event_bus_service import EventBusService
     from weather_forecast.services.pnl_cache import PnlCache
     from weather_forecast.services.position_enricher import PositionEnricher
     from weather_forecast.services.position_monitor import PositionMonitorService
@@ -95,14 +102,17 @@ async def _build_services(
     services.register(redis_service)
     redis = redis_service.client
 
+    # Install the Redis-backed bus before any other service is
+    # constructed — every Service reads the singleton via get_bus() in
+    # its __init__. See weather_forecast.redis_events for why Streams
+    # (durable, cross-restart) replace the in-process EventBus here.
+    event_bus_service = EventBusService(redis)
+    await event_bus_service.start()
+    services.register(event_bus_service)
+
     scheduler = start_scheduler()
     services.register(scheduler)
     clob = ClobClientWrapper(settings.clob)
-    # Install the Redis-backed bus before any service is constructed —
-    # every Service reads the singleton via get_bus() in its __init__.
-    # See weather_forecast.redis_events for why Streams (durable,
-    # cross-restart) replace the in-process EventBus here.
-    set_bus(RedisEventBus(redis))
     pnl_cache = PnlCache(redis)
     position_enricher = PositionEnricher(pnl_cache=pnl_cache)
     services.register(
@@ -164,19 +174,17 @@ async def amain() -> None:
     """Async main: drive the event loop, supervise services.
 
     Builds the service registry (which creates and registers
-    ``RedisService`` and the scheduler alongside every other
-    long-lived service), starts all services (each service.start()
-    returns once its task is scheduled — it does not block for the
-    service's lifetime), then blocks on a shutdown event until
-    SIGTERM/SIGINT. The finally block first cancels the event bus's
-    Redis consumer tasks (so nothing is still trying to read from
-    Redis once services start tearing down), then stops all services
-    — which, since ``RedisService`` was registered first, closes the
-    shared Redis connection **last**, after everything that depends
-    on it has finished shutting down.
+    ``RedisService``, ``EventBusService``, and the scheduler alongside
+    every other long-lived service), starts all services (each
+    service.start() returns once its task is scheduled — it does not
+    block for the service's lifetime), then blocks on a shutdown event
+    until SIGTERM/SIGINT. The finally block calls ``stop_all()``,
+    which — thanks to registration order (``RedisService`` first,
+    ``EventBusService`` second) and ``stop_all``'s reverse-order
+    teardown — stops every other service first, then the event bus
+    (cancelling its Redis consumer tasks), and only then closes the
+    shared Redis connection.
     """
-    from weather_forecast.events import get_bus
-
     settings = get_settings()
     services = await _build_services(settings)
 
@@ -195,7 +203,6 @@ async def amain() -> None:
         logger.info("All services started; awaiting shutdown signal")
         await shutdown_event.wait()
     finally:
-        await get_bus().aclose()
         try:
             await services.stop_all()
         except Exception:  # noqa: BLE001
