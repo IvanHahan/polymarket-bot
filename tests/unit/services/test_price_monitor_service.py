@@ -738,6 +738,34 @@ class TestExtractPriceUpdates:
         result = _extract_price_updates(data)
         assert result == [("tk-1", 0.5), ("tk-2", pytest.approx(0.85))]
 
+    def test_book_event_scans_for_best_levels_not_array_position_0(self) -> None:
+        """Regression for the 2026-07-09 false-exit incident.
+
+        The CLOB sends ``bids`` sorted ascending (worst → best) and
+        ``asks`` sorted descending (worst → best), so index 0 on
+        each side is the *worst* level, not the top of book. Naively
+        using ``bids[0]``/``asks[0]`` averaged the two worst levels
+        (0.001 and 0.999) into a bogus 0.5 midpoint, which spuriously
+        tripped take-profit/stop-loss on real positions. The correct
+        midpoint scans for the max bid / min ask regardless of
+        array order. (Payload trimmed from the real incident's
+        token 40730939 book snapshot; true best_bid=0.002,
+        best_ask=0.026 → midpoint 0.014, matching the REST midpoint
+        fetched moments later in that incident.)
+        """
+        data = {
+            "event_type": "book",
+            "asset_id": "tk-1",
+            "bids": [{"price": "0.001", "size": "359.75"}, {"price": "0.002", "size": "56.99"}],
+            "asks": [
+                {"price": "0.999", "size": "215"},
+                {"price": "0.997", "size": "10000"},
+                {"price": "0.09", "size": "43.95"},
+                {"price": "0.026", "size": "43.08"},
+            ],
+        }
+        assert _extract_price_updates(data) == [("tk-1", pytest.approx(0.014))]
+
     def test_book_event_empty_bids_uses_last_trade_price(self) -> None:
         # No bidders; the asks are far away. The last_trade_price is a
         # better mark than the ask alone.

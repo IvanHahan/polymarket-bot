@@ -678,8 +678,17 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
 
     - ``book`` — full order-book snapshot. Sent as a **top-level
       JSON list** (one snapshot per asset). The midpoint is the
-      average of the top-of-book bid/ask; if there are no bids
-      the message's ``last_trade_price`` is used as a fallback.
+      average of the top-of-book bid/ask — the best bid is the
+      *highest*-priced entry in ``bids`` and the best ask is the
+      *lowest*-priced entry in ``asks``, found by scanning rather
+      than assumed from array position 0 (the CLOB has been
+      observed sending ``bids`` sorted ascending and ``asks``
+      sorted descending, i.e. index 0 is the *worst* level on
+      both sides, not the top of book — see the 2026-07-09
+      false-exit incident, where this produced a bogus 0.5
+      midpoint from averaging the two worst levels); if there
+      are no bids the message's ``last_trade_price`` is used as
+      a fallback.
     - ``price_change`` — per-asset price-level update. A single
       dict with a ``price_changes`` array. Each change carries
       ``best_bid`` and ``best_ask`` directly, so the midpoint is
@@ -712,8 +721,8 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
         asks = data.get("asks") or []
         try:
             if bids and asks:
-                best_bid = float(bids[0]["price"])
-                best_ask = float(asks[0]["price"])
+                best_bid = max(float(b["price"]) for b in bids)
+                best_ask = min(float(a["price"]) for a in asks)
                 return [(asset_id, (best_bid + best_ask) / 2.0)]
             if asks:
                 last = data.get("last_trade_price")
