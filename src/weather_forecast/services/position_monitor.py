@@ -604,16 +604,21 @@ class PositionMonitorService(Service):
     def _on_exit(self, signal: ExitSignal) -> None:
         """Emit ``position_close`` on the bus for the ``TradingService``.
 
-        The close handler closes every open leg of the position at the
-        current midpoint, so only the ``position_id`` is needed. The
-        ``reason`` is preserved so the position aggregate can record why
-        the close happened.
+        The close handler closes every open leg of the position at a
+        freshly-fetched price, so only the ``position_id`` is strictly
+        needed. The ``reason`` is preserved so the position aggregate
+        can record why the close happened. ``signal_price`` (the tick
+        price that satisfied the exit check) is carried along purely
+        for diagnostics: the close handler logs the drift between this
+        price and the price it actually sells at, which is otherwise
+        invisible when the market moves between signal and execution.
         """
         self._bus.emit(
             EventType.POSITION_CLOSE,
             {
                 "position_id": signal.position_id,
                 "reason": signal.reason.value,
+                "signal_price": signal.current_price,
             },
         )
 

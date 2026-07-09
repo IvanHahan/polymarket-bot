@@ -113,10 +113,23 @@ class CloseRequest(BaseModel):
     close initiator. The optional ``reason`` is persisted on the position
     aggregate so Telegram messages and operator UIs can explain the
     close trigger.
+
+    Attributes:
+        signal_price: The leg price that satisfied the take-profit /
+            stop-loss check on the price monitor's side, or ``None``
+            for a manual close. This is necessarily a *different*
+            price snapshot than the one this service will actually
+            fetch and sell at (:meth:`TradingService._resolve_exit_price_for_leg`
+            re-fetches a fresh midpoint) — the gap between the two is
+            logged at close time so a "take profit" close that
+            realizes a loss (the signal-time price reverted before
+            execution) is diagnosable from the logs instead of
+            looking like a silent contradiction.
     """
 
     position_id: int = Field(gt=0)
     reason: CloseReason | None = None
+    signal_price: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +534,7 @@ class TradingService(Service):
                     if result is None:
                         continue
                     close_fee = self._close_fee_for_leg_for_position(leg, exit_price)
+                    self._log_close_diagnostics(leg, exit_price, close_fee, req)
                     await self._record_close_leg(
                         conn,
                         req.position_id,
@@ -606,6 +620,54 @@ class TradingService(Service):
         if leg.current_price is not None:
             return leg.current_price
         return None
+
+    @staticmethod
+    def _log_close_diagnostics(
+        leg: PositionLeg,
+        exit_price: float,
+        close_fee: float,
+        req: CloseRequest,
+    ) -> None:
+        """Log the signal-to-execution price drift for an auto-close.
+
+        ``req.signal_price`` (set only for the price monitor's auto
+        take-profit/stop-loss path) is the price that satisfied the
+        exit check; ``exit_price`` is a *separately, freshly fetched*
+        midpoint (see :meth:`_resolve_exit_price_for_leg`) — the two
+        can legitimately differ because a market order fills at
+        whatever the book looks like *now*, not at signal time. This
+        gap is otherwise invisible: the DB only records ``exit_price``
+        and the stamped ``reason``, so a "take profit" close that
+        actually lost money looks like a silent contradiction in
+        Telegram. Logging the drift (and flagging the surprising case
+        loudly) makes the cause diagnosable from the logs alone.
+        """
+        if req.signal_price is not None:
+            drift = exit_price - req.signal_price
+            logger.info(
+                "TradingService: leg {} price drift: signal={:.4f} exit={:.4f} drift={:+.4f}",
+                leg.id,
+                req.signal_price,
+                exit_price,
+                drift,
+            )
+
+        closed_leg = leg.model_copy(
+            update={
+                "exit_price": exit_price,
+                "status": "closed",
+                "fees_paid": leg.fees_paid + close_fee,
+            }
+        )
+        net_pnl = closed_leg.net_pnl
+        if net_pnl is not None and req.reason == CloseReason.TAKE_PROFIT and net_pnl < 0:
+            logger.warning(
+                "TradingService: leg {} closed as take_profit but realized net P&L is "
+                "negative ({:.4f}) -- the signal-time price likely reverted before "
+                "execution (see the price drift log above)",
+                leg.id,
+                net_pnl,
+            )
 
     async def _record_close_leg(
         self,
