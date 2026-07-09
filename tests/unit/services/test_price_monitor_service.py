@@ -823,14 +823,33 @@ class TestExtractPriceUpdates:
         }
         assert _extract_price_updates(data) == [("tk-1", pytest.approx(0.014))]
 
-    def test_book_event_empty_bids_uses_last_trade_price(self) -> None:
-        # No bidders; the asks are far away. The last_trade_price is a
-        # better mark than the ask alone.
+    def test_book_event_empty_bids_uses_best_ask_not_last_trade_price(self) -> None:
+        """Regression for the 2026-07-09 stale-last-trade-price incident.
+
+        No bidders (common for near-zero-probability weather markets,
+        which only see offers). The ask book is deep and scans down to
+        0.001, i.e. the market is really trading near the entry price —
+        but ``last_trade_price`` carries a stale/off-market 0.999 print.
+        Using that print as the mark falsely tripped take-profit on two
+        real positions even though the tradable price never moved; the
+        best ask (0.001, not the stale trade) is the correct mark.
+        """
         data = {
             "event_type": "book",
             "asset_id": "tk-1",
             "bids": [],
-            "asks": [{"price": "0.999"}],
+            "asks": [{"price": "0.999", "size": "132.78"}, {"price": "0.001", "size": "1379.38"}],
+            "last_trade_price": "0.999",
+        }
+        assert _extract_price_updates(data) == [("tk-1", pytest.approx(0.001))]
+
+    def test_book_event_empty_bids_and_asks_uses_last_trade_price(self) -> None:
+        # No book data at all — last_trade_price is the only signal left.
+        data = {
+            "event_type": "book",
+            "asset_id": "tk-1",
+            "bids": [],
+            "asks": [],
             "last_trade_price": "0.5",
         }
         assert _extract_price_updates(data) == [("tk-1", 0.5)]

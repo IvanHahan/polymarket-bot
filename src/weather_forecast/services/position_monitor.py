@@ -695,9 +695,17 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
       sorted descending, i.e. index 0 is the *worst* level on
       both sides, not the top of book — see the 2026-07-09
       false-exit incident, where this produced a bogus 0.5
-      midpoint from averaging the two worst levels); if there
-      are no bids the message's ``last_trade_price`` is used as
-      a fallback.
+      midpoint from averaging the two worst levels). If there are
+      no bids but there is an ask side (common for near-zero-probability
+      weather markets, which only see offers, not bids), the best ask
+      alone (not the mid) is used as the mark; ``last_trade_price`` is
+      *not* used here even as a fallback — it can be an arbitrarily
+      stale/off-market print. It was observed sending a spurious
+      ``0.999`` last-trade print while the live ask book was still
+      quoting down to ``0.001``, which falsely tripped take-profit on
+      two positions (see the 2026-07-09 stale-last-trade-price
+      incident). ``last_trade_price`` is only used as a last resort
+      when there is no book data at all (empty ``bids`` and ``asks``).
     - ``price_change`` — per-asset price-level update. A single
       dict with a ``price_changes`` array. Each change carries
       ``best_bid`` and ``best_ask`` directly, so the midpoint is
@@ -734,9 +742,11 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
                 best_ask = min(float(a["price"]) for a in asks)
                 return [(asset_id, (best_bid + best_ask) / 2.0)]
             if asks:
-                last = data.get("last_trade_price")
-                if last is not None:
-                    return [(asset_id, float(last))]
+                best_ask = min(float(a["price"]) for a in asks)
+                return [(asset_id, best_ask)]
+            last = data.get("last_trade_price")
+            if last is not None:
+                return [(asset_id, float(last))]
             return []
         except (KeyError, ValueError, TypeError, IndexError):
             return []
