@@ -509,11 +509,20 @@ class PositionMonitorService(Service):
         except json.JSONDecodeError:
             return
 
+        raw_by_asset = _raw_ticks_by_asset(data)
         for asset_id, current_price in _extract_price_updates(data):
-            await self._apply_tick(asset_id, current_price)
+            await self._apply_tick(asset_id, current_price, raw_by_asset.get(asset_id))
 
-    async def _apply_tick(self, asset_id: str, current_price: float) -> None:
-        """Update the matching leg's mark price and check exit conditions."""
+    async def _apply_tick(self, asset_id: str, current_price: float, raw_tick: Any = None) -> None:
+        """Update the matching leg's mark price and check exit conditions.
+
+        ``raw_tick`` is the literal WS fragment (book/price_change/
+        best_bid_ask/last_trade_price payload) that produced
+        ``current_price`` — diagnostic-only, logged alongside a
+        TAKE_PROFIT/STOP_LOSS trigger so a spurious price (e.g. a
+        midpoint derived from a near-empty book) can be traced back
+        to the exact wire message instead of just the derived number.
+        """
         position, leg = self._find_by_token(asset_id)
         if position is None or leg is None:
             return
@@ -550,6 +559,11 @@ class PositionMonitorService(Service):
                 current_price,
                 leg.direction,
             )
+            logger.debug(
+                "PositionMonitor: raw WS tick behind TAKE_PROFIT for token={}...: {}",
+                leg.token_id[:8],
+                raw_tick,
+            )
             self._on_exit(
                 ExitSignal(
                     token_id=leg.token_id,
@@ -574,6 +588,11 @@ class PositionMonitorService(Service):
                 stop_leg.entry_price,
                 current_price,
                 stop_leg.direction,
+            )
+            logger.debug(
+                "PositionMonitor: raw WS tick behind STOP_LOSS for token={}...: {}",
+                stop_leg.token_id[:8],
+                raw_tick,
             )
             self._on_exit(
                 ExitSignal(
@@ -741,6 +760,43 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
             return []
 
     return []
+
+
+def _raw_ticks_by_asset(data: Any) -> dict[str, Any]:
+    """Map each asset_id in a WS message to the raw fragment behind its price.
+
+    Diagnostic helper (mirrors :func:`_extract_price_updates`'s event-type
+    dispatch, but keeps the literal payload instead of the derived
+    midpoint) — lets :meth:`PositionMonitorService._apply_tick` log the
+    exact ``bids``/``asks``/trade data that produced a suspicious tick
+    (e.g. a midpoint from a near-empty book) instead of only the number
+    that came out of it.
+    """
+    out: dict[str, Any] = {}
+    if isinstance(data, list):
+        for item in data:
+            out.update(_raw_ticks_by_asset(item))
+        return out
+    if not isinstance(data, dict):
+        return out
+
+    event_type = data.get("event_type") or data.get("type")
+
+    if event_type == "book":
+        asset_id = data.get("asset_id")
+        if asset_id:
+            out[asset_id] = data
+    elif event_type == "price_change":
+        for change in data.get("price_changes") or []:
+            asset_id = change.get("asset_id")
+            if asset_id:
+                out[asset_id] = change
+    elif event_type in ("best_bid_ask", "last_trade_price"):
+        asset_id = data.get("asset_id")
+        if asset_id:
+            out[asset_id] = data
+
+    return out
 
 
 __all__ = [
