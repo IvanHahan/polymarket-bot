@@ -448,10 +448,15 @@ class GammaClient:
         The Gamma API encodes ``outcomes`` and ``outcomePrices`` as
         JSON-encoded strings (e.g. ``'["Yes", "No"]'``).
 
+        Gamma's real field name is ``conditionId`` (camelCase);
+        ``condition_id`` is kept only as a defensive fallback, mirroring
+        :meth:`_parse_market`'s lookup for the same key.
+
         Returns ``None`` if the response does not include a
         parseable ``condition_id`` matching the request.
         """
-        if str(raw.get("condition_id") or raw.get("id") or "") != condition_id:
+        raw_condition_id = str(raw.get("conditionId", raw.get("condition_id", "")))
+        if raw_condition_id != condition_id:
             return None
 
         closed = bool(raw.get("closed", False))
