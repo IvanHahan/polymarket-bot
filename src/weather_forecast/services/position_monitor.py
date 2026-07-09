@@ -540,6 +540,16 @@ class PositionMonitorService(Service):
             task.add_done_callback(_on_persist_done)
 
         if _should_take_profit(position):
+            logger.info(
+                "PositionMonitor: TAKE_PROFIT signal for position {} leg {} "
+                "token={} entry={:.4f} current={:.4f} direction={}",
+                position.id,
+                leg.id,
+                leg.token_id[:8],
+                leg.entry_price,
+                current_price,
+                leg.direction,
+            )
             self._on_exit(
                 ExitSignal(
                     token_id=leg.token_id,
@@ -555,6 +565,16 @@ class PositionMonitorService(Service):
             )
             self._positions.pop(position.id, None)
         elif (stop_leg := _should_stop_loss(position)) is not None:
+            logger.info(
+                "PositionMonitor: STOP_LOSS signal for position {} leg {} "
+                "token={} entry={:.4f} current={:.4f} direction={}",
+                position.id,
+                stop_leg.id,
+                stop_leg.token_id[:8],
+                stop_leg.entry_price,
+                current_price,
+                stop_leg.direction,
+            )
             self._on_exit(
                 ExitSignal(
                     token_id=stop_leg.token_id,
@@ -613,6 +633,14 @@ class PositionMonitorService(Service):
         price and the price it actually sells at, which is otherwise
         invisible when the market moves between signal and execution.
         """
+        logger.info(
+            "PositionMonitor: emitting position_close for position {} "
+            "reason={} signal_price={:.4f} entry_price={:.4f}",
+            signal.position_id,
+            signal.reason.value,
+            signal.current_price,
+            signal.entry_price,
+        )
         self._bus.emit(
             EventType.POSITION_CLOSE,
             {

@@ -440,14 +440,18 @@ class TestCloseDiagnosticsLogging:
             )
 
         drift_calls = [
-            c for c in mock_logger.info.call_args_list if "price drift" in c.args[0]
+            c
+            for c in mock_logger.info.call_args_list
+            if "close: signal_price" in c.args[0]
         ]
         assert len(drift_calls) == 1
-        _, leg_id, signal_price, exit_price, drift = drift_calls[0].args
+        _, leg_id, reason_str, signal_price, exit_price, drift, entry_price = drift_calls[0].args
         assert leg_id == 970
+        assert reason_str == "take_profit"
         assert signal_price == 0.72
         assert exit_price == pytest.approx(0.55)
         assert drift == pytest.approx(0.55 - 0.72)
+        assert entry_price == pytest.approx(0.50)
 
     async def test_no_drift_log_for_manual_close_without_signal_price(
         self,

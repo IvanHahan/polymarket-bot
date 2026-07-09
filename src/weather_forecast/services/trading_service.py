@@ -521,9 +521,19 @@ class TradingService(Service):
                 )
                 return
 
+            if req.reason is not None:
+                logger.info(
+                    "TradingService: closing position {} reason={} signal_price={} legs={}",
+                    req.position_id,
+                    req.reason.value,
+                    f"{req.signal_price:.4f}" if req.signal_price is not None else "N/A",
+                    len(open_legs),
+                )
+
             if self._redis is not None:
                 lock = await position_lock.acquire(self._redis, req.position_id)
             try:
+                closed_legs: list[tuple[int, float]] = []
                 for leg in open_legs:
                     exit_price = await self._resolve_exit_price_for_leg(leg)
                     if exit_price is None:
@@ -544,6 +554,19 @@ class TradingService(Service):
                         leg.condition_id,
                         close_fee,
                         reason=req.reason,
+                    )
+                    closed_legs.append((leg.id, exit_price))
+
+                if closed_legs:
+                    avg_exit = sum(p for _, p in closed_legs) / len(closed_legs)
+                    logger.info(
+                        "TradingService: position {} closed: reason={} legs_closed={}/{} "
+                        "avg_exit_price={:.4f}",
+                        req.position_id,
+                        req.reason.value if req.reason is not None else "manual",
+                        len(closed_legs),
+                        len(open_legs),
+                        avg_exit,
                     )
             finally:
                 if lock is not None:
@@ -642,14 +665,26 @@ class TradingService(Service):
         Telegram. Logging the drift (and flagging the surprising case
         loudly) makes the cause diagnosable from the logs alone.
         """
+        reason_str = req.reason.value if req.reason is not None else "manual"
         if req.signal_price is not None:
             drift = exit_price - req.signal_price
             logger.info(
-                "TradingService: leg {} price drift: signal={:.4f} exit={:.4f} drift={:+.4f}",
+                "TradingService: leg {} {} close: signal_price={:.4f} exit_price={:.4f} "
+                "drift={:+.4f} entry_price={:.4f}",
                 leg.id,
+                reason_str,
                 req.signal_price,
                 exit_price,
                 drift,
+                leg.entry_price,
+            )
+        else:
+            logger.info(
+                "TradingService: leg {} {} close: exit_price={:.4f} entry_price={:.4f}",
+                leg.id,
+                reason_str,
+                exit_price,
+                leg.entry_price,
             )
 
         closed_leg = leg.model_copy(
@@ -662,10 +697,19 @@ class TradingService(Service):
         net_pnl = closed_leg.net_pnl
         if net_pnl is not None and req.reason == CloseReason.TAKE_PROFIT and net_pnl < 0:
             logger.warning(
-                "TradingService: leg {} closed as take_profit but realized net P&L is "
-                "negative ({:.4f}) -- the signal-time price likely reverted before "
-                "execution (see the price drift log above)",
+                "TradingService: leg {} {} close: realized net P&L is negative ({:.4f}) "
+                "-- signal price ({:.4f}) likely reverted before execution",
                 leg.id,
+                reason_str,
+                net_pnl,
+                req.signal_price,
+            )
+        elif net_pnl is not None and req.reason == CloseReason.STOP_LOSS and net_pnl > 0:
+            logger.warning(
+                "TradingService: leg {} {} close: realized net P&L is positive ({:.4f}) "
+                "-- unexpected for stop-loss",
+                leg.id,
+                reason_str,
                 net_pnl,
             )
 
