@@ -22,7 +22,7 @@ from typing import Any
 
 import httpx
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, HttpUrl
 
 from weather_forecast.fetcher.cache import ForecastCache
 from weather_forecast.models.forecast import StationData
@@ -364,7 +364,7 @@ def _build_station_data(
         station_name=station_name,
         dates=dates,
         temperatures=temperatures,
-        source_url=source_url,
+        source_url=HttpUrl(source_url),
     )
 
 

@@ -90,9 +90,9 @@ def compute_bias(
 
     # Build a lookup from date -> station temperature (convert date objects).
     station_by_date: dict[str, float] = {}
-    for d, t in zip(station_data.dates, station_data.temperatures, strict=False):
-        if t is not None:
-            station_by_date[d.isoformat()] = t
+    for obs_date, obs_temp in zip(station_data.dates, station_data.temperatures, strict=False):
+        if obs_temp is not None:
+            station_by_date[obs_date.isoformat()] = obs_temp
 
     # Find overlapping dates with valid data.
     overlaps: list[float] = []

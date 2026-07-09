@@ -23,7 +23,7 @@ import asyncio
 import hashlib
 import json
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from loguru import logger
@@ -154,7 +154,10 @@ async def _http_get_with_retry(
         try:
             response = await client.get(url, params=params, timeout=timeout)
             if response.status_code == 200:
-                return response.json()
+                # httpx.Response.json() is typed to return Any (it can't
+                # know the payload shape); Open-Meteo always responds with
+                # a JSON object, never a bare list/scalar.
+                return cast("dict[str, Any]", response.json())
             if 400 <= response.status_code < 500 and response.status_code != 429:
                 raise OpenMeteoHTTPError(
                     f"HTTP {response.status_code} from {url}",
@@ -565,7 +568,12 @@ class OpenMeteoClient:
         errors: list[str] = []
 
         for model, result in zip(model_list, results, strict=True):
-            if isinstance(result, Exception):
+            # Check BaseException (not just Exception): asyncio.gather's
+            # return_exceptions=True can hand back any raised exception
+            # object, and narrowing on the broader type is also what lets
+            # mypy prove the else branch is a Forecast, not "Forecast |
+            # BaseException".
+            if isinstance(result, BaseException):
                 errors.append(f"{model}: {result}")
             else:
                 model_forecasts[model] = result

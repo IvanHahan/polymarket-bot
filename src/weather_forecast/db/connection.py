@@ -25,7 +25,7 @@ parallel migration files to keep in sync.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import sqlite3
@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 _DEFAULT_DB_PATH = Path("data") / "trades.db"
 
 
-def get_connection(database: str | None = None) -> sqlite3.Connection | psycopg.Connection:
+def get_connection(database: str | None = None) -> sqlite3.Connection | psycopg.Connection[Any]:
     """Return a configured database connection.
 
     The backend is selected by URL scheme as documented in the module
@@ -74,7 +74,7 @@ def get_connection(database: str | None = None) -> sqlite3.Connection | psycopg.
     return _connect_by_url(get_settings().database_url)
 
 
-def _connect_by_url(url: str) -> sqlite3.Connection | psycopg.Connection:
+def _connect_by_url(url: str) -> sqlite3.Connection | psycopg.Connection[Any]:
     """Dispatch a connection to the appropriate backend based on URL scheme.
 
     Args:

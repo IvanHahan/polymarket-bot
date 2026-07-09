@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class Market(BaseModel):
@@ -51,9 +54,13 @@ class Market(BaseModel):
 
     @field_validator("outcome_prices", mode="before")
     @classmethod
-    def _parse_outcome_prices(cls, value: Any) -> dict[str, float]:  # noqa: ANN401
+    def _parse_outcome_prices(cls, value: Any) -> Any:  # noqa: ANN401
         """Coerce string prices to floats."""
         if not isinstance(value, dict):
+            # Not a dict — hand the original value back unchanged so
+            # pydantic's own type validation (not this validator) is
+            # what rejects it; this "before" hook only needs to coerce
+            # the shape it actually recognises.
             return value
         result: dict[str, float] = {}
         for k, v in value.items():
@@ -115,8 +122,14 @@ class MarketList(BaseModel):
         """Return the number of markets in the list."""
         return len(self.markets)
 
-    def __iter__(self):
-        """Iterate over markets."""
+    def __iter__(self) -> Iterator[Market]:  # type: ignore[override]
+        """Iterate over markets.
+
+        Deliberately overrides pydantic's ``BaseModel.__iter__`` (which
+        yields ``(field_name, value)`` pairs) so ``for m in market_list``
+        yields :class:`Market` objects, matching how callers actually use
+        this collection type; hence the ``type: ignore[override]``.
+        """
         return iter(self.markets)
 
     def __getitem__(self, index: int) -> Market:

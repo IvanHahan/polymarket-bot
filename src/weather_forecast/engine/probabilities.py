@@ -6,9 +6,26 @@ onto discrete temperature buckets defined by market outcomes.
 
 from __future__ import annotations
 
+from typing import Protocol
+
 from scipy import stats
 
 from weather_forecast.engine.ensemble import EnsembleResult
+
+
+class FrozenDistribution(Protocol):
+    """Structural type for a frozen scipy.stats continuous distribution.
+
+    Calling a scipy distribution generator with fixed parameters (e.g.
+    ``stats.norm(loc=mu, scale=sigma)``) returns an ``rv_continuous_frozen``
+    instance, not the generator's own ``rv_continuous`` type — scipy
+    doesn't export that frozen type publicly. This Protocol captures
+    just the one method this module actually calls (``cdf``), so
+    :func:`fit_normal` / :func:`map_to_buckets` type-check correctly
+    without reaching into scipy's private internals.
+    """
+
+    def cdf(self, x: float) -> float: ...
 
 
 class BucketProbabilities:
@@ -49,7 +66,7 @@ class BucketProbabilities:
         )
 
 
-def fit_normal(ensemble_result: EnsembleResult, min_std: float = 1.0) -> stats.rv_continuous:
+def fit_normal(ensemble_result: EnsembleResult, min_std: float = 1.0) -> FrozenDistribution:
     """Fit a normal distribution to ensemble statistics.
 
     Uses the ensemble mean as the distribution mean. The scale (sigma) is
@@ -75,7 +92,7 @@ def fit_normal(ensemble_result: EnsembleResult, min_std: float = 1.0) -> stats.r
 
 
 def map_to_buckets(
-    distribution: stats.rv_continuous,
+    distribution: FrozenDistribution,
     buckets: list[float],
 ) -> BucketProbabilities:
     """Map a probability distribution onto discrete temperature buckets.

@@ -127,7 +127,7 @@ def check_open_meteo() -> CheckResult:
     """
     start = time.perf_counter()
     try:
-        params = {
+        params: dict[str, str | float] = {
             "latitude": 0.0,
             "longitude": 0.0,
             "current": "temperature_2m",
