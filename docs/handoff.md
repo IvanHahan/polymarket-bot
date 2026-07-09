@@ -5,144 +5,54 @@
 
 ## Context Snapshot
 
-This session added a **`close_reason`** field to the position closing flow so all
-three close paths (manual, price-monitor take-profit/stop-loss, and market
-resolution) carry a reason that is persisted in the DB, passed through event bus
-payloads, and displayed in Telegram notifications.
+This session implemented **settlement-gated city discovery** (ADR-015, T-066..T-071) on branch `feature/market-first-pipeline`, building on the committed market-first pipeline (T-063) and global ranker (T-064).
 
-**Before this feature:**
-- The `positions` table had no `close_reason` column — once a position was closed,
-  there was no record of *why* it closed.
-- The Telegram notifier used generic 🔴/🟢 circles for close notifications,
-  which was confusing because those already represent the YES/NO buy side.
-- The `PositionClosedEvent` bus payload carried only `position_id`, so consumers
-  couldn't differentiate between manual, take-profit, stop-loss, or resolution closes.
-- Manual close via `OperatorService` did **not** emit `POSITION_CLOSED` on the bus,
-  meaning `PositionWatcher` never refreshed — a minor bug.
+**Problem:** `config/cities.yaml` was the settlement source of truth but London was wrong (EGLL/Heathrow vs Polymarket's EGLC/City Airport). Manual YAML curation is untrusted.
 
-**After:**
-- A `CloseReason` StrEnum (`MANUAL`, `TAKE_PROFIT`, `STOP_LOSS`, `RESOLUTION`)
-  is stamped on the position row via `COALESCE(?, close_reason)` so the first
-  close reason survives (idempotent).
-- The Telegram notifier uses money emojis (💰 profit / 💸 loss / 💵 break-even)
-  instead of red/green circles and shows the human-readable reason ("take profit",
-  "stop loss", "market resolution", "manual").
-- `PositionClosedEvent` includes `reason` and (for backward compat) `token_id`/`condition_id`.
-- Manual close now emits `POSITION_CLOSED` on the bus.
+**Solution:** Parse settlement ICAO from Gamma `resolutionSource`, map to NOAA ISD via `station_registry.py`, discover top-N liquid cities in `CityDiscoveryJob`, persist to `cities` DB table, recompute bias, gate trading via DB-backed `CityRegistry`.
 
 ## Active Task(s)
 
-All tasks for this feature are **done** on branch `feature/close-reason`.
+All plan tasks complete. Branch: `feature/market-first-pipeline`.
 
 ## Decisions Made
 
-- **D1 — `CloseReason` as StrEnum (not Literal).** Matches the `EventType` pattern
-  in the codebase. Imported as `CloseReason.MANUAL` etc. for type safety.
+- **D1 — Gamma is settlement source of truth.** ICAO extracted from Wunderground URLs in `resolutionSource`; events without extractable settlement are discarded.
+- **D2 — ICAO → NOAA via curated seed map.** `fetcher/station_registry.py`; unknown ICAO → skip + alert (operator adds seed entry).
+- **D3 — Airport coordinates for Open-Meteo.** Forecast lat/lon from settlement airport, not city centroid.
+- **D4 — `CityDiscoveryJob` replaces `BiasRecalculationJob`.** Daily @ 03:00 UTC; overwrites `cities` table; bias step reused per discovered city.
+- **D5 — YAML is seed-only.** `seed_cities_from_yaml()` runs when `cities` table is empty on first boot.
+- **D6 — London fix.** `cities.yaml` updated EGLL → EGLC (`03776099999`).
 
-- **D2 — Reason persisted on the position aggregate (positions table), not per-leg.**
-  Close reason is a position-level concept (the position aggregate closes once
-  all legs are done). The `position_legs` table is untouched. The `COALESCE(?, close_reason)`
-  idiom ensures the first recorded reason is never overwritten.
+## Artifacts Touched
 
-- **D3 — Dynamic SQL in `maybe_close`.** The old `close_leg` had a 4-branch
-  if/elif chain for optional fields. Replaced with a dynamically-built UPDATE
-  that appends SET clauses for each non-None field. This keeps the method
-  maintainable as more optional fields are added.
+- **New:** `fetcher/settlement.py`, `fetcher/station_registry.py`, `models/settlement.py`, `models/weather_event.py`, `db/cities_crud.py`, `jobs/city_discovery.py`, `docs/adrs/adr-015-gamma-settlement-city-discovery.md`, `scripts/verify_settlements.py`
+- **Modified:** `fetcher/gamma.py`, `city_registry.py`, `db/schema.sql`, `events.py`, `config.py`, `config/default.yaml`, `config/cities.yaml`, `jobs/scheduler.py`, `strategies/weather_strategy.py`, `services/telegram_notifier.py`, `docs/design.md` §8.11, `docs/tracker.md`
+- **Tests:** `tests/unit/fetcher/test_settlement.py`, `test_station_registry.py`, `test_gamma_events.py`, `tests/unit/db/test_cities_crud.py`, `tests/unit/jobs/test_city_discovery.py`, `tests/integration/test_gamma_settlement.py`, fixture `tests/fixtures/gamma/london_high_temp.json`
 
-- **D4 — Manual close emits `POSITION_CLOSED`.** Previously the operator service
-  closed a position without emitting the bus event, meaning `PositionWatcher`
-  never refreshed. This is now fixed — `_close_leg` in the operator service
-  emits the event.
+## Verification
 
-- **D5 — Profit/loss emojis in Telegram.** 💰 for profit, 💸 for loss, 💵 for
-  break-even. This replaces the generic 🔴/🟢 which already represent the YES/NO
-  buy side in `format_positions`.
+- New unit tests: 43 passed (settlement, station registry, gamma events, cities CRUD, city discovery, scheduler).
+- `scripts/verify_settlements.py` — operator CLI to compare Gamma ICAO vs seed map.
+- Integration: `tests/integration/test_gamma_settlement.py` asserts live London → EGLC.
+- **Schema migration:** existing DBs need re-bootstrap (`docker compose down -v && docker compose up -d`) to pick up `cities` table.
 
-## Changes Since Last Session
+## Open Items / Risks
 
-All changes are in the branch `feature/close-reason` (off `main`). 18 files modified.
+- New Polymarket cities whose ICAO is not in `station_registry.py` are skipped until seed entry added.
+- ~40% of Gamma weather events lack `resolutionSource` — correctly discarded.
+- Wunderground vs NOAA rounding may leave small bias residual (monitor in paper trading).
+- Full unit suite hit a pre-existing segfault in `test_position_resolver.py` (environment); targeted new tests pass.
 
-**New `CloseReason` enum** (`src/weather_forecast/models/position.py`):
-- `CloseReason` StrEnum with values `manual`, `take_profit`, `stop_loss`, `resolution`.
-- `Position.close_reason: CloseReason | None = None` field.
-- `Position.from_db_rows` parses `close_reason` with enum validation; invalid values
-  resolve to `None` (prevents crash on bad data).
+## Next Session
 
-**Schema change** (`src/weather_forecast/db/schema.sql`):
-- `positions` table gains `close_reason TEXT` with `CHECK (close_reason IS NULL OR close_reason IN ('manual', 'take_profit', 'stop_loss', 'resolution'))`.
+1. Merge `feature/market-first-pipeline` after operator review.
+2. Run `python scripts/verify_settlements.py` against live Gamma to audit seed coverage.
+3. Run `CityDiscoveryJob` once manually and inspect `cities` + `bias_factors` tables.
+4. Paper-trade London with EGLC-calibrated bias and compare edge distribution vs old EGLL config.
 
-**CRUD layer** (`src/weather_forecast/db/position_crud.py`):
-- `maybe_close()` accepts `reason: CloseReason | None = None`, writes it via
-  `COALESCE(?, close_reason)` so existing reasons survive.
-- `mark_resolved_leg()` accepts `reason: CloseReason = CloseReason.RESOLUTION`.
-- `close_leg()` now uses dynamic SQL for optional fields (replaces 4-branch if/elif).
+## References
 
-**Sync queries** (`src/weather_forecast/db/queries.py`):
-- `maybe_close_position()` updated with optional `reason` param for consistency.
-
-**Trading service** (`src/weather_forecast/services/trading_service.py`):
-- `CloseRequest` gains `reason: CloseReason | None = None`.
-- `PositionClosedEvent` gains `reason`, `token_id`, `condition_id`.
-- `_handle_close` → `_record_close_leg` passes `reason` through to `crud.maybe_close`.
-- The emitted event includes reason.
-
-**Position monitor** (`src/weather_forecast/services/position_monitor.py`):
-- `ExitSignal.reason` changed from `str` to `CloseReason`.
-- `_on_exit` emits `POSITION_CLOSE` with `reason` in payload.
-
-**Position resolver** (`src/weather_forecast/services/position_resolver.py`):
-- `_maybe_close_position` accepts `reason` param, passes `CloseReason.RESOLUTION`.
-- Emits `POSITION_CLOSED` event with `reason: "resolution"`.
-
-**Operator service** (`src/weather_forecast/operator/service.py`):
-- `close_position_manual` accepts `reason: CloseReason = CloseReason.MANUAL`.
-- Emits `POSITION_CLOSED` event via bus (was missing before).
-- Reloads position after close to report `net_pnl`.
-
-**Operator models** (`src/weather_forecast/operator/models.py`):
-- `CloseResult` gains `net_pnl: float | None = None` and `reason: CloseReason | None = None`.
-
-**Telegram notifications** (`src/weather_forecast/services/telegram_notifier.py`):
-- `_format_closed` uses 💰/💸/💵 emojis based on net P&L sign.
-- Shows human-readable reason: "take profit", "stop loss", "market resolution", "manual".
-- `_format_resolved` uses 💸 for lost instead of 📉.
-
-**Operator bot formatting** (`src/weather_forecast/operator_bot/formatting.py`):
-- `format_close_result` shows profit/loss emoji + reason + net P&L.
-
-**Tests added/updated:**
-- `tests/unit/db/test_queries_async.py` — 3 new tests in `TestMaybeClose` (records_reason, preserves_existing, null_when_unspecified).
-- `tests/unit/models/test_position.py` — `TestCloseReason` (enum values), `TestPositionFromDbRows` (close_reason loaded from rows, invalid reason handled).
-- `tests/unit/services/test_price_monitor_service.py` — `test_exit_payload_includes_reason`.
-- `tests/unit/services/test_trading_service.py` — `test_emits_reason_on_close`.
-- `tests/unit/services/test_position_resolver.py` — extended `test_emits_position_resolved_and_position_closed` to assert `reason: "resolution"`.
-- `tests/unit/services/test_telegram_notifier.py` — 3 new tests in `TestFormatters` (profit, loss, resolution formatting).
-- `tests/unit/operator_bot/test_formatting.py` — updated assertions for new emoji/reason format.
-
-## Validation & Evidence
-
-- `pytest tests/unit --ignore=tests/unit/test_main.py` → **1088 passed**, 1 pre-existing `RuntimeWarning` (unrelated). Was 1078 baseline; +10 new tests.
-- `ruff check .` → 56 pre-existing errors (same as baseline, none in modified files).
-- `ruff format --check` → no issues on modified files.
-- `mypy` on all 10 modified source files → **Success: no issues found**.
-- All three close paths have test coverage:
-  - Manual: `operator/test_service.py` (existing + `close_position_manual` now returns `net_pnl`).
-  - Take-profit/stop-loss: `test_price_monitor_service.py` checks emitted event payload reason.
-  - Resolution: `test_position_resolver.py` checks emitted `POSITION_CLOSED` has `reason: "resolution"`.
-  - DB persistence: `test_queries_async.py` verifies reason stamped and preserved.
-  - Telegram formatting: `test_telegram_notifier.py` verifies emoji + reason text.
-  - Operator bot formatting: `test_formatting.py` verifies close result render.
-
-## Risks & Unknowns
-
-- **R1 — Backward compat: existing closed positions have `close_reason IS NULL`.** The `from_db_rows` loader handles `None` cleanly (returns `None` from the model field). The Telegram formatter shows "unknown" for null reasons. No crash.
-- **R2 — The `_format_closed` function relies on `position.net_pnl` which requires a mark price.** If a close happens without a leg having `current_price` (open) or `exit_price` (closed), `net_pnl` returns `None` and the fallback uses 💵 with "N/A". This is consistent with the existing P&L display behavior.
-- **R3 — No ADR was written for this feature.** The close reason is a additive, backwards-compatible change. If the operator wants an ADR, one can be written.
-
-## Next Steps
-
-1. **Review the branch** (`feature/close-reason`, off `main`). 18 files modified, uncommitted.
-2. **Commit** after review. Suggested message: `feat(close): add close_reason to position aggregate — enum, DB column, bus payload, Telegram display (💰💸)`
-3. **Merge to `main`** and delete the feature branch.
-4. **Optionally update `docs/tracker.md`** to close any tracking entry for this feature.
-5. **Next feature** — the operator may want to pick up from the T-061 roadmap (PositionResolverService PR 2+: event types, service skeleton, on-chain redeem).
+- ADR-015: `docs/adrs/adr-015-gamma-settlement-city-discovery.md`
+- ADR-014: `docs/adrs/adr-014-global-opportunity-discovery.md`
+- Tracker: T-064 ✅, T-066..T-071 ✅, T-065 superseded

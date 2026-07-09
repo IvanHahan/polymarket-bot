@@ -538,6 +538,7 @@ class TestMarketFirstPipeline:
                 {"london"},
                 {},
                 {},
+                set(),
             )
 
         get_forecast_mock.assert_not_awaited()

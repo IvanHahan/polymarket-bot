@@ -187,9 +187,9 @@ class TestStartScheduler:
         reset_global_scheduler()
         scheduler = start_scheduler()
         assert "weather_strategy" in scheduler._jobs
-        assert "bias_recalculation" in scheduler._jobs
-        bias_job = scheduler._jobs["bias_recalculation"]
-        assert bias_job.schedule.trigger_times == [(3, 0)]
+        assert "city_discovery" in scheduler._jobs
+        discovery_job = scheduler._jobs["city_discovery"]
+        assert discovery_job.schedule.trigger_times == [(3, 0)]
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 

@@ -9,8 +9,10 @@ from typing import Any
 import httpx
 from loguru import logger
 
+from weather_forecast.fetcher.settlement import extract_settlement, parse_city_from_title
 from weather_forecast.models.market import Market, MarketList, parse_question
 from weather_forecast.models.resolution import MarketDirection, MarketResolution
+from weather_forecast.models.weather_event import WeatherEvent, WeatherEventList
 
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 WEATHER_MARKETS_ENDPOINT = "/events"
@@ -61,6 +63,8 @@ class GammaClient:
         self.cache_ttl = cache_ttl
         self._cache: MarketList | None = None
         self._cache_timestamp: float = 0.0
+        self._events_cache: WeatherEventList | None = None
+        self._events_cache_timestamp: float = 0.0
         self._last_request_time: float = 0.0
         self._known_cities: set[str] | None = None
 
@@ -175,6 +179,53 @@ class GammaClient:
             expiration_date=expiration_date,
         )
 
+    def _parse_event(self, raw: dict[str, Any]) -> WeatherEvent | None:
+        """Parse a single Gamma weather event with settlement metadata."""
+        title = str(raw.get("title") or "")
+        if not title:
+            return None
+
+        settlement = extract_settlement(raw)
+        city = parse_city_from_title(title)
+        slug = str(raw.get("slug") or "")
+
+        markets: list[Market] = []
+        total_liquidity = 0.0
+        for raw_market in raw.get("markets") or []:
+            if not isinstance(raw_market, dict):
+                continue
+            market = self._parse_market(raw_market)
+            if market is not None:
+                markets.append(market)
+                total_liquidity += market.liquidity
+
+        if not markets:
+            return None
+
+        return WeatherEvent(
+            title=title,
+            slug=slug,
+            city=city,
+            settlement=settlement,
+            liquidity=total_liquidity,
+            markets=markets,
+        )
+
+    def _events_from_response(self, raw_json: Any) -> list[WeatherEvent]:
+        """Parse the Gamma ``/events`` response into :class:`WeatherEvent` objects."""
+        if not isinstance(raw_json, list):
+            msg = f"Expected list of events, got {type(raw_json).__name__}"
+            raise GammaAPIError(msg)
+
+        events: list[WeatherEvent] = []
+        for raw in raw_json:
+            if not isinstance(raw, dict):
+                continue
+            event = self._parse_event(raw)
+            if event is not None:
+                events.append(event)
+        return events
+
     def _markets_from_response(self, raw_json: Any) -> list[Market]:
         """Unfold the Gamma ``/events`` response into a flat list of markets.
 
@@ -199,6 +250,99 @@ class GammaClient:
                 if market is not None:
                     markets.append(market)
         return markets
+
+    def _is_events_cache_valid(self) -> bool:
+        """Check if the cached event list is still fresh."""
+        if self._events_cache is None:
+            return False
+        return (time.monotonic() - self._events_cache_timestamp) < self.cache_ttl
+
+    def fetch_weather_events(
+        self,
+        limit: int = DEFAULT_LIMIT,
+        use_cache: bool = True,
+    ) -> WeatherEventList:
+        """Fetch active weather events with settlement metadata from Gamma.
+
+        Args:
+            limit: Maximum number of events to fetch.
+            use_cache: If ``True``, return cached results when available.
+
+        Returns:
+            Parsed weather events including optional settlement info.
+
+        Raises:
+            GammaAPIError: If the API returns an unexpected response.
+        """
+        if use_cache and self._is_events_cache_valid() and self._events_cache is not None:
+            return self._events_cache
+
+        self._enforce_rate_limit()
+
+        url = f"{self.base_url}{WEATHER_MARKETS_ENDPOINT}"
+        params = self._build_params(limit)
+
+        try:
+            response = httpx.get(url, params=params, timeout=30.0)
+        except httpx.HTTPError as exc:
+            msg = f"HTTP error fetching weather events: {exc}"
+            raise GammaAPIError(msg) from exc
+
+        if response.status_code != 200:
+            msg = f"Gamma API returned {response.status_code}: {response.text[:200]}"
+            raise GammaAPIError(msg, status_code=response.status_code)
+
+        try:
+            raw_json = response.json()
+        except Exception as exc:
+            msg = f"Failed to decode Gamma API response as JSON: {exc}"
+            raise GammaAPIError(msg) from exc
+
+        events = self._events_from_response(raw_json)
+        event_list = WeatherEventList(events=events)
+        self._events_cache = event_list
+        self._events_cache_timestamp = time.monotonic()
+        return event_list
+
+    async def fetch_weather_events_async(
+        self,
+        limit: int = DEFAULT_LIMIT,
+        use_cache: bool = True,
+    ) -> WeatherEventList:
+        """Async variant of :meth:`fetch_weather_events`."""
+        if use_cache and self._is_events_cache_valid() and self._events_cache is not None:
+            return self._events_cache
+
+        elapsed = time.monotonic() - self._last_request_time
+        if elapsed < self.request_delay:
+            await asyncio.sleep(self.request_delay - elapsed)
+        self._last_request_time = time.monotonic()
+
+        url = f"{self.base_url}{WEATHER_MARKETS_ENDPOINT}"
+        params = self._build_params(limit)
+
+        async with httpx.AsyncClient() as client:
+            try:
+                response = await client.get(url, params=params, timeout=30.0)
+            except httpx.HTTPError as exc:
+                msg = f"HTTP error fetching weather events: {exc}"
+                raise GammaAPIError(msg) from exc
+
+            if response.status_code != 200:
+                msg = f"Gamma API returned {response.status_code}: {response.text[:200]}"
+                raise GammaAPIError(msg, status_code=response.status_code)
+
+            try:
+                raw_json = response.json()
+            except Exception as exc:
+                msg = f"Failed to decode Gamma API response as JSON: {exc}"
+                raise GammaAPIError(msg) from exc
+
+        events = self._events_from_response(raw_json)
+        event_list = WeatherEventList(events=events)
+        self._events_cache = event_list
+        self._events_cache_timestamp = time.monotonic()
+        return event_list
 
     def fetch_weather_markets(
         self,
@@ -313,9 +457,11 @@ class GammaClient:
             return filtered
 
     def clear_cache(self) -> None:
-        """Invalidate the market metadata cache."""
+        """Invalidate the market and event metadata caches."""
         self._cache = None
         self._cache_timestamp = 0.0
+        self._events_cache = None
+        self._events_cache_timestamp = 0.0
 
     def set_known_cities(self, cities: set[str]) -> None:
         """Set the set of known city names for question parsing.

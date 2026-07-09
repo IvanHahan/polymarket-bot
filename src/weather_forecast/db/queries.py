@@ -10,7 +10,7 @@ Schema (T-059 / T-060a)
 The persisted state consists of:
 
 - ``bias_factors`` — per-city, per-model calibration offsets
-  (populated by ``BiasRecalculationJob``)
+  (populated by ``CityDiscoveryJob``)
 - ``positions`` — the risk-management unit (one or more legs)
 - ``position_legs`` — per-token atomic exposure
 

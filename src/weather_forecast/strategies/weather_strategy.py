@@ -254,6 +254,7 @@ class WeatherStrategy(Strategy):
         city_results: dict[str, CityResult] = {}
         forecast_cache: dict[str, EnsembleForecast | None] = {}
         candidates: list[ScoredOpportunity] = []
+        unknown_cities_alerted: set[str] = set()
 
         async with httpx.AsyncClient(timeout=30.0) as http_client:
             for market in markets:
@@ -266,6 +267,7 @@ class WeatherStrategy(Strategy):
                         allowed_keys,
                         city_results,
                         forecast_cache,
+                        unknown_cities_alerted,
                     )
                     if scored is not None:
                         candidates.append(scored)
@@ -335,6 +337,7 @@ class WeatherStrategy(Strategy):
         allowed_keys: set[str],
         city_results: dict[str, CityResult],
         forecast_cache: dict[str, EnsembleForecast | None],
+        unknown_cities_alerted: set[str],
     ) -> ScoredOpportunity | None:
         """Score a single market when it passes registry gates."""
         if market.city is None:
@@ -348,20 +351,31 @@ class WeatherStrategy(Strategy):
         resolved = self._registry.lookup_by_name(market.city)
         if resolved is None:
             logger.warning(
-                "[{}] Skipping market {}: unknown city '{}'",
+                "[{}] Skipping market {}: unknown city '{}' (not in discovery registry)",
                 run_id,
                 market.condition_id[:8],
                 market.city,
             )
+            if market.city not in unknown_cities_alerted:
+                unknown_cities_alerted.add(market.city)
+                get_bus().emit(
+                    EventType.CITY_UNKNOWN,
+                    {
+                        "city": market.city,
+                        "reason": "city_unknown",
+                        "condition_id": market.condition_id,
+                    },
+                )
             return None
 
         city_key, city_cfg = resolved
         if city_key not in allowed_keys:
             logger.debug(
-                "[{}] Skipping market {}: city '{}' not in allowed set",
+                "[{}] Skipping market {}: city '{}' (station {}) not in allowed set",
                 run_id,
                 market.condition_id[:8],
                 city_cfg.name,
+                city_cfg.station.icao,
             )
             return None
 

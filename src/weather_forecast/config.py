@@ -65,6 +65,15 @@ class ScheduleConfig(BaseModel):
     pipeline_delay_minutes: int = Field(ge=0, default=15)
 
 
+class CityDiscoveryConfig(BaseModel):
+    """City discovery job tuning (ADR-015)."""
+
+    max_cities: int = Field(default=20, gt=0, le=200)
+    min_event_liquidity: float = Field(default=0.0, ge=0.0)
+    historical_days: int = Field(default=60, gt=0, le=365)
+    gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
+
+
 class OperatorConfig(BaseModel):
     """Operator interface configuration (Telegram bot, T-043).
 
@@ -99,7 +108,6 @@ class Settings(BaseSettings):
         1. Environment variables
         2. .env file (loaded via python-dotenv)
         3. config/default.yaml
-        4. config/cities.yaml (city data only)
     """
 
     model_config = SettingsConfigDict(
@@ -145,6 +153,7 @@ class Settings(BaseSettings):
     trading: TradingServiceConfig = Field(default_factory=TradingServiceConfig)
     position_monitor: PriceMonitorConfig = Field(default_factory=PriceMonitorConfig)
     position_resolver: ResolverConfig = Field(default_factory=ResolverConfig)
+    city_discovery: CityDiscoveryConfig = Field(default_factory=CityDiscoveryConfig)
 
     @classmethod
     def settings_customise_sources(

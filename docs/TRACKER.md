@@ -1079,8 +1079,8 @@ None currently.
 
 ## Task Numbering
 
-**Current highest number:** T-065
-**Next task:** T-066
+**Current highest number:** T-071
+**Next task:** T-072
 
 ## T-062 — [docs] ADR-014 Global opportunity discovery + design.md §8.10
 
@@ -1117,37 +1117,110 @@ None currently.
 ## T-064 — [feature] Global opportunity ranker + top-N signal emission (ADR-014 Phase 3)
 
 - Owner: AI Assistant
-- Status: ⚪ 0% | Dates: filed 2026-07-09
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
 - Scope: scope.md § In Scope (edge detection, Kelly sizing, risk-controlled position sizing)
 - Design: ADR-014 § Decision (score formula, top-N); `config/default.yaml` `weather_strategy` section
 - Acceptance criteria:
-  - New `OpportunityRanker` (or equivalent module) scores eligible markets using ADR-014 formula: `edge × kelly × confidence_weight × liquidity_weight`
-  - Low-confidence ensembles excluded (not merely penalised)
-  - Signals emitted in descending score order, capped by `min(max_signals_per_run, max_open_positions - open_count)`
-  - New config knobs in `default.yaml`: `max_signals_per_run` (default = `trading.max_open_positions`), optional `require_bias`
-  - Deterministic tie-breaking documented and tested
-  - `TradingService` open-position count consulted before emission (no over-subscription)
-  - Unit tests: ranking order, cap enforcement, empty candidate set, all-below-min-edge
-  - `scripts/backtest.py` and/or `scripts/paper_trade.py` use the same ranking path (or documented exception in handoff)
-- Evidence: _pending_
+  - ✅ New `OpportunityRanker` (or equivalent module) scores eligible markets using ADR-014 formula: `edge × kelly × confidence_weight × liquidity_weight`
+  - ✅ Low-confidence ensembles excluded (not merely penalised)
+  - ✅ Signals emitted in descending score order, capped by `min(max_signals_per_run, max_open_positions - open_count)`
+  - ✅ New config knobs in `default.yaml`: `max_signals_per_run` (default = `trading.max_open_positions`), optional `require_bias`
+  - ✅ Deterministic tie-breaking documented and tested
+  - ✅ TradingService open-position count consulted before emission (no over-subscription)
+  - ✅ Unit tests: ranking order, cap enforcement, empty candidate set, all-below-min-edge
+  - ✅ `scripts/backtest.py` and/or `scripts/paper_trade.py` use the same ranking path (or documented exception in handoff)
+- Evidence: Commit `9d3d79f` on `feature/market-first-pipeline`. Files: `strategies/opportunity_ranker.py`, `strategies/weather_strategy.py`, `tests/unit/strategies/test_opportunity_ranker.py`, `tests/unit/strategies/test_weather_strategy.py`.
 - Dependencies: T-063
 - Notes: Score formula tunable via config in a follow-up if backtests warrant it.
 
 ## T-065 — [feature] Lazy city registry expansion — unknown-city alerts (ADR-014 Phase 4)
 
 - Owner: AI Assistant
-- Status: ⚪ 0% | Dates: filed 2026-07-09
+- Status: ↪️ Superseded by T-071 (ADR-015 settlement-gated alerts)
 - Scope: scope.md § In Scope (configuration-driven city/market targeting)
-- Design: ADR-014 § Decision (lazy expansion); `city_registry.py`, optional Telegram notifier
+- Design: ADR-014 § Decision (lazy expansion); superseded by ADR-015
+- Acceptance criteria: _see T-071_
+- Evidence: _see T-071_
+- Dependencies: T-063
+- Notes: Automatic station lookup from Polymarket metadata shipped in T-066..T-071 instead of manual YAML expansion.
+
+## T-066 — [feature] Gamma settlement extraction (ADR-015)
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
+- Design: ADR-015; `fetcher/settlement.py`, `models/settlement.py`, `models/weather_event.py`, `GammaClient.fetch_weather_events()`
 - Acceptance criteria:
-  - Parsed city not in registry → structured WARNING log with city name + sample `condition_id` (deduplicated per run)
-  - Optional `UNKNOWN_CITY` event on the event bus when city first seen in a run
-  - Telegram notifier handler (if `UNKNOWN_CITY` shipped): operator sees city name + hint to add `cities.yaml` entry
-  - No automatic geocoding or trading for unknown cities
-  - Unit tests for dedup, event emission, and skip behaviour
-- Evidence: _pending_
-- Dependencies: T-063 (T-064 optional — alerts useful even before ranking)
-- Notes: Automatic NOAA station lookup from Polymarket metadata is explicitly out of scope; operator adds station mapping manually.
+  - ✅ Parse ICAO from `resolutionSource` Wunderground URLs
+  - ✅ Parse station name from event `description`
+  - ✅ `WeatherEvent` model with settlement metadata
+  - ✅ Unit tests with London EGLC fixture
+- Evidence: `src/weather_forecast/fetcher/settlement.py`, `tests/unit/fetcher/test_settlement.py`, `tests/unit/fetcher/test_gamma_events.py`
+- Dependencies: T-064
+
+## T-067 — [feature] ICAO → NOAA station registry (ADR-015)
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
+- Design: ADR-015; `fetcher/station_registry.py`
+- Acceptance criteria:
+  - ✅ Curated seed map ICAO → NOAA ISD + airport lat/lon (incl. EGLC fix)
+  - ✅ `lookup_icao()` returns `None` for unknown codes
+  - ✅ Unit tests for EGLC, RJTT, unknown ICAO
+- Evidence: `src/weather_forecast/fetcher/station_registry.py`, `tests/unit/fetcher/test_station_registry.py`
+- Dependencies: T-066
+
+## T-068 — [feature] DB `cities` table + CityRegistry from DB (ADR-015)
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
+- Design: ADR-015; `db/schema.sql`, `db/cities_crud.py`, `city_registry.py`
+- Acceptance criteria:
+  - ✅ `cities` table in schema.sql
+  - ✅ CRUD: `replace_active_set`, `list_active_cities`, `count_cities`
+  - ✅ `CityRegistry` loads from DB; YAML seeds on empty table
+  - ✅ London corrected to EGLC in `config/cities.yaml`
+- Evidence: `src/weather_forecast/db/cities_crud.py`, `tests/unit/db/test_cities_crud.py`
+- Dependencies: T-067
+
+## T-069 — [feature] CityDiscoveryJob (ADR-015)
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
+- Design: ADR-015; `jobs/city_discovery.py`, `config/default.yaml` `city_discovery` section
+- Acceptance criteria:
+  - ✅ Replaces `BiasRecalculationJob` in scheduler (daily @ 03:00 UTC)
+  - ✅ Ranks cities by Gamma liquidity, gates on settlement + ICAO map
+  - ✅ Recomputes bias per discovered city
+  - ✅ Overwrites `cities` table each run
+  - ✅ Per-city failure isolation
+  - ✅ Unit tests: persist, unmapped ICAO skip, station conflict
+- Evidence: `src/weather_forecast/jobs/city_discovery.py`, `tests/unit/jobs/test_city_discovery.py`, `tests/unit/jobs/test_scheduler.py`
+- Dependencies: T-068
+
+## T-070 — [feature] WeatherStrategy DB registry integration (ADR-015)
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
+- Design: ADR-015; existing settlement gate via `CityRegistry.lookup_by_name()`
+- Acceptance criteria:
+  - ✅ Strategy reads cities from DB-backed registry (via scheduler wiring)
+  - ✅ Skip logs enriched with station ICAO
+  - ✅ YAML no longer runtime source (seed-only)
+- Evidence: `src/weather_forecast/strategies/weather_strategy.py`, `src/weather_forecast/jobs/scheduler.py`
+- Dependencies: T-069
+
+## T-071 — [feature] Settlement skip alerts — Telegram + event bus (ADR-015)
+
+- Owner: AI Assistant
+- Status: ✅ 100% | Dates: started 2026-07-09, completed 2026-07-09
+- Design: ADR-015; supersedes T-065
+- Acceptance criteria:
+  - ✅ Event types: `SETTLEMENT_UNAVAILABLE`, `STATION_UNMAPPED`, `STATION_CONFLICT`, `CITY_UNKNOWN`
+  - ✅ CityDiscoveryJob emits discovery skip events (deduped per run)
+  - ✅ WeatherStrategy emits `CITY_UNKNOWN` (deduped per run)
+  - ✅ TelegramNotifier handlers for all skip reasons
+- Evidence: `src/weather_forecast/events.py`, `src/weather_forecast/services/telegram_notifier.py`, `src/weather_forecast/jobs/city_discovery.py`, `src/weather_forecast/strategies/weather_strategy.py`
+- Dependencies: T-069
 
 ## T-055 — [feature] Close reason on position aggregate — enum, DB column, bus payload, Telegram display
 
@@ -1208,6 +1281,7 @@ None currently.
 | 2026-07-03 | **T-050a ⚪→🔵 — In-process EventBus (Step 1 of T-050).** New `src/weather_forecast/events.py` (~120 LoC) defines `EventBus` — a synchronous in-process pub/sub bus. API: `on(event_type, handler)`, `off(event_type, handler)`, `emit(event_type, payload)`, `clear()`, `subscribers(event_type)`, `failed_emits` counter, `__contains__`. Handlers are called in subscription order; `emit` iterates a snapshot so handlers can subscribe/unsubscribe during dispatch. **Exception isolation**: a handler that raises is caught and logged, the `failed_emits` counter is incremented, the next handler is still called. **Idempotent subscribe/unsubscribe**: subscribing the same handler twice is a no-op; unsubscribing an unknown handler is a no-op. **Event-type tracking**: an event type that was subscribed and then fully unsubscribed is still "in" the bus (entry preserved with empty handler list) so callers can distinguish "never subscribed" from "subscribed, then unsubscribed". **Sync by design** — subscribers that need async work spawn a task and return; the publisher's call stack stays unblocked. The bus is **not** a `Service` — it has no async body, no failure mode, no useful status. It's infrastructure, like `Settings` or `ClobClientWrapper`: constructed in `main.amain`, passed via constructor injection. Tests: `tests/unit/test_events.py` (31 tests covering construction, on/off, idempotency, emit, exception isolation, re-entrancy, clear, contains) — **100% coverage on `events.py`**. **747 unit tests pass** (was 716, +31 new). ruff + mypy clean. **T-050 still in progress**: the bus is the transport; the next step is wiring the price monitor → bus → strategy → bus → trade manager chain, and refactoring `PriceMonitorService._handle_message` to emit `PriceTick` events instead of computing exits inline. The stub `TradeManager` is a separate sub-step. | AI Assistant |
 | 2026-07-04 | **T-052 🔵→✅ + T-053 ⚪→✅ — Position-lifecycle refactor (working tree, pending commit).** T-052 wired `TradingService` → EventBus emissions (`position_opened`/`position_closed`). T-053 then revised the monitor architecture: split into **`PositionMonitorService`** (WS + watch list driven by one `refresh()` — DB reload + WS sub-task gate) + new **`PositionWatcher`** (thin always-on bus subscriber → `monitor.refresh()`). Standardised the `Service` start/stop shape: the three *subscriber/worker* services (monitor, trading, watcher) **override `start`/`stop` directly** (no `_run` gate blocker); `OperatorBotService` keeps the base `_run` task (true loop-owner). `main._build_services` now registers 4 services (trading, operator_bot, price_monitor, position_watcher). New files: `services/position_watcher.py` (+~85 LoC), `tests/unit/services/test_position_watcher.py` (8 tests). Rewritten: `services/position_monitor.py` (refresh + overridden start/stop), `tests/unit/services/test_price_monitor_service.py`. Modified: `services/trading_service.py` (overridden start/stop), `main.py`, `tests/unit/services/test_trading_service.py` (+`TestLifecycle`), `tests/unit/test_main.py` (4-service registry). **811 unit tests pass** (was 747); ruff + mypy clean on changed files (0 new errors; 14 pre-existing mypy + 35 pre-existing ruff all in untouched files). T-052's stale monitor-architecture notes corrected in-place (cross-ref T-053). | AI Assistant |
 | 2026-07-04 | **T-054 ⚪→✅ — Services status in Telegram operator bot.** Status submenu gains a `🛎 Services` button alongside `🤖 Jobs` (renamed from `Scheduler`). Services view is a **read-only** `ServiceRegistry` snapshot: each service rendered with icon, effective status, name, `service_id`, `started_at`, and truncated `last_error`. Refresh + back keyboard. `ServiceRegistry` injected via `dp.workflow_data["registry"]`; `OperatorBot` / `OperatorBotService` constructors gain a `registry` parameter; `main._build_services` passes the registry. New: `operator_bot/handlers/services.py` (router + `on_services_view`), `tests/unit/operator_bot/test_services_handlers.py` (6 tests). Modified: `callbacks.py` (StatusCallback `action="services"`), `formatting.py` (`format_services`), `keyboards.py` (`services_keyboard` + Status submenu gains a Services row + `Scheduler`→`Jobs` label), `bot.py` (`build_dispatcher` gains `registry` param + 5 routers total), `services/telegrambot.py` (constructor + passes registry to bot), `main.py`, `handlers/__init__.py` (re-export), `tests/unit/operator_bot/test_callbacks.py` (+2), `test_keyboards.py` (+4 + rename in `TestStatusMenuKeyboard`), `test_formatting.py` (+11), `test_bot.py` (5 routers + `test_registry_is_in_workflow_data` + `mock_registry` fixture), `tests/unit/test_main.py` (3 fixtures pass a `MagicMock()` for the registry arg). **825 unit tests pass** (was 811, +14). ruff + mypy clean on changed files. | AI Assistant |
+| 2026-07-09 | **T-064 ✅ — Global opportunity ranker** (`9d3d79f`). **T-066..T-071 ✅ — Settlement-gated city discovery (ADR-015):** Gamma ICAO extraction, station registry, `cities` DB table, `CityDiscoveryJob` replaces bias job, Telegram skip alerts. London fixed EGLC. | AI Assistant |
 | 2026-07-09 | **T-062 ✅ — ADR-014 Global opportunity discovery.** Operator approved market-first discovery with settlement-gated city registry. Authored `docs/adrs/adr-014-global-opportunity-discovery.md` (Status: Accepted); added `design.md` §8.10. Filed implementation phases T-063 (market-first pipeline + forecast cache), T-064 (global ranker + top-N emission), T-065 (lazy registry / unknown-city alerts). | AI Assistant |
 | 2026-07-09 | **T-063 ✅ — Market-first WeatherStrategy pipeline (ADR-014 Phase 2).** Inverted `WeatherStrategy` loop: single Gamma fetch per run, iterate markets, gate via `CityRegistry.lookup_by_name` (unknown → WARNING skip, inactive → skip). Forecast cache keyed by `city_key`. `GammaClient.set_known_cities()` wired from registry. +7 new unit tests; 1177 unit tests pass. Branch `feature/market-first-pipeline` (uncommitted). | AI Assistant |
 

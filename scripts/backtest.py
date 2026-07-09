@@ -79,7 +79,7 @@ def _fetch_historical_station_actuals(
     """Fetch historical daily max temperatures from NOAA for a city.
 
     Args:
-        city: City name (must be in config/cities.yaml).
+        city: City registry key (must exist in the ``cities`` DB table).
         start: Start date.
         end: End date.
 
