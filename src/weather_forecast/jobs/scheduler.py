@@ -9,10 +9,11 @@ scheduler state without a database table.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -23,8 +24,10 @@ from weather_forecast.jobs.job import Job, JobContext, Schedule
 from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
     from datetime import datetime
+
+    from weather_forecast.jobs.job import JobResult
 
 from loguru import logger
 
@@ -106,6 +109,10 @@ class GlobalScheduler(Service):
         self._apscheduler: BackgroundScheduler | None = None
         self._shutdown_event = threading.Event()
         self._trigger_ids: dict[str, list[str]] = {}
+        # The process's main event loop, captured in start() — see
+        # _run_job_coroutine for why job runs must be submitted to it
+        # rather than each spinning up their own throwaway loop.
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def register(self, job: Job) -> None:
         """Register a job with the scheduler.
@@ -146,6 +153,7 @@ class GlobalScheduler(Service):
             logger.warning("GlobalScheduler already running")
             return
         self._mark_starting()
+        self._loop = asyncio.get_running_loop()
         self._apscheduler = BackgroundScheduler(timezone=self._timezone)
         for job in self._jobs.values():
             if not job.is_paused:
@@ -306,18 +314,47 @@ class GlobalScheduler(Service):
         self._trigger_ids[job_id] = []
 
     def _create_runner(self, job: Job) -> Callable[[], None]:
-        """Return a callable that runs the job in an asyncio loop."""
+        """Return a callable that runs the job on the process's main loop."""
 
         def runner() -> None:
             if self._shutdown_event.is_set() or job.is_paused:
                 return
             logger.info("Triggering job {}", job.job_id)
-            import asyncio
-
-            asyncio.run(job.run(JobContext()))
+            self._run_job_coroutine(job.run(JobContext()))
             self._update_next_run(job)
 
         return runner
+
+    def _run_job_coroutine(self, coro: Coroutine[Any, Any, JobResult]) -> None:
+        """Run *coro* to completion, blocking the calling (worker) thread.
+
+        APScheduler's ``BackgroundScheduler`` fires each job on its own
+        thread-pool worker thread, which has no asyncio loop of its
+        own. Job code awaits shared async resources — most notably the
+        Redis client backing the event bus (``RedisEventBus.publish``)
+        — that are bound to whichever loop first opened their
+        connections: the process's single main loop, driven by
+        ``asyncio.run(amain())`` in ``main.py``. Naively wrapping each
+        run in its own ``asyncio.run(...)`` would execute the job on a
+        brand-new, throwaway loop every time; the shared Redis client's
+        connections belong to the main loop, so the very next Redis
+        call inside the job raises ``RuntimeError: ... Future ...
+        attached to a different loop`` (see AGENTS.md — this bit us in
+        production). Submitting the coroutine to the main loop via
+        ``run_coroutine_threadsafe`` keeps every awaited call inside
+        the job on the loop its shared resources actually live on.
+
+        Falls back to a private ``asyncio.run`` loop if the main loop
+        hasn't been captured yet (``start()`` was never called — e.g.
+        ``run_job_now()`` invoked directly in tests) or has since
+        stopped running.
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            asyncio.run(coro)
+            return
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+        future.result()
 
     def _update_next_run(self, job: Job) -> None:
         """Refresh the job's next_run from APScheduler."""
