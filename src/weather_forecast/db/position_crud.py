@@ -154,7 +154,7 @@ class PositionCrud:
                         (position_id, condition_id, token_id, direction,
                          entry_price, current_price, cost_usdc, shares, status,
                          fee_rate, fees_paid, order_id, market_question)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING id
                     """,
                     (
