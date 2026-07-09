@@ -457,6 +457,21 @@ class PositionMonitorService(Service):
                     exc,
                     backoff,
                 )
+            except asyncio.CancelledError:
+                logger.info("PositionMonitor: WS loop cancelled; shutting down")
+                raise
+            except TimeoutError as exc:
+                logger.warning(
+                    "PositionMonitor: WS connect timed out ({}); reconnecting in {:.1f}s",
+                    exc,
+                    backoff,
+                )
+            except OSError as exc:
+                logger.warning(
+                    "PositionMonitor: WS network error ({}); reconnecting in {:.1f}s",
+                    exc,
+                    backoff,
+                )
             except Exception:
                 logger.exception(
                     "PositionMonitor: WS loop error; reconnecting in {:.1f}s",
