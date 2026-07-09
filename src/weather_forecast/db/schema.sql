@@ -27,7 +27,7 @@
 -- ---------------------------------------------------------------------------
 -- Bias factors: per-city, per-model calibration offsets
 --
--- Populated by BiasRecalculationJob (daily). Read on every strategy run
+-- Populated by CityDiscoveryJob (daily). Read on every strategy run
 -- by load_bias_factors_for_city + apply_bias.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS bias_factors (
@@ -38,6 +38,26 @@ CREATE TABLE IF NOT EXISTS bias_factors (
     std REAL NOT NULL,
     computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (city, model_name)
+);
+
+-- ---------------------------------------------------------------------------
+-- Cities: discovered tradable universe (settlement-gated)
+--
+-- Populated by CityDiscoveryJob (daily). Read by CityRegistry on startup
+-- and refreshed after each discovery run. YAML is seed-only on empty DB.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS cities (
+    city_key TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lon REAL NOT NULL,
+    station_icao TEXT NOT NULL,
+    station_name TEXT NOT NULL,
+    station_id TEXT NOT NULL,
+    resolution_source TEXT NOT NULL,
+    liquidity_usd REAL NOT NULL DEFAULT 0,
+    discovered_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
 );
 
 -- ---------------------------------------------------------------------------
@@ -160,6 +180,12 @@ CREATE TABLE IF NOT EXISTS position_legs (
 -- ---------------------------------------------------------------------------
 -- Indexes for common query patterns
 -- ---------------------------------------------------------------------------
+
+-- Bias factors: per-city lookups
+CREATE INDEX IF NOT EXISTS idx_bias_factors_city ON bias_factors(city);
+
+-- City registry lookups
+CREATE INDEX IF NOT EXISTS idx_cities_active ON cities(active);
 
 -- Position lookups (open positions, run correlation)
 CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);

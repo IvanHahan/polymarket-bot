@@ -105,6 +105,11 @@ class EventType(enum.StrEnum):
     # marked as resolved in the DB but the actual USDC transfer is
     # pending; a follow-up retry job or operator action is required.
     POSITION_REDEEM_FAILED = "position_redeem_failed"
+    # City discovery / settlement gating (T-066..T-071)
+    SETTLEMENT_UNAVAILABLE = "settlement_unavailable"
+    STATION_UNMAPPED = "station_unmapped"
+    STATION_CONFLICT = "station_conflict"
+    CITY_UNKNOWN = "city_unknown"
 
 
 # ---------------------------------------------------------------------------

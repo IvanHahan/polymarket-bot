@@ -1,0 +1,17 @@
+{
+  "title": "Highest temperature in London on July 9?",
+  "slug": "highest-temperature-in-london-on-july-9-2026",
+  "description": "This market will resolve to the temperature range that contains the highest temperature recorded at the London City Airport Station in degrees Celsius on 9 Jul '26.\n\nThe resolution source for this market will be information from Wunderground, specifically the highest temperature recorded for all times on this day for the London City Airport Station, available here: https://www.wunderground.com/history/daily/gb/london/EGLC.",
+  "resolutionSource": "https://www.wunderground.com/history/daily/gb/london/EGLC",
+  "markets": [
+    {
+      "question": "Will the highest temperature in London be 22°C or below on July 9?",
+      "conditionId": "0xabc123",
+      "outcomes": "[\"Yes\", \"No\"]",
+      "outcomePrices": "[\"0.45\", \"0.55\"]",
+      "clobTokenIds": "[\"tok_yes\", \"tok_no\"]",
+      "liquidity": 1200.0,
+      "endDate": "2026-07-09T23:59:59Z"
+    }
+  ]
+}

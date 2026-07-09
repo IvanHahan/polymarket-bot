@@ -818,6 +818,32 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 
 ---
 
+### 8.10 ADR-014: Global Opportunity Discovery with Settlement-Gated City Registry
+
+**Date:** 2026-07-09
+**Status:** Accepted
+
+**Summary:** Inverts the trading pipeline from city-centric to **market-first**: fetch all Gamma weather markets, gate on cities with a known NOAA settlement station in `config/cities.yaml`, score every eligible market, rank globally, and emit only the top-N signals (respecting `max_open_positions` and `position_budget`). Forecasts are cached per `(city, target_date)` within a run. Unknown cities are logged and skipped until the operator adds a registry entry (lazy expansion in T-065). The registry remains the auditable source of settlement truth — fully city-agnostic geocoding without station mapping is rejected.
+
+**Full record:** `docs/adrs/adr-014-global-opportunity-discovery.md`
+
+**Related tasks:** T-062, T-063, T-064, T-065 (superseded by T-071)
+
+---
+
+### 8.11 ADR-015: Gamma-Sourced Settlement Registry and City Discovery
+
+**Date:** 2026-07-09
+**Status:** Accepted
+
+**Summary:** Replaces manual `cities.yaml` as the runtime settlement source with Gamma-driven extraction: parse ICAO from `resolutionSource`, map to NOAA ISD via `station_registry.py`, persist the top-N liquid cities in the `cities` DB table, and recompute bias in `CityDiscoveryJob` (daily @ 03:00 UTC). YAML seeds the DB once on empty bootstrap. Cities without extractable or mappable settlement are skipped with Telegram alerts.
+
+**Full record:** `docs/adrs/adr-015-gamma-settlement-city-discovery.md`
+
+**Related tasks:** T-066, T-067, T-068, T-069, T-070, T-071
+
+---
+
 ## 9. Coding Standards
 
 ### 9.1 Language-Specific Conventions

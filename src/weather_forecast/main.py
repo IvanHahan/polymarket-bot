@@ -16,7 +16,7 @@ import signal
 from typing import TYPE_CHECKING
 
 from weather_forecast.config import get_settings
-from weather_forecast.jobs.scheduler import start_scheduler
+from weather_forecast.jobs.scheduler import GlobalScheduler, start_scheduler
 from weather_forecast.services import ServiceRegistry
 
 if TYPE_CHECKING:
@@ -207,6 +207,25 @@ async def _build_services(
     return services
 
 
+def _maybe_trigger_city_discovery(services: ServiceRegistry) -> None:
+    """Trigger ``city_discovery`` via the scheduler when the DB has no cities.
+
+    Runs after :meth:`ServiceRegistry.start_all` so the job appears in
+    scheduler status like any other manual trigger.
+    """
+    from weather_forecast.db.cities_crud import count_cities
+
+    if count_cities() > 0:
+        return
+
+    logger.info("No cities in database — triggering city_discovery job")
+    scheduler = services.get("scheduler")
+    if not isinstance(scheduler, GlobalScheduler):
+        logger.warning("Scheduler service missing; skipping city discovery bootstrap")
+        return
+    scheduler.run_job_now("city_discovery")
+
+
 async def amain() -> None:
     """Async main: drive the event loop, supervise services.
 
@@ -237,6 +256,7 @@ async def amain() -> None:
 
     try:
         await services.start_all()
+        _maybe_trigger_city_discovery(services)
         logger.info("All services started; awaiting shutdown signal")
         await shutdown_event.wait()
     finally:

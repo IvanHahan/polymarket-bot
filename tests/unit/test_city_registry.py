@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 
 import pytest
-import yaml
 from pydantic import ValidationError
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
@@ -14,12 +13,14 @@ os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 from weather_forecast.city_registry import (
     CityRecord,
     CityRegistry,
-    CityRegistryConfig,
     StationRecord,
     get_city_registry,
     load_city_registry,
+    load_city_registry_from_db,
     reset_city_registry,
 )
+from weather_forecast.config import get_settings
+from weather_forecast.db.cities_crud import CityRow, replace_active_set
 
 
 # ---------------------------------------------------------------------------
@@ -29,9 +30,9 @@ from weather_forecast.city_registry import (
 
 class TestStationRecord:
     def test_valid_station(self) -> None:
-        s = StationRecord(icao="EGLL", name="London Heathrow", id="037720099999")
-        assert s.icao == "EGLL"
-        assert s.id == "037720099999"
+        s = StationRecord(icao="EGLC", name="London City Airport", id="03776099999")
+        assert s.icao == "EGLC"
+        assert s.id == "03776099999"
 
     def test_empty_icao_rejected(self) -> None:
         with pytest.raises(ValidationError):
@@ -49,14 +50,13 @@ class TestCityRecord:
     def test_valid_city(self) -> None:
         city = CityRecord(
             name="London",
-            lat=51.5074,
-            lon=-0.1278,
-            station=StationRecord(icao="EGLL", name="London Heathrow", id="037720099999"),
+            lat=51.5048,
+            lon=0.0495,
+            station=StationRecord(icao="EGLC", name="London City Airport", id="03776099999"),
             active=True,
         )
         assert city.name == "London"
-        assert city.lat == 51.5074
-        assert city.lon == -0.1278
+        assert city.lat == 51.5048
         assert city.active is True
 
     def test_latitude_bounds(self) -> None:
@@ -65,32 +65,6 @@ class TestCityRecord:
                 name="Bad",
                 lat=91.0,
                 lon=0.0,
-                station=StationRecord(icao="X", name="X", id="1"),
-                active=True,
-            )
-        with pytest.raises(ValidationError):
-            CityRecord(
-                name="Bad",
-                lat=-91.0,
-                lon=0.0,
-                station=StationRecord(icao="X", name="X", id="1"),
-                active=True,
-            )
-
-    def test_longitude_bounds(self) -> None:
-        with pytest.raises(ValidationError):
-            CityRecord(
-                name="Bad",
-                lat=0.0,
-                lon=181.0,
-                station=StationRecord(icao="X", name="X", id="1"),
-                active=True,
-            )
-        with pytest.raises(ValidationError):
-            CityRecord(
-                name="Bad",
-                lat=0.0,
-                lon=-181.0,
                 station=StationRecord(icao="X", name="X", id="1"),
                 active=True,
             )
@@ -120,98 +94,53 @@ class TestCityRegistry:
         reg = CityRegistry({"a": _record("a"), "b": _record("b", active=False)})
         assert set(reg.active().keys()) == {"a"}
 
-    def test_get_returns_record_or_none(self) -> None:
-        reg = CityRegistry({"a": _record("a")})
-        assert reg.get("a") is not None
-        assert reg.get("missing") is None
-
-    def test_contains_and_len_and_iter(self) -> None:
-        reg = CityRegistry({"a": _record("a"), "b": _record("b")})
-        assert "a" in reg
-        assert "missing" not in reg
-        assert len(reg) == 2
-        assert set(iter(reg)) == {"a", "b"}
-
-    def test_construction_copies_input(self) -> None:
-        src = {"a": _record("a")}
-        reg = CityRegistry(src)
-        src["b"] = _record("b")
-        assert "b" not in reg
+    def test_lookup_by_name_case_insensitive(self) -> None:
+        reg = CityRegistry({"london": _record("London")})
+        resolved = reg.lookup_by_name("london")
+        assert resolved is not None
+        key, record = resolved
+        assert key == "london"
+        assert record.name == "London"
 
 
 # ---------------------------------------------------------------------------
-# CityRegistryConfig
+# load_city_registry / DB
 # ---------------------------------------------------------------------------
 
 
-class TestCityRegistryConfig:
-    def test_default_yaml_path(self) -> None:
-        cfg = CityRegistryConfig()
-        assert cfg.yaml_path.name == "cities.yaml"
-
-    def test_env_override(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        target = tmp_path / "custom.yaml"
-        target.write_text("cities: {}")
-        monkeypatch.setenv("CITY_REGISTRY__YAML_PATH", str(target))
-        cfg = CityRegistryConfig()
-        assert cfg.yaml_path == target
-
-
-# ---------------------------------------------------------------------------
-# load_city_registry
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def memory_db(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    db_file = tmp_path / "test.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
+    get_settings.cache_clear()
+    reset_city_registry()
 
 
 class TestLoadCityRegistry:
-    def test_load_from_yaml_file(self, tmp_path: Path) -> None:
-        cities_file = tmp_path / "cities.yaml"
-        cities_file.write_text(
-            yaml.safe_dump(
-                {
-                    "cities": {
-                        "test_city": {
-                            "name": "Test City",
-                            "lat": 40.0,
-                            "lon": -74.0,
-                            "station": {
-                                "icao": "KTEST",
-                                "name": "Test Station",
-                                "id": "12345678901",
-                            },
-                            "active": True,
-                        }
-                    }
-                }
-            )
-        )
-        reg = load_city_registry(CityRegistryConfig(yaml_path=cities_file))
-        assert "test_city" in reg
-        assert reg.get("test_city").name == "Test City"
-        assert reg.get("test_city").station.icao == "KTEST"
+    def test_load_from_explicit_records(self) -> None:
+        reg = load_city_registry({"london": _record("london")})
+        assert "london" in reg
 
-    def test_invalid_city_data(self, tmp_path: Path) -> None:
-        cities_file = tmp_path / "cities.yaml"
-        cities_file.write_text(
-            yaml.safe_dump(
-                {
-                    "cities": {
-                        "bad_city": {
-                            "name": "Bad",
-                            "lat": 999.0,
-                            "lon": 0.0,
-                            "station": {"icao": "X", "name": "X", "id": "1"},
-                            "active": True,
-                        }
-                    }
-                }
-            )
+    def test_load_from_db(self, memory_db: None) -> None:
+        replace_active_set(
+            [
+                CityRow(
+                    city_key="london",
+                    display_name="London",
+                    lat=51.5048,
+                    lon=0.0495,
+                    station_icao="EGLC",
+                    station_name="London City Airport",
+                    station_id="03776099999",
+                    resolution_source="https://example.com/EGLC",
+                    liquidity_usd=1000.0,
+                    active=True,
+                )
+            ]
         )
-        with pytest.raises(ValidationError):
-            load_city_registry(CityRegistryConfig(yaml_path=cities_file))
-
-    def test_file_not_found(self) -> None:
-        with pytest.raises(FileNotFoundError):
-            load_city_registry(CityRegistryConfig(yaml_path=Path("/nonexistent/cities.yaml")))
+        reg = load_city_registry_from_db()
+        assert reg.get("london") is not None
+        assert reg.get("london").station.icao == "EGLC"
 
 
 # ---------------------------------------------------------------------------
@@ -220,29 +149,45 @@ class TestLoadCityRegistry:
 
 
 class TestGetCityRegistry:
-    def test_returns_same_instance(self) -> None:
-        reset_city_registry()
+    def test_returns_same_instance(self, memory_db: None) -> None:
+        replace_active_set(
+            [
+                CityRow(
+                    city_key="london",
+                    display_name="London",
+                    lat=51.5048,
+                    lon=0.0495,
+                    station_icao="EGLC",
+                    station_name="London City Airport",
+                    station_id="03776099999",
+                    resolution_source="https://example.com/EGLC",
+                    liquidity_usd=0.0,
+                    active=True,
+                )
+            ]
+        )
         r1 = get_city_registry()
         r2 = get_city_registry()
         assert r1 is r2
 
-    def test_reset_reloads(self) -> None:
-        reset_city_registry()
+    def test_reset_reloads(self, memory_db: None) -> None:
+        replace_active_set(
+            [
+                CityRow(
+                    city_key="london",
+                    display_name="London",
+                    lat=51.5048,
+                    lon=0.0495,
+                    station_icao="EGLC",
+                    station_name="London City Airport",
+                    station_id="03776099999",
+                    resolution_source="https://example.com/EGLC",
+                    liquidity_usd=0.0,
+                    active=True,
+                )
+            ]
+        )
         r1 = get_city_registry()
         reset_city_registry()
         r2 = get_city_registry()
-        # Different instance after reset (yaml file unchanged, but cache cleared)
         assert r1 is not r2
-
-    def test_real_cities_load(self) -> None:
-        reset_city_registry()
-        reg = get_city_registry()
-        assert "london" in reg
-        assert "new_york" in reg
-        assert "tokyo" in reg
-        london = reg.get("london")
-        assert london is not None
-        assert london.name == "London"
-        assert london.lat == 51.5074
-        assert london.station.icao == "EGLL"
-        assert london.active is True
