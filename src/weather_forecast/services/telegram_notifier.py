@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
-from weather_forecast.db.async_connection import get_async_connection
+from weather_forecast.db.async_connection import db_connection
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.events import EventType, Listener, get_bus
 from weather_forecast.operator_bot.formatting import escape_md2
@@ -30,6 +30,7 @@ from weather_forecast.services.service import Service
 if TYPE_CHECKING:
     from weather_forecast.models.position import Position
     from weather_forecast.operator_bot.bot import OperatorBot
+    from weather_forecast.services.postgres_service import PostgresService
 
 from loguru import logger
 
@@ -45,14 +46,20 @@ class TelegramNotifier(Service):
         bot: The :class:`OperatorBot` instance (lazily started, but
             ``send_message`` handles the not-yet-started case by
             returning ``None``).
+        postgres: The shared :class:`~weather_forecast.services.postgres_service.PostgresService`,
+            passed to :func:`~weather_forecast.db.async_connection.db_connection`
+            by every DB call below. ``None`` in unit tests and for
+            the sqlite dev/test path — those fall back to the
+            un-pooled connect-per-call path.
     """
 
-    def __init__(self, bot: OperatorBot) -> None:
+    def __init__(self, bot: OperatorBot, *, postgres: PostgresService | None = None) -> None:
         super().__init__("telegram_notifier", "Telegram Notifier")
         self._bot = bot
         self._bus = get_bus()
         self._listeners: list[Listener] = []
         self._gate = asyncio.Event()
+        self._postgres = postgres
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -113,19 +120,17 @@ class TelegramNotifier(Service):
             logger.warning("TelegramNotifier: invalid opened payload {!r}", payload)
             return
 
-        conn = await get_async_connection()
         try:
-            crud = PositionCrud(conn)
-            position = await crud.get_by_id(position_id)
-            if position is None:
-                logger.warning("TelegramNotifier: position {} not found", position_id)
-                return
-            text = _format_opened(position)
-            await self._bot.send_message(text)
+            async with db_connection(self._postgres) as conn:
+                crud = PositionCrud(conn)
+                position = await crud.get_by_id(position_id)
+                if position is None:
+                    logger.warning("TelegramNotifier: position {} not found", position_id)
+                    return
+                text = _format_opened(position)
+                await self._bot.send_message(text)
         except Exception:  # noqa: BLE001
             logger.exception("TelegramNotifier: failed to notify open #{}", position_id)
-        finally:
-            await conn.close()
 
     async def _on_closed(self, payload: Any) -> None:
         """Query the position and send a close notification."""
@@ -134,19 +139,17 @@ class TelegramNotifier(Service):
             logger.warning("TelegramNotifier: invalid closed payload {!r}", payload)
             return
 
-        conn = await get_async_connection()
         try:
-            crud = PositionCrud(conn)
-            position = await crud.get_by_id(position_id)
-            if position is None:
-                logger.warning("TelegramNotifier: position {} not found", position_id)
-                return
-            text = _format_closed(position)
-            await self._bot.send_message(text)
+            async with db_connection(self._postgres) as conn:
+                crud = PositionCrud(conn)
+                position = await crud.get_by_id(position_id)
+                if position is None:
+                    logger.warning("TelegramNotifier: position {} not found", position_id)
+                    return
+                text = _format_closed(position)
+                await self._bot.send_message(text)
         except Exception:  # noqa: BLE001
             logger.exception("TelegramNotifier: failed to notify close #{}", position_id)
-        finally:
-            await conn.close()
 
     # ------------------------------------------------------------------
     # T-061 resolution event handlers

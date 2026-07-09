@@ -21,18 +21,32 @@ Both backends run their own schema bootstrap on first connect, so the
 returned object is ready to query. The caller is responsible for
 ``await conn.close()`` (or use ``async with`` where supported).
 
+Callers that want a **pooled** Postgres connection (no per-call
+bootstrap, no per-call connect) should use :func:`db_connection`
+instead, passing in the process's
+:class:`weather_forecast.services.postgres_service.PostgresService`
+(constructor-injected, same as the shared Redis client is — see
+``main._build_services``). When that argument is ``None`` (sqlite
+dev/test, or a one-shot script with no running service),
+:func:`db_connection` falls back to :func:`get_async_connection`'s
+plain connect-then-close cycle.
+
 This module is the async counterpart to :mod:`weather_forecast.db.connection`;
 the sync pipeline path is unchanged.
 """
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Union
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     import psycopg
 
     from weather_forecast.db.sqlite_async_backend import AsyncSqliteConnection
+    from weather_forecast.services.postgres_service import PostgresService
 
 # Public union of supported async connection types.
 AsyncConnection = Union["AsyncSqliteConnection", "psycopg.AsyncConnection"]
@@ -103,4 +117,41 @@ async def _connect_by_url(url: str) -> AsyncConnection:
     raise ValueError(f"Unsupported DATABASE_URL scheme: {url!r}")
 
 
-__all__ = ["AsyncConnection", "get_async_connection"]
+@asynccontextmanager
+async def db_connection(
+    postgres: PostgresService | None, database: str | None = None
+) -> AsyncIterator[AsyncConnection]:
+    """Async context manager yielding a ready-to-use connection. Pool-aware.
+
+    Args:
+        postgres: The process's :class:`~weather_forecast.services.postgres_service.PostgresService`,
+            constructor-injected into the caller (``None`` in unit
+            tests and one-shot scripts that never built one — the
+            same convention as the ``redis``/``pnl_cache`` args on
+            e.g. :class:`~weather_forecast.services.trading_service.TradingService`).
+            When given and running, this borrows a connection from its
+            pool and returns it on exit — no new connection is opened
+            and no schema bootstrap runs (the pool already bootstrapped
+            once, in ``PostgresService.start()``).
+        database: Forwarded to :func:`get_async_connection` on the
+            fallback path (``postgres`` is ``None``, or is configured
+            for a non-Postgres URL — sqlite has no pool concept).
+
+    Example:
+        >>> async with db_connection(self._postgres) as conn:
+        ...     crud = PositionCrud(conn)
+        ...     positions = await crud.get_open_positions()
+    """
+    if postgres is not None:
+        async with postgres.connection() as pooled_conn:
+            yield pooled_conn
+        return
+
+    conn = await get_async_connection(database)
+    try:
+        yield conn
+    finally:
+        await conn.close()
+
+
+__all__ = ["AsyncConnection", "db_connection", "get_async_connection"]

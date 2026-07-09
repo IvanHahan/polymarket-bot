@@ -50,7 +50,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import websockets
 from loguru import logger
@@ -65,6 +65,9 @@ from weather_forecast.events import EventType, get_bus
 from weather_forecast.models.position import CloseReason, Position, PositionLeg
 from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.service import Service, ServiceStatus
+
+if TYPE_CHECKING:
+    from weather_forecast.services.postgres_service import PostgresService
 
 # ---------------------------------------------------------------------------
 # Config
@@ -308,6 +311,7 @@ class PositionMonitorService(Service):
         config: PriceMonitorConfig,
         *,
         pnl_cache: PnlCache | None = None,
+        postgres: PostgresService | None = None,
     ) -> None:
         super().__init__("price_monitor", "WebSocket Price Monitor")
         self._config = config
@@ -323,6 +327,11 @@ class PositionMonitorService(Service):
         # DB column for ``current_price`` is no longer touched
         # here, the trading service writes ``exit_price`` on close).
         self._pnl_cache = pnl_cache
+        # The shared PostgresService, passed to db_connection() by
+        # _load_and_rebuild. None in unit tests and for the sqlite
+        # dev/test path — falls back to the un-pooled connect-per-call
+        # path.
+        self._postgres = postgres
 
     # ------------------------------------------------------------------
     # Lifecycle (overrides the base class — see ADR-008)
@@ -392,12 +401,9 @@ class PositionMonitorService(Service):
         On DB error the existing watch list is kept unchanged.
         """
         try:
-            conn = await async_connection.get_async_connection()
-            try:
+            async with async_connection.db_connection(self._postgres) as conn:
                 crud = PositionCrud(conn)
                 positions = await crud.get_open_positions()
-            finally:
-                await conn.close()
         except Exception:
             logger.exception(
                 "PositionMonitor: failed to load positions; keeping current watch list"

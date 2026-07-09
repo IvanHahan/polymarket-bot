@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from weather_forecast.db.position_lock import PositionLock
     from weather_forecast.fetcher.gamma import GammaClient
     from weather_forecast.models.position import Position, PositionLeg
+    from weather_forecast.services.postgres_service import PostgresService
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +158,11 @@ class PositionResolverService(Service):
             ``None`` in unit tests (no lock is taken; the
             in-process asyncio bus already serialises test
             flows).
+        postgres: The shared :class:`~weather_forecast.services.postgres_service.PostgresService`
+            instance used to acquire pooled Postgres connections.
+            ``None`` on the sqlite path and in unit tests, in which
+            case :func:`~weather_forecast.db.async_connection.db_connection`
+            falls back to its un-pooled connect-per-call path.
     """
 
     def __init__(
@@ -166,6 +172,7 @@ class PositionResolverService(Service):
         redeemer: Redeemer | None = None,
         *,
         redis: Redis | None = None,
+        postgres: PostgresService | None = None,
     ) -> None:
         super().__init__("position_resolver", "Position Resolver")
         self._config = config
@@ -173,6 +180,7 @@ class PositionResolverService(Service):
         self._redeemer = redeemer
         self._bus = get_bus()
         self._redis = redis
+        self._postgres = postgres
         self._positions_by_condition: dict[str, list[Position]] = {}
         self._poll_task: asyncio.Task[None] | None = None
         self._last_poll_at: datetime | None = None
@@ -326,12 +334,9 @@ class PositionResolverService(Service):
         On DB error the existing watch list is kept unchanged.
         """
         try:
-            conn = await async_connection.get_async_connection()
-            try:
+            async with async_connection.db_connection(self._postgres) as conn:
                 crud = PositionCrud(conn)
                 positions = await crud.get_open_positions()
-            finally:
-                await conn.close()
         except Exception:
             logger.exception(
                 "PositionResolver: failed to load positions; keeping current watch list"
@@ -719,13 +724,10 @@ class PositionResolverService(Service):
                 whether the on-chain transfer was real or
                 simulated.
         """
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             await crud.mark_resolved_leg(leg_id, outcome, payout_usdc, simulated=simulated)
             await conn.commit()
-        finally:
-            await conn.close()
 
     async def _redeem_leg(self, leg: PositionLeg) -> None:
         """Redeem a winning leg's tokens on-chain, with retry + fallback.
@@ -824,22 +826,16 @@ class PositionResolverService(Service):
         reason: CloseReason | None = None,
     ) -> None:
         """Call :meth:`PositionCrud.maybe_close` on a fresh connection."""
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             await crud.maybe_close(position_id, reason=reason)
             await conn.commit()
-        finally:
-            await conn.close()
 
     async def _reload_position(self, position_id: int) -> Position | None:
         """Reload a position from the DB (for the post-resolution event payload)."""
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             return await crud.get_by_id(position_id)
-        finally:
-            await conn.close()
 
     async def _update_leg_simulated(self, leg_id: int, simulated: bool) -> None:
         """Update only the ``simulated`` column for an already-closed leg.
@@ -849,13 +845,10 @@ class PositionResolverService(Service):
         redeem so the leg's ``simulated`` flag reflects whether the
         on-chain transfer was real (0) or simulated (1).
         """
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             await crud.update_leg_simulated(leg_id, simulated)
             await conn.commit()
-        finally:
-            await conn.close()
 
 
 __all__ = ["PositionResolverService", "ResolverConfig"]

@@ -14,7 +14,7 @@ Wires together:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiogram import BaseMiddleware, Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -46,6 +46,9 @@ from weather_forecast.services.registry import ServiceRegistry
 from weather_forecast.trader.clob import (
     ClobClientWrapper,  # noqa: TC001  (used at runtime in OperatorBot.__init__)
 )
+
+if TYPE_CHECKING:
+    from weather_forecast.services.postgres_service import PostgresService
 
 
 class ErrorMiddleware(BaseMiddleware):
@@ -171,6 +174,7 @@ class OperatorBot:
         *,
         pnl_cache: PnlCache | None = None,
         enricher: PositionEnricher | None = None,
+        postgres: PostgresService | None = None,
     ) -> None:
         self._config = config
         self._clob = clob
@@ -180,6 +184,7 @@ class OperatorBot:
             clob=clob,
             pnl_cache=pnl_cache,
             enricher=enricher,
+            postgres=postgres,
         )
         self._bot: Bot | None = None
         self._dispatcher: Dispatcher | None = None

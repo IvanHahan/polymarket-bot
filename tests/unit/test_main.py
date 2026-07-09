@@ -42,6 +42,7 @@ def _settings(
         ),
         position_resolver=ResolverConfig(),
         redis_url="redis://localhost:6379/0",
+        database_url="sqlite:///:memory:",
     )
 
 
@@ -172,6 +173,55 @@ class TestBuildServices:
             asyncio.run(_build_services(_settings()))
         args, _ = mock_watcher_cls.call_args
         assert args[0] is mock_mon
+
+    def test_sqlite_database_url_skips_postgres_service(self) -> None:
+        """No ``PostgresService`` is registered on the sqlite dev/test path."""
+        with (
+            patch("weather_forecast.main.start_scheduler"),
+            patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
+            patch("weather_forecast.services.position_monitor.PositionMonitorService"),
+            patch("weather_forecast.services.position_watcher.PositionWatcher"),
+            patch("weather_forecast.services.telegrambot.OperatorBotService"),
+            patch("weather_forecast.services.trading_service.TradingService"),
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+        ):
+            mock_build_redis.return_value = MagicMock()
+            registry = asyncio.run(_build_services(_settings()))
+        assert "postgres" not in registry
+
+    def test_postgres_database_url_registers_and_injects_postgres_service(self) -> None:
+        """A ``postgresql://`` URL registers ``PostgresService`` and injects it
+        into every DB-touching service's constructor."""
+        with (
+            patch("weather_forecast.main.start_scheduler"),
+            patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
+            patch(
+                "weather_forecast.services.position_monitor.PositionMonitorService"
+            ) as mock_mon_cls,
+            patch(
+                "weather_forecast.services.position_resolver.PositionResolverService"
+            ) as mock_resolver_cls,
+            patch("weather_forecast.services.position_watcher.PositionWatcher"),
+            patch("weather_forecast.services.telegrambot.OperatorBotService"),
+            patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
+            patch("weather_forecast.trader.clob.ClobClientWrapper"),
+        ):
+            mock_build_redis.return_value = MagicMock()
+            mock_mon_cls.return_value.service_id = "price_monitor"
+            mock_resolver_cls.return_value.service_id = "position_resolver"
+            mock_trade_cls.return_value.service_id = "trading"
+            settings = _settings()
+            settings.database_url = "postgresql://user:pass@localhost/db"
+            registry = asyncio.run(_build_services(settings))
+
+        assert "postgres" in registry
+        postgres_instance = registry.get("postgres")
+        _, trade_kwargs = mock_trade_cls.call_args
+        assert trade_kwargs["postgres"] is postgres_instance
+        _, mon_kwargs = mock_mon_cls.call_args
+        assert mon_kwargs["postgres"] is postgres_instance
+        _, resolver_kwargs = mock_resolver_cls.call_args
+        assert resolver_kwargs["postgres"] is postgres_instance
 
 
 # ----------------------------------------------------------------------

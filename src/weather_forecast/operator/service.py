@@ -36,6 +36,7 @@ from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.position_enricher import PositionEnricher
 
 if TYPE_CHECKING:
+    from weather_forecast.services.postgres_service import PostgresService
     from weather_forecast.trader.clob import ClobClientWrapper
 
 from loguru import logger
@@ -63,6 +64,7 @@ class OperatorService:
         clob: ClobClientWrapper,
         pnl_cache: PnlCache | None = None,
         enricher: PositionEnricher | None = None,
+        postgres: PostgresService | None = None,
     ) -> None:
         """Initialise the service.
 
@@ -82,11 +84,17 @@ class OperatorService:
                 provided, every read goes through the enricher
                 so the operator UI sees live P&L. ``None`` in
                 unit tests that don't care about the live view.
+            postgres: The shared :class:`~weather_forecast.services.postgres_service.PostgresService`,
+                passed to :func:`~weather_forecast.db.async_connection.db_connection`
+                by every DB call below. ``None`` in unit tests and for
+                the sqlite dev/test path — those fall back to the
+                un-pooled connect-per-call path.
         """
         self._price_target_delta = price_target_delta
         self._clob = clob
         self._pnl_cache = pnl_cache
         self._enricher = enricher
+        self._postgres = postgres
 
     @property
     def price_target_delta(self) -> float:
@@ -119,12 +127,9 @@ class OperatorService:
             List of :class:`Position`, ordered most-recently-opened
             first.
         """
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             positions = await crud.get_open_positions()
-        finally:
-            await conn.close()
         if self._enricher is not None:
             return await self._enricher.enrich_many(positions)
         return positions
@@ -135,12 +140,9 @@ class OperatorService:
         Enriched with the live midpoint from Redis when a
         :class:`PositionEnricher` was injected.
         """
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             position = await crud.get_by_id(position_id)
-        finally:
-            await conn.close()
         if position is None:
             return None
         if self._enricher is not None:
@@ -198,13 +200,10 @@ class OperatorService:
         The headline ``pnl`` is the sum of all the P&L components
         above — already net of fees, no separate subtraction needed.
         """
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             open_positions = await crud.get_open_positions()
             closed_positions = await crud.get_closed_positions()
-        finally:
-            await conn.close()
         if self._enricher is not None:
             open_positions = await self._enricher.enrich_many(open_positions)
 
@@ -354,13 +353,10 @@ class OperatorService:
         # If all legs closed successfully, mark the position aggregate
         # closed too. maybe_close_position handles the all-closed check.
         if any_success:
-            conn = await async_connection.get_async_connection()
-            try:
+            async with async_connection.db_connection(self._postgres) as conn:
                 crud = PositionCrud(conn)
                 await crud.maybe_close(position_id, reason=reason)
                 await conn.commit()
-            finally:
-                await conn.close()
 
             # Reload the position so we can report realized P&L.
             closed_position = await self.get_position(position_id)
@@ -450,13 +446,10 @@ class OperatorService:
             )
 
         close_fee = self._close_fee_for_leg(leg, exit_price)
-        conn = await async_connection.get_async_connection()
-        try:
+        async with async_connection.db_connection(self._postgres) as conn:
             crud = PositionCrud(conn)
             await crud.close_leg(leg.id, exit_price, additional_fees=close_fee)
             await conn.commit()
-        finally:
-            await conn.close()
         # Drop the cached midpoint so the next refresh doesn't
         # show stale data. The DB's ``exit_price`` is now the
         # source of truth for this leg.

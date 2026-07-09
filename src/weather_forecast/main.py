@@ -37,6 +37,18 @@ async def _build_services(
       Registered **first** so it starts first and — since ``stop_all``
       runs in reverse registration order — closes **last**, after
       every service that depends on it has finished shutting down.
+    - The ``PostgresService`` (Postgres deployments only, i.e.
+      ``settings.database_url`` starts with ``postgresql://`` /
+      ``postgres://``) — owns the one shared, pre-bootstrapped
+      Postgres connection pool. Constructor-injected (``postgres=``)
+      into every DB-touching service below (trading service, position
+      monitor/resolver, operator service, Telegram notifier) — same
+      convention as ``redis=`` — which each pass it to
+      ``weather_forecast.db.async_connection.db_connection`` to borrow
+      a pooled connection. Registered **second**, right after
+      ``RedisService``, for the same start-first/stop-last reasoning.
+      Skipped entirely (``postgres=None`` everywhere) for the sqlite
+      dev/test path.
     - The ``EventBusService`` — installs the Redis-backed event bus as
       the process singleton. Registered **second** (right after
       ``RedisService``, before every service below that subscribes to
@@ -86,6 +98,7 @@ async def _build_services(
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.position_resolver import PositionResolverService
     from weather_forecast.services.position_watcher import PositionWatcher
+    from weather_forecast.services.postgres_service import PostgresService
     from weather_forecast.services.redeemer import MockRedeemer, Redeemer, Web3Redeemer
     from weather_forecast.services.redis_service import RedisService
     from weather_forecast.services.telegram_notifier import TelegramNotifier
@@ -102,6 +115,22 @@ async def _build_services(
     redis_service = RedisService(settings.redis_url)
     services.register(redis_service)
     redis = redis_service.client
+
+    # Same constructor-injection convention as ``redis`` above: built
+    # once here, handed to every DB-touching service's constructor
+    # below (TradingService, PositionMonitorService,
+    # PositionResolverService, OperatorBot -> OperatorService,
+    # TelegramNotifier). ``None`` for the sqlite dev/test path — those
+    # services fall back to the un-pooled connect-per-call path (see
+    # ``db.async_connection.db_connection``). Unlike ``redis_service``,
+    # the pool itself is not usable until ``start_all()`` has run this
+    # service's ``start()`` (opening the pool needs the event loop);
+    # that's fine because every consumer only borrows a connection from
+    # ``postgres`` inside an async handler, never at construction time.
+    postgres: PostgresService | None = None
+    if settings.database_url.startswith(("postgresql://", "postgres://")):
+        postgres = PostgresService(settings.database_url)
+        services.register(postgres)
 
     # Same story for the event bus: EventBusService installs it as the
     # process singleton in __init__, so get_bus() already returns it
@@ -123,6 +152,7 @@ async def _build_services(
             clob,
             redis=redis,
             pnl_cache=pnl_cache,
+            postgres=postgres,
         )
     )
     # Pre-create OperatorBot so it can be shared with TelegramNotifier
@@ -132,10 +162,13 @@ async def _build_services(
         services,
         pnl_cache=pnl_cache,
         enricher=position_enricher,
+        postgres=postgres,
     )
     services.register(OperatorBotService(settings.operator_bot, clob, services, bot=operator_bot))
-    services.register(TelegramNotifier(operator_bot))
-    monitor = PositionMonitorService(settings.position_monitor, pnl_cache=pnl_cache)
+    services.register(TelegramNotifier(operator_bot, postgres=postgres))
+    monitor = PositionMonitorService(
+        settings.position_monitor, pnl_cache=pnl_cache, postgres=postgres
+    )
     services.register(monitor)
     # Single GammaClient shared with the resolver (T-061) and any
     # other consumer (the trading pipeline uses the same
@@ -166,7 +199,9 @@ async def _build_services(
             "are NOT executed until the operator sets POLYMARKET_PRIVATE_KEY."
         )
         redeemer = MockRedeemer(simulated=False)
-    resolver = PositionResolverService(settings.position_resolver, gamma, redeemer, redis=redis)
+    resolver = PositionResolverService(
+        settings.position_resolver, gamma, redeemer, redis=redis, postgres=postgres
+    )
     services.register(resolver)
     services.register(PositionWatcher(monitor, resolver))
     return services

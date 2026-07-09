@@ -19,13 +19,20 @@ class TestComputeKellyFraction:
     """Tests for compute_kelly_fraction."""
 
     def test_plan_example(self, monkeypatch):
-        """PLAN.md §4.2 example: market 0.18, model 0.32 → 4.2% bankroll."""
+        """PLAN.md §4.2 example: market 0.18, model 0.32, quarter-Kelly → 4.2% bankroll.
+
+        Passes ``fraction=0.25`` explicitly rather than relying on
+        ``Settings.trading.kelly_fraction`` — the live config default is
+        currently ``1.0`` (full Kelly; see ``config/default.yaml``), which
+        is an operator risk choice orthogonal to this test's purpose: pinning
+        the *formula* against the PLAN.md worked example.
+        """
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
         # Market price $0.18, model says 32% probability
         # odds = (1 - 0.18) / 0.18 = 4.555...
         # kelly = (4.555 * 0.32 - 0.68) / 4.555 = 0.1705...
         # f_kelly = 0.1705 * 0.25 = 0.0426 → ~4.2%
-        result = compute_kelly_fraction(forecast_prob=0.32, market_price=0.18)
+        result = compute_kelly_fraction(forecast_prob=0.32, market_price=0.18, fraction=0.25)
 
         assert result == pytest.approx(0.0426, abs=0.001)
 

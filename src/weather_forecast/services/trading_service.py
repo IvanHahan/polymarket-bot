@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.db import position_lock
-from weather_forecast.db.async_connection import get_async_connection
+from weather_forecast.db.async_connection import db_connection
 from weather_forecast.db.position_crud import LegCreate, PositionCrud
 from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
 from weather_forecast.events import EventType, Listener, get_bus
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
 
     from weather_forecast.db.async_connection import AsyncConnection
     from weather_forecast.db.position_lock import PositionLock
+    from weather_forecast.services.postgres_service import PostgresService
     from weather_forecast.trader.clob import ClobClientWrapper
 
 from loguru import logger
@@ -231,6 +232,11 @@ class TradingService(Service):
             cached midpoint prices when a leg is closed
             (so the operator's next refresh doesn't show
             stale data). ``None`` in unit tests.
+        postgres: The shared :class:`~weather_forecast.services.postgres_service.PostgresService`,
+            passed to :func:`~weather_forecast.db.async_connection.db_connection`
+            by every DB call below. ``None`` in unit tests and for
+            the sqlite dev/test path — those fall back to the
+            un-pooled connect-per-call path.
     """
 
     def __init__(
@@ -240,6 +246,7 @@ class TradingService(Service):
         *,
         redis: Redis | None = None,
         pnl_cache: PnlCache | None = None,
+        postgres: PostgresService | None = None,
     ) -> None:
         super().__init__("trading", "Trading Service")
         self._config = config
@@ -255,6 +262,7 @@ class TradingService(Service):
         self._open_lock = asyncio.Lock()
         self._redis = redis
         self._pnl_cache = pnl_cache
+        self._postgres = postgres
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -347,9 +355,8 @@ class TradingService(Service):
             logger.info("TradingService: skip open run={} (all ratios <= 0)", req.run_id[:8])
             return
 
-        conn = await get_async_connection()
-        crud = PositionCrud(conn)
-        try:
+        async with db_connection(self._postgres) as conn:
+            crud = PositionCrud(conn)
             # ---- Max open positions check ----
             open_count = await crud.count_open()
             if open_count >= self._config.max_open_positions:
@@ -470,8 +477,6 @@ class TradingService(Service):
             # money-moving state, not worth the small window emit()
             # trades away for zero call-site churn elsewhere.
             await self._bus.publish(EventType.POSITION_OPENED, {"position_id": position.id})
-        finally:
-            await conn.close()
 
     # ------------------------------------------------------------------
     # Close path (auto take-profit / stop-loss + manual)
@@ -504,10 +509,9 @@ class TradingService(Service):
         SELL and recording it is a pre-existing gap, not introduced
         by this change.
         """
-        conn = await get_async_connection()
-        crud = PositionCrud(conn)
         lock: PositionLock | None = None
-        try:
+        async with db_connection(self._postgres) as conn:
+            crud = PositionCrud(conn)
             position = await crud.get_by_id(req.position_id)
             if position is None:
                 logger.warning(
@@ -573,8 +577,6 @@ class TradingService(Service):
             finally:
                 if lock is not None:
                     await lock.release()
-        finally:
-            await conn.close()
 
     # ------------------------------------------------------------------
     # Shared helpers

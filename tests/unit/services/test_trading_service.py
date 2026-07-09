@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -38,19 +39,35 @@ from weather_forecast.services.trading_service import (
 
 @pytest.fixture(autouse=True)
 def _patch_db(db_path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Route all ``get_connection()`` and ``get_async_connection()``
+    """Route all ``get_connection()`` and ``db_connection()``
     calls to the temp file so the TradingService handlers (which now
     use the async queries layer) see the same database as the test
     seeding helpers.
+
+    ``TradingService`` calls ``db_connection(self._postgres)`` — the
+    ``postgres`` arg is ``None`` in every test here (no
+    ``PostgresService`` is constructed), so this fake mirrors
+    :func:`weather_forecast.db.async_connection.db_connection`'s own
+    fallback branch, just pinned to the temp-file sqlite path instead
+    of ``Settings.database_url``.
     """
     monkeypatch.setattr(
         queries,
         "get_connection",
         lambda: connection.get_connection(db_path),
     )
+
+    @asynccontextmanager
+    async def _fake_db_connection(postgres: Any = None, database: str | None = None) -> Any:
+        conn = await _real_get_async_connection(db_path)
+        try:
+            yield conn
+        finally:
+            await conn.close()
+
     monkeypatch.setattr(
-        "weather_forecast.services.trading_service.get_async_connection",
-        lambda: _real_get_async_connection(db_path),
+        "weather_forecast.services.trading_service.db_connection",
+        _fake_db_connection,
     )
 
 
@@ -440,9 +457,7 @@ class TestCloseDiagnosticsLogging:
             )
 
         drift_calls = [
-            c
-            for c in mock_logger.info.call_args_list
-            if "close: signal_price" in c.args[0]
+            c for c in mock_logger.info.call_args_list if "close: signal_price" in c.args[0]
         ]
         assert len(drift_calls) == 1
         _, leg_id, reason_str, signal_price, exit_price, drift, entry_price = drift_calls[0].args
@@ -467,9 +482,7 @@ class TestCloseDiagnosticsLogging:
         with patch("weather_forecast.services.trading_service.logger") as mock_logger:
             await service._handle_close(CloseRequest(position_id=971, reason="manual"))
 
-        drift_calls = [
-            c for c in mock_logger.info.call_args_list if "price drift" in c.args[0]
-        ]
+        drift_calls = [c for c in mock_logger.info.call_args_list if "price drift" in c.args[0]]
         assert not drift_calls
 
     async def test_warns_when_take_profit_close_is_a_net_loss(
