@@ -59,12 +59,15 @@ class ConfirmCallback(CallbackData, prefix="confirm"):
     """Callback data for the destructive-action confirmation.
 
     Variants:
-        ``confirm:yes:<action>`` — proceed with the action
-        ``confirm:no`` — cancel
+        ``confirm:<action>:<yes>:<id>`` — proceed with the action
+        ``confirm:noop:0`` — cancel
+
+    When ``action == "close"``, ``id`` is the position row id.
     """
 
-    action: str  # "close_all" | "close_profitable" | "noop"
+    action: str  # "close" | "close_all" | "close_profitable" | "noop"
     yes: bool = True
+    id: int = 0  # only set when action == "close"
 
 
 class StatisticsCallback(CallbackData, prefix="stats"):

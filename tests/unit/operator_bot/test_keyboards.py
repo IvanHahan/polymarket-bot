@@ -304,6 +304,14 @@ class TestConfirmKeyboard:
         assert cb.action == "close_profitable"
         assert cb.yes is True
 
+    def test_yes_button_carries_position_id_for_single_close(self) -> None:
+        kb = confirm_keyboard("close", position_id=42)
+        yes_button = kb.inline_keyboard[0][0]
+        cb = ConfirmCallback.unpack(yes_button.callback_data)
+        assert cb.action == "close"
+        assert cb.id == 42
+        assert cb.yes is True
+
     def test_cancel_button_is_noop(self) -> None:
         kb = confirm_keyboard("close_all")
         cancel_button = kb.inline_keyboard[0][1]

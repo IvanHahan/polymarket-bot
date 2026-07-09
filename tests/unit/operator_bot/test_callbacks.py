@@ -69,13 +69,18 @@ class TestConfirmCallback:
     def test_yes_for_close_all(self) -> None:
         cb = ConfirmCallback(action="close_all", yes=True)
         packed = cb.pack()
-        # Format: ``confirm:close_all:1`` (yes is bool; pack uses '1'/'0' in aiogram 3)
-        assert packed == "confirm:close_all:1"
+        # Format: ``confirm:close_all:1:0`` (yes is bool; id defaults to 0)
+        assert packed == "confirm:close_all:1:0"
+
+    def test_yes_for_close_single(self) -> None:
+        cb = ConfirmCallback(action="close", yes=True, id=42)
+        packed = cb.pack()
+        assert packed == "confirm:close:1:42"
 
     def test_no_cancels(self) -> None:
         cb = ConfirmCallback(action="noop", yes=False)
         packed = cb.pack()
-        assert packed == "confirm:noop:0"
+        assert packed == "confirm:noop:0:0"
 
     def test_unpack_round_trip(self) -> None:
         original = ConfirmCallback(action="close_profitable", yes=True)
@@ -84,8 +89,8 @@ class TestConfirmCallback:
         assert unpacked.yes is True
 
     def test_packed_size_under_telegram_limit(self) -> None:
-        for action in ("close_all", "close_profitable", "noop"):
-            packed = ConfirmCallback(action=action, yes=True).pack()
+        for action in ("close", "close_all", "close_profitable", "noop"):
+            packed = ConfirmCallback(action=action, yes=True, id=99999).pack()
             assert len(packed.encode("utf-8")) <= 64, f"{packed!r} is {len(packed)} bytes (> 64)"
 
 
