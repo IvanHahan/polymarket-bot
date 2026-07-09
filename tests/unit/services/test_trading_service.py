@@ -205,6 +205,14 @@ class TestCloseRequest:
     def test_valid(self) -> None:
         req = CloseRequest(position_id=1)
         assert req.position_id == 1
+        assert req.signal_price is None
+
+    def test_signal_price_accepted(self) -> None:
+        """``signal_price`` is diagnostic-only (see
+        ``_log_close_diagnostics``) and defaults to ``None`` for
+        manual closes, which don't have a triggering tick price."""
+        req = CloseRequest(position_id=1, signal_price=0.42)
+        assert req.signal_price == 0.42
 
 
 # ===========================================================================
@@ -394,6 +402,121 @@ class TestPositionClosedEmission:
         req = CloseRequest(position_id=903)
         await service._handle_close(req)
         self._handler.assert_not_called()
+
+
+# ===========================================================================
+# Close diagnostics: signal-vs-execution price drift (regression coverage
+# for the Telegram "take profit" close with a negative P&L confusion)
+# ===========================================================================
+
+
+class TestCloseDiagnosticsLogging:
+    """``_handle_close`` logs the gap between the price that triggered
+    an auto-close and the price it actually executes at.
+
+    The price monitor's take-profit/stop-loss check and the trading
+    service's close path necessarily run on two different price
+    snapshots (a market order fills at whatever the book looks like
+    *now*, not at signal time). Without this logging, a "take profit"
+    close that realizes a loss looks like a silent contradiction in
+    Telegram; these tests lock in that the drift — and the surprising
+    outcome — are always visible in the logs.
+    """
+
+    async def test_logs_price_drift_when_signal_price_present(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        mock_clob.get_midpoint_price.return_value = 0.55
+        _seed_position(
+            db_path, position_id=970, token_id="tok-drift", entry_price=0.50, cost_usdc=10.0
+        )
+
+        with patch("weather_forecast.services.trading_service.logger") as mock_logger:
+            await service._handle_close(
+                CloseRequest(position_id=970, reason="take_profit", signal_price=0.72)
+            )
+
+        drift_calls = [
+            c for c in mock_logger.info.call_args_list if "price drift" in c.args[0]
+        ]
+        assert len(drift_calls) == 1
+        _, leg_id, signal_price, exit_price, drift = drift_calls[0].args
+        assert leg_id == 970
+        assert signal_price == 0.72
+        assert exit_price == pytest.approx(0.55)
+        assert drift == pytest.approx(0.55 - 0.72)
+
+    async def test_no_drift_log_for_manual_close_without_signal_price(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        mock_clob.get_midpoint_price.return_value = 0.55
+        _seed_position(
+            db_path, position_id=971, token_id="tok-no-drift", entry_price=0.50, cost_usdc=10.0
+        )
+
+        with patch("weather_forecast.services.trading_service.logger") as mock_logger:
+            await service._handle_close(CloseRequest(position_id=971, reason="manual"))
+
+        drift_calls = [
+            c for c in mock_logger.info.call_args_list if "price drift" in c.args[0]
+        ]
+        assert not drift_calls
+
+    async def test_warns_when_take_profit_close_is_a_net_loss(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        # Entry at 0.60; the price reverted before the close order
+        # executed, so the fresh midpoint fetched at close time (0.55)
+        # realizes a loss even though the signal (0.85) said "take
+        # profit" at the time it fired.
+        mock_clob.get_midpoint_price.return_value = 0.55
+        _seed_position(
+            db_path, position_id=972, token_id="tok-loss", entry_price=0.60, cost_usdc=10.0
+        )
+
+        with patch("weather_forecast.services.trading_service.logger") as mock_logger:
+            await service._handle_close(
+                CloseRequest(position_id=972, reason="take_profit", signal_price=0.85)
+            )
+
+        warning_calls = [
+            c
+            for c in mock_logger.warning.call_args_list
+            if "realized net P&L is negative" in c.args[0]
+        ]
+        assert len(warning_calls) == 1
+
+    async def test_no_warning_when_take_profit_close_is_profitable(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        mock_clob.get_midpoint_price.return_value = 0.75
+        _seed_position(
+            db_path, position_id=973, token_id="tok-profit", entry_price=0.50, cost_usdc=10.0
+        )
+
+        with patch("weather_forecast.services.trading_service.logger") as mock_logger:
+            await service._handle_close(
+                CloseRequest(position_id=973, reason="take_profit", signal_price=0.75)
+            )
+
+        warning_calls = [
+            c
+            for c in mock_logger.warning.call_args_list
+            if "realized net P&L is negative" in c.args[0]
+        ]
+        assert not warning_calls
 
 
 # ===========================================================================

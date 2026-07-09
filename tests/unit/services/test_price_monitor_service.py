@@ -533,7 +533,10 @@ class TestMessageHandling:
                 await svc.stop()
 
     async def test_exit_payload_includes_reason(self) -> None:
-        """A take-profit exit signal carries the reason on the bus."""
+        """A take-profit exit signal carries the reason and the
+        triggering ``signal_price`` on the bus (the latter is
+        diagnostic-only: the close handler logs the drift between
+        this price and whatever it actually sells at)."""
         leg = _leg(
             token_id="tk-1",
             direction="YES",
@@ -558,6 +561,7 @@ class TestMessageHandling:
         assert len(received) == 1
         assert received[0]["position_id"] == 1
         assert received[0]["reason"] == "take_profit"
+        assert received[0]["signal_price"] == 0.45
 
     async def test_unknown_token_id_ignored(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
