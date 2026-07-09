@@ -23,6 +23,7 @@ import pytest
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.config import Settings, get_settings  # noqa: E402
+from weather_forecast.jobs.job import JobResult  # noqa: E402
 from weather_forecast.operator import OperatorService  # noqa: E402
 from weather_forecast.operator.models import (  # noqa: E402
     CloseResult,
@@ -166,7 +167,7 @@ def mock_scheduler() -> MagicMock:
     scheduler.get_status.return_value = []
     scheduler.pause_job = MagicMock()
     scheduler.resume_job = MagicMock()
-    scheduler.run_job_now = MagicMock()
+    scheduler.run_job_now = AsyncMock(return_value=JobResult(success=True))
     scheduler.is_running = True
     return scheduler
 

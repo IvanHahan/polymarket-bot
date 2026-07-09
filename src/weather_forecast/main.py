@@ -207,11 +207,12 @@ async def _build_services(
     return services
 
 
-def _maybe_trigger_city_discovery(services: ServiceRegistry) -> None:
+async def _maybe_trigger_city_discovery(services: ServiceRegistry) -> None:
     """Trigger ``city_discovery`` via the scheduler when the DB has no cities.
 
     Runs after :meth:`ServiceRegistry.start_all` so the job appears in
-    scheduler status like any other manual trigger.
+    scheduler status like any other manual trigger. Scheduled as a background
+    task from ``amain`` so the main loop stays responsive (Telegram polling).
     """
     from weather_forecast.db.cities_crud import count_cities
 
@@ -223,7 +224,14 @@ def _maybe_trigger_city_discovery(services: ServiceRegistry) -> None:
     if not isinstance(scheduler, GlobalScheduler):
         logger.warning("Scheduler service missing; skipping city discovery bootstrap")
         return
-    scheduler.run_job_now("city_discovery")
+    result = await scheduler.run_job_now("city_discovery")
+    if result.success:
+        logger.info(
+            "City discovery bootstrap finished (cities={})",
+            (result.data or {}).get("cities_discovered", "?"),
+        )
+    else:
+        logger.error("City discovery bootstrap failed: {}", result.error)
 
 
 async def amain() -> None:
@@ -256,7 +264,7 @@ async def amain() -> None:
 
     try:
         await services.start_all()
-        _maybe_trigger_city_discovery(services)
+        asyncio.create_task(_maybe_trigger_city_discovery(services))
         logger.info("All services started; awaiting shutdown signal")
         await shutdown_event.wait()
     finally:

@@ -12,14 +12,12 @@ Navigation flow:
 All scheduler state is read from the in-process :class:`GlobalScheduler`
 singleton, injected into the dispatcher workflow data by
 :func:`weather_forecast.operator_bot.bot.build_dispatcher`. Pause /
-resume are synchronous and instant; ``Run now`` triggers the job in a
-worker thread (so a long pipeline run does not block the asyncio loop)
-and the view is re-rendered once it completes.
+resume are synchronous and instant; ``Run now`` awaits
+:meth:`GlobalScheduler.run_job_now` and re-renders the view once it
+completes.
 """
 
 from __future__ import annotations
-
-import asyncio
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -187,10 +185,9 @@ async def on_run_job_now(
 ) -> None:
     """Trigger a job immediately (``sched:run:<job_id>``).
 
-    The job runs in a worker thread (``asyncio.to_thread``) so a long
-    pipeline run does not block the bot's asyncio loop. The callback is
-    answered immediately with a "running" toast; the view is re-rendered
-    once the run finishes so the operator sees the updated last-run time.
+    The callback is answered immediately with a "running" toast; the view
+    is re-rendered once the run finishes so the operator sees the updated
+    last-run time.
     """
     if callback.message is None:
         await callback.answer()
@@ -198,7 +195,7 @@ async def on_run_job_now(
     job_id = callback_data.job_id
     await callback.answer(f"⏳ Running {job_id}…")
     try:
-        await asyncio.to_thread(scheduler.run_job_now, job_id)
+        await scheduler.run_job_now(job_id)
     except Exception:  # noqa: BLE001
         logger.exception("run_job_now failed for {}", job_id)
         await callback.answer("Run failed", show_alert=True)

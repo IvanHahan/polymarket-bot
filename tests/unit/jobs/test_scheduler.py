@@ -109,25 +109,38 @@ class TestGlobalSchedulerPauseResume:
 class TestGlobalSchedulerRunNow:
     """Tests for manual job trigger."""
 
-    def test_run_now_executes_job(self) -> None:
+    async def test_run_now_executes_job(self) -> None:
         scheduler = GlobalScheduler(SchedulerConfig())
         job = DummyJob("j1")
         scheduler.register(job)
-        scheduler.run_job_now("j1")
+        result = await scheduler.run_job_now("j1")
+        assert result.success is True
         assert job.last_run is not None
         assert job.status == JobStatus.IDLE
 
-    def test_run_now_marks_failure(self) -> None:
+    async def test_run_now_marks_failure(self) -> None:
         scheduler = GlobalScheduler(SchedulerConfig())
         job = DummyJob("j1", result=JobResult(success=False, error="boom"))
         scheduler.register(job)
-        scheduler.run_job_now("j1")
+        result = await scheduler.run_job_now("j1")
+        assert result.success is False
         assert job.status == JobStatus.FAILED
 
-    def test_run_now_unknown_job_raises(self) -> None:
+    async def test_run_now_unknown_job_raises(self) -> None:
         scheduler = GlobalScheduler(SchedulerConfig())
         with pytest.raises(ValueError):
-            scheduler.run_job_now("missing")
+            await scheduler.run_job_now("missing")
+
+    async def test_run_now_on_running_scheduler(self) -> None:
+        scheduler = GlobalScheduler(SchedulerConfig())
+        job = DummyJob("j1")
+        scheduler.register(job)
+        await scheduler.start()
+        result = await scheduler.run_job_now("j1")
+        assert result.success is True
+        assert job.last_run is not None
+        assert job.status == JobStatus.IDLE
+        scheduler.shutdown(wait=False)
 
 
 class TestGlobalSchedulerStatus:
@@ -142,11 +155,11 @@ class TestGlobalSchedulerStatus:
         assert snapshots[0].status == "idle"
         assert snapshots[0].schedule == [(0, 0)]
 
-    def test_status_after_failed_run(self) -> None:
+    async def test_status_after_failed_run(self) -> None:
         scheduler = GlobalScheduler(SchedulerConfig())
         job = DummyJob("j1", result=JobResult(success=False, error="boom"))
         scheduler.register(job)
-        scheduler.run_job_now("j1")
+        await scheduler.run_job_now("j1")
         snapshots = scheduler.get_status()
         assert snapshots[0].status == "failed"
         assert snapshots[0].last_error == "boom"

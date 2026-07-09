@@ -20,14 +20,12 @@ from apscheduler.triggers.cron import CronTrigger
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from weather_forecast.jobs.job import Job, JobContext, Schedule
+from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
 from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
     from datetime import datetime
-
-    from weather_forecast.jobs.job import JobResult
 
 from loguru import logger
 
@@ -196,11 +194,14 @@ class GlobalScheduler(Service):
         self._mark_stopped()
         logger.info("GlobalScheduler shut down (wait={})", wait)
 
-    def run_job_now(self, job_id: str) -> None:
-        """Trigger a job immediately.
+    async def run_job_now(self, job_id: str) -> JobResult:
+        """Trigger a job immediately on the current event loop.
 
         Args:
             job_id: The job id to run.
+
+        Returns:
+            The job result.
 
         Raises:
             ValueError: If the job is not registered.
@@ -208,7 +209,12 @@ class GlobalScheduler(Service):
         job = self._jobs.get(job_id)
         if job is None:
             raise ValueError(f"Job {job_id} not registered")
-        self._create_runner(job)()
+        if self._shutdown_event.is_set() or job.is_paused:
+            return JobResult(success=False, error="scheduler shutting down or job paused")
+        logger.info("Triggering job {}", job.job_id)
+        result = await job.run(JobContext())
+        self._update_next_run(job)
+        return result
 
     def pause_job(self, job_id: str) -> None:
         """Pause a registered job.
@@ -345,8 +351,7 @@ class GlobalScheduler(Service):
         the job on the loop its shared resources actually live on.
 
         Falls back to a private ``asyncio.run`` loop if the main loop
-        hasn't been captured yet (``start()`` was never called — e.g.
-        ``run_job_now()`` invoked directly in tests) or has since
+        hasn't been captured yet (``start()`` was never called) or has since
         stopped running.
         """
         loop = self._loop

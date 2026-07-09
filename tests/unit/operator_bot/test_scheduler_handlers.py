@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.jobs import GlobalScheduler, JobSnapshot  # noqa: E402
+from weather_forecast.jobs.job import JobResult  # noqa: E402
 from weather_forecast.operator_bot.callbacks import SchedulerJobCallback  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -77,7 +78,7 @@ def _make_scheduler(*, jobs: list[JobSnapshot] | None = None) -> Any:
     sched.get_status.return_value = jobs if jobs is not None else [_snapshot()]
     sched.pause_job = MagicMock()
     sched.resume_job = MagicMock()
-    sched.run_job_now = MagicMock()
+    sched.run_job_now = AsyncMock(return_value=JobResult(success=True))
     sched.is_running = True
     return sched
 
@@ -252,7 +253,7 @@ class TestPauseResume:
 
 
 class TestRunNow:
-    """sched:run answers immediately, runs in a thread, then re-renders."""
+    """sched:run answers immediately, awaits run_job_now, then re-renders."""
 
     async def test_run_calls_run_job_now_and_rerenders(self) -> None:
         from weather_forecast.operator_bot.handlers.scheduler import on_run_job_now
@@ -261,7 +262,7 @@ class TestRunNow:
         callback = _make_callback()
         callback_data = SchedulerJobCallback(action="run", job_id="weather_strategy")
         await on_run_job_now(callback, callback_data, scheduler=scheduler)
-        scheduler.run_job_now.assert_called_once_with("weather_strategy")
+        scheduler.run_job_now.assert_awaited_once_with("weather_strategy")
         callback.message.edit_text.assert_awaited_once()
         # Two answers: the immediate "running" toast and... actually only the
         # toast is answered; the re-render edits the message. Assert the toast.
@@ -273,7 +274,7 @@ class TestRunNow:
         from weather_forecast.operator_bot.handlers.scheduler import on_run_job_now
 
         scheduler = _make_scheduler()
-        scheduler.run_job_now = MagicMock(side_effect=RuntimeError("boom"))
+        scheduler.run_job_now = AsyncMock(side_effect=RuntimeError("boom"))
         callback = _make_callback()
         callback_data = SchedulerJobCallback(action="run", job_id="weather_strategy")
         await on_run_job_now(callback, callback_data, scheduler=scheduler)
@@ -288,4 +289,4 @@ class TestRunNow:
         callback = _make_callback(message=None)
         callback_data = SchedulerJobCallback(action="run", job_id="weather_strategy")
         await on_run_job_now(callback, callback_data, scheduler=scheduler)
-        scheduler.run_job_now.assert_not_called()
+        scheduler.run_job_now.assert_not_awaited()
