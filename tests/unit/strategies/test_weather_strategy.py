@@ -259,10 +259,10 @@ class TestExecute:
         self,
         strategy: WeatherStrategy,
     ) -> None:
-        async def fake_run_city(*args, **kwargs):
-            return CityResult(city="London", run_id="abc", signals_found=2)
+        async def fake_run_cities(city_keys: list[str] | None = None) -> list[CityResult]:
+            return [CityResult(city="London", run_id="abc", signals_found=2)]
 
-        with patch.object(strategy, "_run_city", new=fake_run_city):
+        with patch.object(strategy, "_run_cities", new=fake_run_cities):
             result = await strategy.execute(JobContext())
         assert result.success is True
         assert result.data == {
@@ -281,7 +281,7 @@ class TestExecute:
 
 
 # ---------------------------------------------------------------------------
-# _run_cities
+# _run_cities (market-first)
 # ---------------------------------------------------------------------------
 
 
@@ -298,24 +298,260 @@ class TestRunCities:
         assert results == []
 
     @pytest.mark.asyncio
-    async def test_city_failure_continues(
+    async def test_market_failure_continues(
         self,
         strategy_config: WeatherStrategyConfig,
         open_meteo_client: OpenMeteoClient,
+        mock_market: SimpleNamespace,
     ) -> None:
-        async def fake_run_city(*args, **kwargs):
-            raise RuntimeError("boom")
+        from weather_forecast.models.market import Market, MarketList
+
+        paris_market = Market(
+            condition_id="cond-paris",
+            question="Will Paris temperature be 25°C?",
+            city="Paris",
+            bucket_temp=25.0,
+            token_ids={"Yes": "tk-yes-p", "No": "tk-no-p"},
+            outcome_prices={"Yes": 0.20, "No": 0.80},
+            liquidity=1000.0,
+            expiration_date=mock_market.expiration_date,
+        )
+        markets = MarketList(markets=[mock_market, paris_market])
 
         s = WeatherStrategy(
             registry=_two_city_registry(),
             open_meteo=open_meteo_client,
             config=strategy_config,
         )
-        with patch.object(s, "_run_city", new=fake_run_city):
+
+        async def boom_on_london(*args: object, **kwargs: object) -> None:
+            market = args[0]
+            if getattr(market, "city", None) == "London":
+                raise RuntimeError("boom")
+
+        with (
+            patch.object(
+                s,
+                "_process_market",
+                side_effect=boom_on_london,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(return_value=markets),
+            ),
+        ):
             results = await s.run_cities()
-        assert len(results) == 2
-        assert all(not r.success for r in results)
-        assert {r.city for r in results} == {"London", "Paris"}
+
+        assert results == []
+
+
+class TestMarketFirstPipeline:
+    @pytest.mark.asyncio
+    async def test_fetch_markets_once_and_set_known_cities(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.models.market import MarketList
+
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
+        markets = MarketList(markets=[mock_market])
+        fetch_mock = AsyncMock(return_value=markets)
+        process_mock = AsyncMock()
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.set_known_cities",
+            ) as set_cities_mock,
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=fetch_mock,
+            ),
+            patch.object(s, "_process_market", new=process_mock),
+        ):
+            await s.run_cities()
+
+        fetch_mock.assert_awaited_once()
+        set_cities_mock.assert_called_once_with({"london"})
+        process_mock.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_forecast_cache_hit(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.models.market import Market, MarketList
+
+        second_market = Market(
+            condition_id="cond-456",
+            question="Will London temperature be 22°C?",
+            city="London",
+            bucket_temp=22.0,
+            token_ids={"Yes": "tk-yes-2", "No": "tk-no-2"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=mock_market.expiration_date,
+        )
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
+        fetch_forecast = AsyncMock(return_value=mock_ensemble)
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(return_value=MarketList(markets=[mock_market, second_market])),
+            ),
+            patch.object(s, "_fetch_and_correct", new=fetch_forecast),
+            patch.object(s, "_evaluate_market", new=AsyncMock(return_value=False)),
+        ):
+            await s.run_cities()
+
+        fetch_forecast.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unknown_city_skipped(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+    ) -> None:
+        from weather_forecast.models.market import Market, MarketList
+
+        chicago_market = Market(
+            condition_id="cond-chi",
+            question="Will Chicago temperature be 30°C?",
+            city="Chicago",
+            bucket_temp=30.0,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.20, "No": 0.80},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
+        get_forecast_mock = AsyncMock()
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(return_value=MarketList(markets=[chicago_market])),
+            ),
+            patch.object(s, "_get_forecast", new=get_forecast_mock),
+        ):
+            results = await s.run_cities()
+
+        get_forecast_mock.assert_not_awaited()
+        assert results == []
+
+    @pytest.mark.asyncio
+    async def test_inactive_city_skipped(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.models.market import Market, MarketList
+
+        paris_market = Market(
+            condition_id="cond-paris",
+            question="Will Paris temperature be 25°C?",
+            city="Paris",
+            bucket_temp=25.0,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.20, "No": 0.80},
+            liquidity=1000.0,
+            expiration_date=mock_market.expiration_date,
+        )
+        reg = CityRegistry(
+            {
+                "london": _london_record(),
+                "paris": _paris_record(active=False),
+            }
+        )
+        s = WeatherStrategy(registry=reg, open_meteo=open_meteo_client, config=strategy_config)
+        get_forecast_mock = AsyncMock(return_value=MagicMock())
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(
+                    return_value=MarketList(markets=[mock_market, paris_market]),
+                ),
+            ),
+            patch.object(s, "_get_forecast", new=get_forecast_mock),
+            patch.object(s, "_evaluate_market", new=AsyncMock(return_value=False)),
+        ):
+            results = await s.run_cities()
+
+        get_forecast_mock.assert_awaited_once()
+        assert len(results) == 1
+        assert results[0].city == "London"
+
+    @pytest.mark.asyncio
+    async def test_process_market_unknown_city_logs_warning(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+    ) -> None:
+        from weather_forecast.models.market import Market
+
+        market = Market(
+            condition_id="cond-chi",
+            question="Will Chicago temperature be 30°C?",
+            city="Chicago",
+            bucket_temp=30.0,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.20, "No": 0.80},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
+
+        with patch.object(
+            s,
+            "_get_forecast",
+            new=AsyncMock(),
+        ) as get_forecast_mock:
+            await s._process_market(
+                market,
+                "run-1",
+                AsyncMock(),
+                MagicMock(),
+                {"london"},
+                {},
+                {},
+            )
+
+        get_forecast_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_allowed_city_keys_respects_filter(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+    ) -> None:
+        reg = _two_city_registry()
+        s = WeatherStrategy(registry=reg, open_meteo=open_meteo_client, config=strategy_config)
+        assert s._allowed_city_keys(["london"]) == {"london"}
+        assert s._allowed_city_keys(None) == {"london", "paris"}
+        assert s._allowed_city_keys(["paris", "missing"]) == {"paris"}
 
 
 # ---------------------------------------------------------------------------

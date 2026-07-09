@@ -1,8 +1,8 @@
 """Weather forecast trading strategy.
 
 Owns the full opportunity-discovery pipeline:
-  fetch forecasts -> bias correction -> ensemble -> probabilities ->
-  market discovery -> edge detection -> Kelly sizing -> emit signals
+  market discovery -> settlement gate -> fetch forecasts -> bias correction ->
+  ensemble -> probabilities -> edge detection -> Kelly sizing -> emit signals
 
 Designed as a :class:`Job` subclass so it can be registered directly
 with the :class:`GlobalScheduler` and run on a cron schedule.
@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import asdict, dataclass
-
 from typing import TYPE_CHECKING
 
 import httpx
@@ -109,8 +108,9 @@ class WeatherStrategy(Strategy):
     """Weather forecast trading strategy.
 
     Schedulable :class:`Job` that runs the full opportunity-discovery
-    pipeline for all configured cities.  Each city is processed
-    independently; a failure in one city does not affect others.
+    pipeline market-first (ADR-014): fetch all Gamma weather markets,
+    gate on the settlement registry, score each eligible market.
+    Per-market failures do not abort the run.
 
     Usage (scheduled)::
 
@@ -146,7 +146,7 @@ class WeatherStrategy(Strategy):
     # ------------------------------------------------------------------
 
     async def execute(self, context: JobContext) -> JobResult:
-        """Run the strategy for all active cities.
+        """Run the strategy for all eligible markets.
 
         Called by :meth:`Job.run` — the standard entry point for the
         :class:`GlobalScheduler`.  Returns a :class:`JobResult` with
@@ -171,19 +171,20 @@ class WeatherStrategy(Strategy):
         self,
         city_keys: list[str] | None = None,
     ) -> list[CityResult]:
-        """Run the strategy for specific cities and return detailed results.
+        """Run the strategy and return per-city aggregated results.
 
         Args:
-            city_keys: Optional list of city keys to restrict to.
-                If ``None``, processes all active cities.
+            city_keys: Optional list of registry keys to restrict to.
+                If ``None``, processes markets for all active cities.
 
         Returns:
-            List of :class:`CityResult`, one per city.
+            List of :class:`CityResult`, one per city that had at
+            least one eligible market evaluated.
         """
         return await self._run_cities(city_keys)
 
     # ------------------------------------------------------------------
-    # Internal: orchestrator for all cities
+    # Internal: market-first orchestrator
     # ------------------------------------------------------------------
 
     async def _run_cities(
@@ -191,51 +192,57 @@ class WeatherStrategy(Strategy):
         city_keys: list[str] | None = None,
     ) -> list[CityResult]:
         cfg = self._config
-
-        active = self._registry.active()
-        if city_keys is not None:
-            cities = {k: v for k, v in active.items() if k in city_keys}
-        else:
-            cities = dict(active)
-
-        if not cities:
+        allowed_keys = self._allowed_city_keys(city_keys)
+        if not allowed_keys:
             logger.warning("No active cities configured")
             return []
 
         run_id = str(uuid.uuid4())
-        logger.info("[{}] Starting strategy run for {} city(s)", run_id, len(cities))
+        logger.info(
+            "[{}] Starting market-first strategy run ({} active city key(s))",
+            run_id,
+            len(allowed_keys),
+        )
 
         clob_wrapper = ClobClientWrapper(cfg.clob)
         gamma_client = GammaClient(min_liquidity=cfg.min_liquidity)
+        gamma_client.set_known_cities(
+            {record.name.lower() for record in self._registry.all().values()}
+        )
 
-        results: list[CityResult] = []
+        try:
+            market_list = await gamma_client.fetch_weather_markets_async()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("[{}] Market discovery failed: {}", run_id, exc)
+            return []
+
+        markets = list(market_list.filter_by_liquidity(cfg.min_liquidity))
+        logger.info("[{}] Evaluating {} weather market(s)", run_id, len(markets))
+
+        city_results: dict[str, CityResult] = {}
+        forecast_cache: dict[str, EnsembleForecast | None] = {}
+
         async with httpx.AsyncClient(timeout=30.0) as http_client:
-            for city_key, city_cfg in cities.items():
+            for market in markets:
                 try:
-                    result = await self._run_city(
-                        city_key,
-                        city_cfg,
+                    await self._process_market(
+                        market,
                         run_id,
                         http_client,
                         clob_wrapper,
-                        gamma_client,
+                        allowed_keys,
+                        city_results,
+                        forecast_cache,
                     )
-                    results.append(result)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception(
-                        "[{}] Unhandled error in {} strategy",
+                        "[{}] Unhandled error evaluating market {}: {}",
                         run_id,
-                        city_cfg.name,
-                    )
-                    results.append(
-                        CityResult(
-                            city=city_cfg.name,
-                            run_id=run_id,
-                            success=False,
-                            error=str(exc),
-                        )
+                        market.condition_id[:8],
+                        exc,
                     )
 
+        results = list(city_results.values())
         total_signals = sum(r.signals_found for r in results)
         logger.info(
             "[{}] Strategy run complete: {} cities, {} signals",
@@ -246,44 +253,85 @@ class WeatherStrategy(Strategy):
 
         return results
 
-    # ------------------------------------------------------------------
-    # Internal: single-city pipeline
-    # ------------------------------------------------------------------
+    def _allowed_city_keys(self, city_keys: list[str] | None) -> set[str]:
+        """Return registry keys eligible for trading this run."""
+        active = self._registry.active()
+        if city_keys is None:
+            return set(active.keys())
+        return {key for key in city_keys if key in active}
 
-    async def _run_city(
+    async def _process_market(
+        self,
+        market: Market,
+        run_id: str,
+        http_client: httpx.AsyncClient,
+        clob_wrapper: ClobClientWrapper,
+        allowed_keys: set[str],
+        city_results: dict[str, CityResult],
+        forecast_cache: dict[str, EnsembleForecast | None],
+    ) -> None:
+        """Evaluate a single market when it passes registry gates."""
+        if market.city is None:
+            logger.debug(
+                "[{}] Skipping market {}: no parsed city",
+                run_id,
+                market.condition_id[:8],
+            )
+            return
+
+        resolved = self._registry.lookup_by_name(market.city)
+        if resolved is None:
+            logger.warning(
+                "[{}] Skipping market {}: unknown city '{}'",
+                run_id,
+                market.condition_id[:8],
+                market.city,
+            )
+            return
+
+        city_key, city_cfg = resolved
+        if city_key not in allowed_keys:
+            logger.debug(
+                "[{}] Skipping market {}: city '{}' not in allowed set",
+                run_id,
+                market.condition_id[:8],
+                city_cfg.name,
+            )
+            return
+
+        if city_key not in city_results:
+            city_results[city_key] = CityResult(city=city_cfg.name, run_id=run_id)
+
+        ensemble = await self._get_forecast(
+            city_key,
+            city_cfg,
+            run_id,
+            http_client,
+            forecast_cache,
+        )
+        if ensemble is None:
+            city_results[city_key].success = False
+            city_results[city_key].error = "Forecast fetch failed"
+            return
+
+        if await self._evaluate_market(market, ensemble, city_cfg, run_id, clob_wrapper):
+            city_results[city_key].signals_found += 1
+
+    async def _get_forecast(
         self,
         city_key: str,
         city_cfg: CityRecord,
         run_id: str,
         http_client: httpx.AsyncClient,
-        clob_wrapper: ClobClientWrapper,
-        gamma_client: GammaClient,
-    ) -> CityResult:
-        logger.info("[{}] Processing {}", run_id, city_cfg.name)
+        forecast_cache: dict[str, EnsembleForecast | None],
+    ) -> EnsembleForecast | None:
+        """Return a bias-corrected ensemble, fetching at most once per city per run."""
+        if city_key in forecast_cache:
+            return forecast_cache[city_key]
 
-        # -- Fetch + bias-correct --
         ensemble = await self._fetch_and_correct(city_key, city_cfg, run_id, http_client)
-        if ensemble is None:
-            return CityResult(
-                city=city_cfg.name, run_id=run_id, success=False, error="Forecast fetch failed"
-            )
-
-        # -- Discover markets --
-        markets = await self._find_markets(city_cfg, run_id, gamma_client)
-        if not markets:
-            logger.info("[{}] No markets found for {}", run_id, city_cfg.name)
-            return CityResult(city=city_cfg.name, run_id=run_id)
-
-        logger.info("[{}] Found {} market(s) for {}", run_id, len(markets), city_cfg.name)
-
-        # -- Process each market (concurrently) --
-        tasks = [
-            self._evaluate_market(m, ensemble, city_cfg, run_id, clob_wrapper) for m in markets
-        ]
-        results = await asyncio.gather(*tasks)
-        signals_found = sum(results)
-
-        return CityResult(city=city_cfg.name, run_id=run_id, signals_found=signals_found)
+        forecast_cache[city_key] = ensemble
+        return ensemble
 
     # ------------------------------------------------------------------
     # Internal: forecast fetch + bias correction
@@ -336,30 +384,6 @@ class WeatherStrategy(Strategy):
             )
 
         return ensemble
-
-    # ------------------------------------------------------------------
-    # Internal: market discovery
-    # ------------------------------------------------------------------
-
-    async def _find_markets(
-        self,
-        city_cfg: CityRecord,
-        run_id: str,
-        gamma_client: GammaClient,
-    ) -> list[Market]:
-        try:
-            markets = await gamma_client.fetch_weather_markets_async()
-            city_markets = markets.filter_by_city(city_cfg.name)
-            filtered = city_markets.filter_by_liquidity(self._config.min_liquidity)
-            return list(filtered)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "[{}] Market discovery failed for {}: {}",
-                run_id,
-                city_cfg.name,
-                exc,
-            )
-            return []
 
     # ------------------------------------------------------------------
     # Internal: evaluate a single market (edge + Kelly + emit)

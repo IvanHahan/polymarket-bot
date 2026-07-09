@@ -125,6 +125,16 @@ class TestCityRegistry:
         assert reg.get("a") is not None
         assert reg.get("missing") is None
 
+    def test_lookup_by_name_case_insensitive(self) -> None:
+        reg = CityRegistry({"london": _record("London")})
+        resolved = reg.lookup_by_name("london")
+        assert resolved is not None
+        key, record = resolved
+        assert key == "london"
+        assert record.name == "London"
+        assert reg.lookup_by_name("LONDON") == resolved
+        assert reg.lookup_by_name("Paris") is None
+
     def test_contains_and_len_and_iter(self) -> None:
         reg = CityRegistry({"a": _record("a"), "b": _record("b")})
         assert "a" in reg

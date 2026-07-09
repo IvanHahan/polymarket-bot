@@ -126,6 +126,23 @@ class CityRegistry:
         """Return the record for ``key`` or ``None`` if unknown."""
         return self._records.get(key)
 
+    def lookup_by_name(self, name: str) -> tuple[str, CityRecord] | None:
+        """Resolve a display name to ``(city_key, CityRecord)``.
+
+        Matching is case-insensitive on :attr:`CityRecord.name`.
+
+        Args:
+            name: Human-readable city name (e.g. ``"London"``).
+
+        Returns:
+            ``(city_key, record)`` when found, else ``None``.
+        """
+        name_lower = name.lower()
+        for key, record in self._records.items():
+            if record.name.lower() == name_lower:
+                return key, record
+        return None
+
     def __contains__(self, key: object) -> bool:
         return key in self._records
 

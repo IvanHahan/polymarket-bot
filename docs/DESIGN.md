@@ -818,6 +818,19 @@ Use `py-clob-client` for order placement and authentication (complex, well-teste
 
 ---
 
+### 8.10 ADR-014: Global Opportunity Discovery with Settlement-Gated City Registry
+
+**Date:** 2026-07-09
+**Status:** Accepted
+
+**Summary:** Inverts the trading pipeline from city-centric to **market-first**: fetch all Gamma weather markets, gate on cities with a known NOAA settlement station in `config/cities.yaml`, score every eligible market, rank globally, and emit only the top-N signals (respecting `max_open_positions` and `position_budget`). Forecasts are cached per `(city, target_date)` within a run. Unknown cities are logged and skipped until the operator adds a registry entry (lazy expansion in T-065). The registry remains the auditable source of settlement truth — fully city-agnostic geocoding without station mapping is rejected.
+
+**Full record:** `docs/adrs/adr-014-global-opportunity-discovery.md`
+
+**Related tasks:** T-062, T-063, T-064, T-065
+
+---
+
 ## 9. Coding Standards
 
 ### 9.1 Language-Specific Conventions
