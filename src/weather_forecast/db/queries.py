@@ -145,7 +145,8 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
             ``"fee_rate"`` (Polymarket taker fee rate for the leg),
             ``"fees_paid"`` (cumulative USDC fees on the leg — open leg
             at insert, close leg added at close time),
-            ``"order_id"`` (CLOB-assigned order id from the open).
+            ``"order_id"`` (CLOB-assigned order id from the open),
+            ``"market_question"`` (Gamma market question text / event title).
 
     Returns:
         The auto-incremented integer ID of the new leg row.
@@ -155,60 +156,118 @@ def insert_position_leg(leg: dict[str, Any]) -> int:
     fee_rate = leg.get("fee_rate")
     fees_paid = leg.get("fees_paid", 0.0)
     order_id = leg.get("order_id")
+    market_question = leg.get("market_question")
     with get_connection() as conn:
         if opened_at is not None:
-            cursor = _execute(
-                conn,
-                """
-                INSERT INTO position_legs
-                    (position_id, condition_id, token_id, direction,
-                     entry_price, current_price, cost_usdc, shares, status, opened_at,
-                     fee_rate, fees_paid, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    leg["position_id"],
-                    leg["condition_id"],
-                    leg["token_id"],
-                    leg["direction"],
-                    leg["entry_price"],
-                    current_price,
-                    leg["cost_usdc"],
-                    leg["shares"],
-                    leg.get("status", "open"),
-                    opened_at,
-                    fee_rate,
-                    fees_paid,
-                    order_id,
-                ),
-            )
+            if market_question is not None:
+                cursor = _execute(
+                    conn,
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status, opened_at,
+                         fee_rate, fees_paid, order_id, market_question)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        leg["position_id"],
+                        leg["condition_id"],
+                        leg["token_id"],
+                        leg["direction"],
+                        leg["entry_price"],
+                        current_price,
+                        leg["cost_usdc"],
+                        leg["shares"],
+                        leg.get("status", "open"),
+                        opened_at,
+                        fee_rate,
+                        fees_paid,
+                        order_id,
+                        market_question,
+                    ),
+                )
+            else:
+                cursor = _execute(
+                    conn,
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status, opened_at,
+                         fee_rate, fees_paid, order_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        leg["position_id"],
+                        leg["condition_id"],
+                        leg["token_id"],
+                        leg["direction"],
+                        leg["entry_price"],
+                        current_price,
+                        leg["cost_usdc"],
+                        leg["shares"],
+                        leg.get("status", "open"),
+                        opened_at,
+                        fee_rate,
+                        fees_paid,
+                        order_id,
+                    ),
+                )
         else:
-            cursor = _execute(
-                conn,
-                """
-                INSERT INTO position_legs
-                    (position_id, condition_id, token_id, direction,
-                     entry_price, current_price, cost_usdc, shares, status,
-                     fee_rate, fees_paid, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    leg["position_id"],
-                    leg["condition_id"],
-                    leg["token_id"],
-                    leg["direction"],
-                    leg["entry_price"],
-                    current_price,
-                    leg["cost_usdc"],
-                    leg["shares"],
-                    leg.get("status", "open"),
-                    fee_rate,
-                    fees_paid,
-                    order_id,
-                ),
-            )
+            if market_question is not None:
+                cursor = _execute(
+                    conn,
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status,
+                         fee_rate, fees_paid, order_id, market_question)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        leg["position_id"],
+                        leg["condition_id"],
+                        leg["token_id"],
+                        leg["direction"],
+                        leg["entry_price"],
+                        current_price,
+                        leg["cost_usdc"],
+                        leg["shares"],
+                        leg.get("status", "open"),
+                        fee_rate,
+                        fees_paid,
+                        order_id,
+                        market_question,
+                    ),
+                )
+            else:
+                cursor = _execute(
+                    conn,
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status,
+                         fee_rate, fees_paid, order_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        leg["position_id"],
+                        leg["condition_id"],
+                        leg["token_id"],
+                        leg["direction"],
+                        leg["entry_price"],
+                        current_price,
+                        leg["cost_usdc"],
+                        leg["shares"],
+                        leg.get("status", "open"),
+                        fee_rate,
+                        fees_paid,
+                        order_id,
+                    ),
+                )
         row = cursor.fetchone()
         assert row is not None
         return int(row["id"])

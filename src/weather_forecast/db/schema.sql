@@ -124,13 +124,14 @@ CREATE TABLE IF NOT EXISTS position_legs (
     payout_usdc REAL,
     simulated INTEGER NOT NULL DEFAULT 0
         CHECK (simulated IN (0, 1)),
+    market_question TEXT,
     FOREIGN KEY (position_id) REFERENCES positions(id) ON DELETE CASCADE
 );
 
 -- ---------------------------------------------------------------------------
--- Schema evolution note (T-061: PositionResolverService).
+-- Schema evolution notes
 --
--- The ``position_legs`` table gained two additive columns:
+-- T-061 (PositionResolverService): ``position_legs`` gained
 -- ``resolution_outcome`` and ``payout_usdc``. The CREATE TABLE above
 -- already declares them, so a fresh database picks them up
 -- automatically. For an existing database, the columns must be added
@@ -147,6 +148,13 @@ CREATE TABLE IF NOT EXISTS position_legs (
 -- scope of "add columns, add CRUD". A future migration framework task
 -- (T-NNN) can revisit this when the bot has production data to
 -- preserve.
+--
+-- T-NNN (Event title on positions): ``position_legs`` gained
+-- ``market_question`` (TEXT), holding the Gamma market question text
+-- so Telegram notifications and the operator UI can display the
+-- underlying weather event (city, temperature bucket, date). Same
+-- additive-column pattern — fresh DB picks it up automatically;
+-- existing DB must be re-bootstrapped.
 -- ---------------------------------------------------------------------------
 
 -- ---------------------------------------------------------------------------

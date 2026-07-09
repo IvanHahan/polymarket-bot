@@ -73,6 +73,10 @@ class PositionLeg(BaseModel):
         resolution_outcome: Set by the resolver when a market resolves.
         payout_usdc: Realized payout from token redemption (resolver only).
         simulated: Whether the on-chain redeem was simulated.
+        market_question: The Gamma market question text (event title),
+            e.g. "Will the temperature in London reach at least 18°C on
+            2025-07-15?". ``None`` for legs opened before this field was
+            added to the schema.
     """
 
     id: int
@@ -97,6 +101,7 @@ class PositionLeg(BaseModel):
     resolution_outcome: Literal["won", "lost", "invalid"] | None = None
     payout_usdc: float | None = None
     simulated: bool = False
+    market_question: str | None = None
 
     model_config = {"frozen": True}
 
@@ -224,6 +229,7 @@ class Position(BaseModel):
                     float(lr["payout_usdc"]) if lr.get("payout_usdc") is not None else None
                 ),
                 simulated=bool(lr.get("simulated", 0)),
+                market_question=lr.get("market_question"),
             )
             for lr in leg_rows
         ]

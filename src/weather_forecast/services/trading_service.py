@@ -88,6 +88,7 @@ class OpenLeg(BaseModel):
     ratio: float = Field(gt=0.0, le=1.0)
     forecast_prob: float | None = Field(default=None, ge=0.0, le=1.0)
     market_price: float | None = Field(default=None, ge=0.0, le=1.0)
+    market_question: str | None = None
 
 
 class OpenRequest(BaseModel):
@@ -441,6 +442,7 @@ class TradingService(Service):
                         fee_rate=result.fee_rate,
                         fees_paid=result.fee_amount or 0.0,
                         order_id=result.order_id,
+                        market_question=leg.market_question,
                     )
                 )
 

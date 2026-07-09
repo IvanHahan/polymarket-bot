@@ -563,6 +563,7 @@ class WeatherStrategy(Strategy):
                         "ratio": f_kelly,
                         "forecast_prob": side_prob,
                         "market_price": side_price,
+                        "market_question": market.question,
                     }
                 ],
                 "category": None,

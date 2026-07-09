@@ -242,6 +242,10 @@ def _format_opened(position: Position) -> str:
     leg = position.legs[0] if position.legs else None
     lines = [f"🟢 *Opened \\#{position.id}*"]
     if leg:
+        if leg.market_question:
+            # Truncate long questions and escape special chars
+            q = leg.market_question[:80]
+            lines.append(escape_md2(q))
         cond = escape_md2(leg.condition_id[:8])
         lines.append(
             f"`{cond}` \\| {escape_md2(leg.direction)} \\| "

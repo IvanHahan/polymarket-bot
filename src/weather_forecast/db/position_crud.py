@@ -48,6 +48,7 @@ class LegCreate(BaseModel):
     fees_paid: float = 0.0
     order_id: str | None = None
     opened_at: str | None = None
+    market_question: str | None = None
 
 
 class PositionCrud:
@@ -90,57 +91,113 @@ class PositionCrud:
     async def _insert_leg(self, position_id: int, leg: LegCreate) -> int:
         """Insert one position leg row and return its auto-generated id."""
         opened_at = leg.opened_at
+        market_question = leg.market_question
         if opened_at is not None:
-            cursor = await self._execute(
-                """
-                INSERT INTO position_legs
-                    (position_id, condition_id, token_id, direction,
-                     entry_price, current_price, cost_usdc, shares, status, opened_at,
-                     fee_rate, fees_paid, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    position_id,
-                    leg.condition_id,
-                    leg.token_id,
-                    leg.direction,
-                    leg.entry_price,
-                    leg.current_price,
-                    leg.cost_usdc,
-                    leg.shares,
-                    "open",
-                    opened_at,
-                    leg.fee_rate,
-                    leg.fees_paid,
-                    leg.order_id,
-                ),
-            )
+            if market_question is not None:
+                cursor = await self._execute(
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status, opened_at,
+                         fee_rate, fees_paid, order_id, market_question)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        position_id,
+                        leg.condition_id,
+                        leg.token_id,
+                        leg.direction,
+                        leg.entry_price,
+                        leg.current_price,
+                        leg.cost_usdc,
+                        leg.shares,
+                        "open",
+                        opened_at,
+                        leg.fee_rate,
+                        leg.fees_paid,
+                        leg.order_id,
+                        market_question,
+                    ),
+                )
+            else:
+                cursor = await self._execute(
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status, opened_at,
+                         fee_rate, fees_paid, order_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        position_id,
+                        leg.condition_id,
+                        leg.token_id,
+                        leg.direction,
+                        leg.entry_price,
+                        leg.current_price,
+                        leg.cost_usdc,
+                        leg.shares,
+                        "open",
+                        opened_at,
+                        leg.fee_rate,
+                        leg.fees_paid,
+                        leg.order_id,
+                    ),
+                )
         else:
-            cursor = await self._execute(
-                """
-                INSERT INTO position_legs
-                    (position_id, condition_id, token_id, direction,
-                     entry_price, current_price, cost_usdc, shares, status,
-                     fee_rate, fees_paid, order_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                RETURNING id
-                """,
-                (
-                    position_id,
-                    leg.condition_id,
-                    leg.token_id,
-                    leg.direction,
-                    leg.entry_price,
-                    leg.current_price,
-                    leg.cost_usdc,
-                    leg.shares,
-                    "open",
-                    leg.fee_rate,
-                    leg.fees_paid,
-                    leg.order_id,
-                ),
-            )
+            if market_question is not None:
+                cursor = await self._execute(
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status,
+                         fee_rate, fees_paid, order_id, market_question)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        position_id,
+                        leg.condition_id,
+                        leg.token_id,
+                        leg.direction,
+                        leg.entry_price,
+                        leg.current_price,
+                        leg.cost_usdc,
+                        leg.shares,
+                        "open",
+                        leg.fee_rate,
+                        leg.fees_paid,
+                        leg.order_id,
+                        market_question,
+                    ),
+                )
+            else:
+                cursor = await self._execute(
+                    """
+                    INSERT INTO position_legs
+                        (position_id, condition_id, token_id, direction,
+                         entry_price, current_price, cost_usdc, shares, status,
+                         fee_rate, fees_paid, order_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        position_id,
+                        leg.condition_id,
+                        leg.token_id,
+                        leg.direction,
+                        leg.entry_price,
+                        leg.current_price,
+                        leg.cost_usdc,
+                        leg.shares,
+                        "open",
+                        leg.fee_rate,
+                        leg.fees_paid,
+                        leg.order_id,
+                    ),
+                )
         row = await cursor.fetchone()
         assert row is not None
         return int(row["id"])
@@ -234,6 +291,7 @@ class PositionCrud:
             ),
             payout_usdc=(float(leg["payout_usdc"]) if leg.get("payout_usdc") is not None else None),
             simulated=bool(leg.get("simulated", 0)),
+            market_question=leg.get("market_question"),
         )
         position_obj = Position.from_db_rows(position, [])
         return leg_obj, position_obj
