@@ -52,7 +52,10 @@ class PositionLeg(BaseModel):
         condition_id: Polymarket condition id (the market this leg is on).
         token_id: Polymarket token id (the YES or NO token of the market).
         direction: ``"YES"`` if this leg holds the YES token, ``"NO"`` if
-            it holds the NO token. Determines the P&L sign.
+            it holds the NO token. Identifies which token was traded
+            (and hence which token's price ``entry_price``/
+            ``current_price``/``exit_price`` refer to) — it does
+            *not* flip the P&L sign; see :attr:`gross_pnl`.
         entry_price: Fill price at open (per share).
         current_price: Latest CLOB midpoint, or ``None`` if not yet fetched.
             Set to ``exit_price`` on close.
@@ -114,16 +117,23 @@ class PositionLeg(BaseModel):
 
     @property
     def gross_pnl(self) -> float | None:
-        """The mark-to-market P&L for this leg (signed by direction).
+        """The mark-to-market P&L for this leg.
 
-        Computed purely from money and prices — no persisted share count.
-        For a YES leg (bought at ``entry``, now worth ``mark``)::
+        Computed purely from money and prices — no persisted share count::
 
             gross = cost_usdc * (mark / entry - 1)
 
-        For a NO leg (profit when the price falls)::
-
-            gross = cost_usdc * (1 - mark / entry)
+        This holds for **both** YES and NO legs: ``entry_price`` and
+        ``mark_price`` are always the *traded token's own* price
+        (fetched via that leg's specific ``token_id``, whichever side
+        it is), so profit is simply "worth more now than what was
+        paid" regardless of direction — a NO leg does not profit when
+        its own price falls any more than a YES leg would. (Fixed
+        2026-07-09: the NO branch previously used
+        ``cost_usdc * (1 - mark / entry)``, which is the exact
+        negative of the real cash P&L for a buy-then-resell of the
+        same token — see the 2026-07-09 false stop-loss incident,
+        where a real ~$24.71 loss was reported as a +$16.96 "profit".)
 
         Returns ``None`` if there is no mark price or the entry price is
         non-positive. Sign convention: positive = profit, negative = loss.
@@ -131,9 +141,7 @@ class PositionLeg(BaseModel):
         price = self.mark_price
         if price is None or self.entry_price <= 0:
             return None
-        if self.direction == "YES":
-            return self.cost_usdc * (price / self.entry_price - 1.0)
-        return self.cost_usdc * (1.0 - price / self.entry_price)
+        return self.cost_usdc * (price / self.entry_price - 1.0)
 
     @property
     def net_pnl(self) -> float | None:

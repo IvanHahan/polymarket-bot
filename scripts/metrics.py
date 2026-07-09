@@ -161,10 +161,7 @@ def _get_metrics(
         JOIN positions p ON l.position_id = p.id
         WHERE p.status = 'closed'
         AND l.status = 'closed'
-        AND (
-            (l.direction = 'YES' AND l.exit_price > l.entry_price)
-            OR (l.direction = 'NO' AND l.exit_price < l.entry_price)
-        )
+        AND l.exit_price > l.entry_price
         {date_filter}
     """
     wins = _query_scalar(conn, win_query, tuple(params)) or 0
@@ -184,14 +181,11 @@ def _get_metrics(
     win_rate = wins / total_closed if total_closed > 0 else None
 
     # Total PnL (gross; fees are not subtracted at the metrics layer).
+    # entry_price/exit_price are always the traded token's own price
+    # (YES or NO), so the same formula applies to both directions —
+    # see the 2026-07-09 false stop-loss incident / P&L sign fix.
     pnl_query = f"""
-        SELECT COALESCE(SUM(
-            CASE
-                WHEN l.direction = 'YES' THEN l.cost_usdc * (l.exit_price / l.entry_price - 1.0)
-                WHEN l.direction = 'NO'  THEN l.cost_usdc * (1.0 - l.exit_price / l.entry_price)
-                ELSE 0
-            END
-        ), 0)
+        SELECT COALESCE(SUM(l.cost_usdc * (l.exit_price / l.entry_price - 1.0)), 0)
         FROM position_legs l
         JOIN positions p ON l.position_id = p.id
         WHERE p.status = 'closed'

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from weather_forecast.models.position import Position, PositionLeg
 
 
@@ -43,6 +45,45 @@ def _pos(*legs: PositionLeg, **overrides: Any) -> Position:
     }
     kwargs.update(overrides)
     return Position(**kwargs)
+
+
+class TestPositionLegGrossPnl:
+    """Regression for the 2026-07-09 false stop-loss "profit" incident.
+
+    ``entry_price``/``mark_price`` are always the traded token's own
+    price (YES or NO), so P&L must use the same formula for both
+    directions — a NO leg does not profit when its own price falls.
+    The pre-fix formula reported a real ~$24.71 loss as a +$16.96
+    "profit" for exactly this reason.
+    """
+
+    def test_no_leg_loses_money_when_price_falls(self) -> None:
+        leg = _leg(
+            direction="NO",
+            entry_price=0.0240,
+            cost_usdc=50.0,
+            current_price=0.0140,
+        )
+        assert leg.gross_pnl is not None
+        assert leg.gross_pnl < 0
+
+    def test_yes_and_no_legs_agree_given_the_same_prices(self) -> None:
+        yes_leg = _leg(direction="YES", entry_price=0.30, cost_usdc=100.0, current_price=0.45)
+        no_leg = _leg(direction="NO", entry_price=0.30, cost_usdc=100.0, current_price=0.45)
+        assert yes_leg.gross_pnl == no_leg.gross_pnl
+
+    def test_position_4_incident_reproduction(self) -> None:
+        leg = _leg(
+            direction="NO",
+            entry_price=0.0240,
+            cost_usdc=50.0,
+            fees_paid=2.4400 + 1.4379,
+            status="closed",
+            exit_price=0.0140,
+        )
+        assert leg.net_pnl is not None
+        assert leg.net_pnl < 0
+        assert leg.net_pnl == pytest.approx(-24.7112, abs=0.001)
 
 
 class TestPositionResolutionOutcomeNone:

@@ -813,13 +813,16 @@ class TestComputeStatistics:
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # NO cost 1.0, entry 0.50, current 0.30 -> profit = 1.0 * (1 - 0.30/0.50) = 0.40
+        # NO cost 1.0, entry 0.50, current 0.70 -> profit = 1.0 * (0.70/0.50 - 1) = 0.40.
+        # A NO leg's own price *rising* is the profitable direction, same as
+        # YES — entry_price/current_price are always the traded (NO) token's
+        # own price (see the 2026-07-09 P&L sign fix).
         await _seed_open_position(
             seed,
             position_id=2,
             token_id="tok2",
             direction="NO",
-            current_price=0.30,
+            current_price=0.70,
             entry_price=0.50,
         )
         await seed.close()
@@ -918,19 +921,23 @@ class TestComputeStatistics:
         assert view.realized_loss == pytest.approx(-0.80)
         assert view.pnl == pytest.approx(-0.80)
 
-    async def test_closed_sell_profit_uses_inverse_formula(
+    async def test_closed_no_leg_profit_uses_same_formula_as_yes(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # SELL cost 1.0, entry 0.50, exit 0.20 -> profit = 1.0 * (1 - 0.20/0.50) = 0.60
+        # NO cost 1.0, entry 0.50, exit 0.80 -> profit = 1.0 * (0.80/0.50 - 1) = 0.60.
+        # Same formula as YES — a NO leg's own price rising is the
+        # profitable direction (2026-07-09 P&L sign fix); the leg used to
+        # be scored with an "inverse" formula that treated a *falling*
+        # price as the profit-taking direction.
         await _seed_closed_position(
             seed,
             position_id=12,
             run_id="r12",
             direction="NO",
             entry_price=0.50,
-            exit_price=0.20,
+            exit_price=0.80,
             cost_usdc=1.0,
             shares=2.0,
         )

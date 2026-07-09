@@ -32,6 +32,8 @@ from weather_forecast.services.position_monitor import (
     PositionMonitorService,
     PriceMonitorConfig,
     _extract_price_updates,
+    _leg_gross_pnl,
+    _position_estimated_net_pnl,
     _should_stop_loss,
     _should_take_profit,
 )
@@ -312,8 +314,12 @@ class TestShouldTakeProfit:
         pos = _position(target_delta=0.20, legs=[leg])
         assert _should_take_profit(pos) is False
 
-    def test_no_leg_exits_when_price_falls(self) -> None:
-        leg = _leg(direction="NO", entry_price=0.80, current_price=0.60)
+    def test_no_leg_exits_when_price_rises(self) -> None:
+        # NO legs use the same price-target direction as YES: entry_price/
+        # current_price are always the traded (NO) token's own price, so
+        # profit-taking triggers on a price *rise* above entry + target,
+        # not a fall (see the 2026-07-09 P&L sign fix).
+        leg = _leg(direction="NO", entry_price=0.20, current_price=0.40)
         pos = _position(target_delta=0.20, legs=[leg])
         assert _should_take_profit(pos) is True
 
@@ -340,6 +346,54 @@ class TestShouldTakeProfit:
         pos = _position(target_delta=0.20, legs=[open_leg, closed_leg])
         # Open leg below target → no exit
         assert _should_take_profit(pos) is False
+
+
+class TestLegGrossPnlDirectionAgnostic:
+    """Regression for the 2026-07-09 false stop-loss "profit" incident.
+
+    A NO leg bought at 0.0240 and closed at 0.0140 (real position 4 from
+    that incident) is a real cash loss — buy 2083.33 shares for $50,
+    resell them for ~$29.17 — regardless of the YES/NO label, because
+    ``entry_price``/``current_price`` are always the *traded token's
+    own* price. The pre-fix formula reported this as a +$16.96 "profit"
+    (the exact negative of the true P&L) by treating a NO leg's own
+    price falling as favorable.
+    """
+
+    def test_no_leg_loses_money_when_its_own_price_falls(self) -> None:
+        leg = _leg(direction="NO", entry_price=0.0240, current_price=0.0140, cost_usdc=50.0)
+        assert _leg_gross_pnl(leg, 0.0140) == pytest.approx(-20.8333, abs=0.001)
+
+    def test_no_leg_gains_when_its_own_price_rises(self) -> None:
+        leg = _leg(direction="NO", entry_price=0.20, current_price=0.40, cost_usdc=100.0)
+        assert _leg_gross_pnl(leg, 0.40) == pytest.approx(100.0, abs=0.001)
+
+    def test_yes_and_no_legs_use_the_same_formula(self) -> None:
+        yes_leg = _leg(direction="YES", entry_price=0.30, current_price=0.45, cost_usdc=100.0)
+        no_leg = _leg(direction="NO", entry_price=0.30, current_price=0.45, cost_usdc=100.0)
+        assert _leg_gross_pnl(yes_leg, 0.45) == _leg_gross_pnl(no_leg, 0.45)
+
+    def test_position_4_incident_reproduction(self) -> None:
+        """End-to-end: the exact numbers from position 4 of the incident.
+
+        entry=0.0240, exit=0.0140, cost_usdc=50.0, open_fee=2.4400,
+        close_fee=1.4379 (fees_paid accumulates both once closed).
+        True net P&L must be negative — never the +16.9554 the bug
+        reported.
+        """
+        leg = _leg(
+            direction="NO",
+            entry_price=0.0240,
+            cost_usdc=50.0,
+            fees_paid=2.4400 + 1.4379,
+            status="closed",
+        )
+        leg = leg.model_copy(update={"exit_price": 0.0140})
+        pos = _position(legs=[leg])
+        net_pnl = _position_estimated_net_pnl(pos)
+        assert net_pnl is not None
+        assert net_pnl < 0
+        assert net_pnl == pytest.approx(-24.7112, abs=0.001)
 
 
 class TestShouldTakeProfitFeeAware:
@@ -403,8 +457,11 @@ class TestShouldStopLoss:
         result = _should_stop_loss(pos)
         assert result is leg
 
-    def test_no_leg_stop_when_price_rises(self) -> None:
-        leg = _leg(direction="NO", entry_price=0.50, current_price=0.80)
+    def test_no_leg_stop_when_price_falls(self) -> None:
+        # Same direction as YES: entry_price/current_price are always the
+        # traded (NO) token's own price, so stop-loss triggers on a price
+        # *fall* below entry - delta, not a rise (2026-07-09 P&L sign fix).
+        leg = _leg(direction="NO", entry_price=0.50, current_price=0.20)
         pos = _position(stop_loss_delta=0.20, legs=[leg])
         result = _should_stop_loss(pos)
         assert result is leg

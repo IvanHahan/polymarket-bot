@@ -183,14 +183,17 @@ class ExitSignal:
 def _leg_gross_pnl(leg: PositionLeg, current_price: float) -> float:
     """Compute the gross (pre-fee) mark-to-market P&L for a leg.
 
-    Money-only: no persisted token count. For a YES leg, profit when
-    the price rises; for a NO leg, profit when it falls.
+    Money-only: no persisted token count. ``entry_price`` and
+    ``current_price`` are always the *traded token's own* price
+    (YES or NO — whichever ``leg.token_id`` refers to), so profit is
+    simply "worth more now than what was paid", the same formula for
+    either direction. (Fixed 2026-07-09: a prior NO-direction special
+    case computed the negative of this, inverting P&L for every NO
+    leg — see the 2026-07-09 false stop-loss incident.)
     """
     if leg.entry_price <= 0:
         return 0.0
-    if leg.direction == "YES":
-        return leg.cost_usdc * (current_price / leg.entry_price - 1.0)
-    return leg.cost_usdc * (1.0 - current_price / leg.entry_price)
+    return leg.cost_usdc * (current_price / leg.entry_price - 1.0)
 
 
 def _position_estimated_net_pnl(position: Position) -> float | None:
@@ -212,10 +215,7 @@ def _position_estimated_net_pnl(position: Position) -> float | None:
         price = leg.exit_price if leg.status == "closed" else leg.current_price
         if price is None or leg.entry_price <= 0:
             return None
-        if leg.direction == "YES":
-            gross = leg.cost_usdc * (price / leg.entry_price - 1.0)
-        else:
-            gross = leg.cost_usdc * (1.0 - price / leg.entry_price)
+        gross = _leg_gross_pnl(leg, price)
         # Leg's net contribution: gross minus its cumulative fees_paid
         # (which is open-fee for open legs, open+close for closed).
         total += gross - leg.fees_paid
@@ -232,11 +232,20 @@ def _should_take_profit(position: Position) -> bool:
     Two checks, both must pass:
 
     1. **Price target** — for every open leg, the leg's current price
-       has crossed its per-leg target (the leg's price target is the
-       position's ``target_delta`` for YES-legs: ``entry + target``;
-       for NO-legs: ``entry - target``).
+       has crossed ``entry + target_delta``.
     2. **Net P&L is positive** — the position's aggregate estimated
        net P&L (after estimated close fees) is positive.
+
+    The same price-target direction applies to YES and NO legs alike:
+    ``entry_price``/``current_price`` are always the *traded token's
+    own* price (fetched via that leg's specific ``token_id``), so
+    "the price rose above entry" is the profitable direction for
+    either side — there is no direction-dependent sign flip. (Fixed
+    2026-07-09 alongside the P&L sign fix: a prior NO-direction
+    special case checked ``price <= entry - target_delta`` — i.e.
+    treated a *falling* NO price as the profit-taking signal, the
+    same inverted assumption as the P&L bug. See the 2026-07-09
+    false stop-loss incident.)
 
     The fee-aware check is skipped for legs without a fee_rate
     (pre-fee-tracking); the existing price-target behavior is
@@ -246,12 +255,8 @@ def _should_take_profit(position: Position) -> bool:
         price = leg.current_price
         if price is None:
             return False
-        if leg.direction == "YES":
-            if price < leg.entry_price + position.target_delta:
-                return False
-        else:  # NO
-            if price > leg.entry_price - position.target_delta:
-                return False
+        if price < leg.entry_price + position.target_delta:
+            return False
     net_pnl = _position_estimated_net_pnl(position)
     return net_pnl is not None and net_pnl > 0
 
@@ -261,18 +266,16 @@ def _should_stop_loss(position: Position) -> PositionLeg | None:
 
     Returns the first crossing leg (or None). Stop-loss is
     price-only — we cut losses fast, we do not wait for fees to
-    "recover".
+    "recover". The threshold (``price <= entry - stop_loss_delta``)
+    applies identically to YES and NO legs — see :func:`_should_take_profit`
+    for why direction doesn't flip the comparison.
     """
     for leg in position.open_legs:
         price = leg.current_price
         if price is None:
             continue
-        if leg.direction == "YES":
-            if price <= leg.entry_price - position.stop_loss_delta:
-                return leg
-        else:  # NO
-            if price >= leg.entry_price + position.stop_loss_delta:
-                return leg
+        if price <= leg.entry_price - position.stop_loss_delta:
+            return leg
     return None
 
 
