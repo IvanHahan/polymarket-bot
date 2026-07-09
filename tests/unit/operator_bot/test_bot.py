@@ -136,8 +136,6 @@ def mock_service() -> MagicMock:
     service.close_position_manual = AsyncMock(side_effect=_close_position_manual)
     service.close_all_positions = AsyncMock(side_effect=_close_all_positions)
     service.close_profitable_positions = AsyncMock(side_effect=_close_profitable_positions)
-    # The positions keyboard reads the threshold via this property.
-    service.price_target_delta = 0.20
 
     async def _compute_statistics() -> Any:
         from weather_forecast.operator.models import StatisticsView

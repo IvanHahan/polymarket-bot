@@ -10,9 +10,9 @@ Keyboard policy (matches the menu flow in the plan):
       "Refresh" row, then a bottom row with "Close all" and "Close
       profitable". The batch row is conditional: "Close all" only
       appears when at least one position is open, and "Close
-      profitable" only appears when at least one position meets the
-      profitability threshold. If neither batch button qualifies the
-      row is omitted entirely.
+      profitable" only appears when at least one position has a leg
+      that is currently net-profitable (fee-aware). If neither batch
+      button qualifies the row is omitted entirely.
     - Statistics: Refresh + back to the main menu.
     - Confirmation: two buttons ("Yes, do it" / "Cancel").
 """
@@ -60,8 +60,6 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
 
 def positions_keyboard(
     positions: list[PositionView],
-    *,
-    profitable_threshold: float,
 ) -> InlineKeyboardMarkup:
     """Build the per-position close keyboard.
 
@@ -72,19 +70,14 @@ def positions_keyboard(
           and/or "💰 Close profitable". Each button is shown only
           when its precondition holds — "Close all" requires at
           least one open position, and "Close profitable" requires
-          at least one position to be profitable per
-          :meth:`PositionView.is_profitable` with
-          ``profitable_threshold``. If neither qualifies the row is
-          omitted (Refresh becomes the last row).
+          at least one position to have a leg where
+          :meth:`Position.is_leg_profitable` is true (i.e. its
+          fee-aware net P&L is positive right now). If neither
+          qualifies the row is omitted (Refresh becomes the last row).
 
     Args:
         positions: The positions to render buttons for. The order
             matches the message (most-recent first).
-        profitable_threshold: Minimum price improvement required to
-            count a position as profitable. Should match
-            ``OperatorService.price_target_delta`` so the visible
-            "close profitable" affordance agrees with the action it
-            triggers.
 
     Returns:
         An :class:`InlineKeyboardMarkup` ready to attach to the
@@ -129,10 +122,7 @@ def positions_keyboard(
                 callback_data=PositionsCallback(action="close_all").pack(),
             )
         )
-    if any(
-        any(p.is_leg_profitable(leg, profitable_threshold) for leg in p.open_legs)
-        for p in positions
-    ):
+    if any(any(p.is_leg_profitable(leg) for leg in p.open_legs) for p in positions):
         batch_buttons.append(
             InlineKeyboardButton(
                 text="💰 Close profitable",
@@ -334,9 +324,7 @@ def confirm_keyboard(action: str, *, position_id: int = 0) -> InlineKeyboardMark
             [
                 InlineKeyboardButton(
                     text="✅ Yes, do it",
-                    callback_data=ConfirmCallback(
-                        action=action, yes=True, id=position_id
-                    ).pack(),
+                    callback_data=ConfirmCallback(action=action, yes=True, id=position_id).pack(),
                 ),
                 InlineKeyboardButton(
                     text="↩️ Cancel",

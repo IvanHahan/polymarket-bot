@@ -23,6 +23,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from weather_forecast.engine.fees import compute_taker_fee
+
 
 class CloseReason(enum.StrEnum):
     """Why a position was closed."""
@@ -145,16 +147,38 @@ class PositionLeg(BaseModel):
 
     @property
     def net_pnl(self) -> float | None:
-        """The P&L net of accumulated fees.
+        """The P&L this leg would realize if closed right now, net of every fee.
+
+        For a **closed** leg, ``fees_paid`` already holds the real
+        open + close fee, so ``net = gross - fees_paid`` is exact.
+
+        For an **open** leg, ``fees_paid`` only holds the entry fee —
+        the close-order taker fee hasn't been charged yet. This
+        property also subtracts that fee, estimated at the current
+        mark via :func:`~weather_forecast.engine.fees.compute_taker_fee`
+        (skipped for pre-fee-tracking legs, ``fee_rate is None``), so
+        ``net_pnl`` always answers "what would I actually pocket if I
+        closed this leg right now" rather than "paper gain minus fees
+        paid so far" — a leg can show a positive gross/paper gain yet
+        still be a net loss once the pending close fee is counted.
+
+        This is the single source of truth for fee-aware P&L; callers
+        that need "would closing now actually make money" (the
+        take-profit check, the "close profitable" filter, the
+        statistics view's unrealized P&L) all read this property
+        instead of re-deriving their own fee estimate.
 
         Returns ``None`` if there is no mark price (matches the
-        ``gross_pnl`` skip rule). The leg's fees_paid is the cumulative
-        open + close fee for this leg.
+        ``gross_pnl`` skip rule).
         """
+        price = self.mark_price
         gross = self.gross_pnl
-        if gross is None:
+        if price is None or gross is None:
             return None
-        return gross - self.fees_paid
+        net = gross - self.fees_paid
+        if self.status == "open" and self.fee_rate is not None:
+            net -= compute_taker_fee(self.shares, price, self.fee_rate)
+        return net
 
 
 class Position(BaseModel):
@@ -301,11 +325,19 @@ class Position(BaseModel):
 
     @property
     def net_pnl(self) -> float | None:
-        """Aggregate net P&L (gross minus total fees), or None if any leg has no mark."""
-        gross = self.gross_pnl
-        if gross is None:
-            return None
-        return gross - self.total_fees_paid
+        """Aggregate net P&L — sum of each leg's :attr:`PositionLeg.net_pnl`.
+
+        Fee-aware for open legs (includes the projected close fee, not
+        just fees paid so far — see :attr:`PositionLeg.net_pnl`).
+        ``None`` if any leg has no mark price, matching :attr:`gross_pnl`.
+        """
+        leg_pnls: list[float] = []
+        for leg in self.legs:
+            pnl = leg.net_pnl
+            if pnl is None:
+                return None
+            leg_pnls.append(pnl)
+        return sum(leg_pnls)
 
     @property
     def resolution_outcome(self) -> Literal["won", "lost", "mixed", "invalid"] | None:
@@ -362,24 +394,21 @@ class Position(BaseModel):
             if leg.resolution_outcome is not None and leg.payout_usdc is not None
         )
 
-    def is_leg_profitable(self, leg: PositionLeg, threshold: float) -> bool:
-        """True if a leg is meaningfully in profit per the threshold.
+    def is_leg_profitable(self, leg: PositionLeg) -> bool:
+        """True if closing this leg right now would realize a net gain.
 
-        A YES leg is profitable if its mark price has risen by
-        ``threshold`` from entry; a NO leg is profitable if it has
-        fallen by ``threshold``. Legs without a mark price are never
-        considered profitable.
-
-        The threshold is **price-based**, not P&L-based: the
-        Polymarket taker fee comes off the realised P&L on close, not
-        off the price move that triggers the take-profit.
+        Delegates entirely to :attr:`PositionLeg.net_pnl` — the
+        single source of truth for "what would I actually pocket if I
+        closed this leg right now", already fee-aware (paid fees
+        *and* the projected close-order fee for an open leg). No
+        separate price-move threshold and no per-direction branching
+        here: both were previous sources of drift from the real P&L
+        sign/fee logic (see the 2026-07-09 false stop-loss incident
+        and ``PositionLeg.net_pnl``'s docstring). Legs without a mark
+        price (``net_pnl is None``) are never considered profitable.
         """
-        price = leg.mark_price
-        if price is None:
-            return False
-        if leg.direction == "YES":
-            return price >= leg.entry_price + threshold
-        return price <= leg.entry_price - threshold
+        pnl = leg.net_pnl
+        return pnl is not None and pnl > 0.0
 
 
 __all__ = [

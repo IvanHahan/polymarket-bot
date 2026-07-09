@@ -224,9 +224,9 @@ async def _seed_closed_position(
 
 
 class TestIsLegProfitable:
-    """Position.is_leg_profitable is the threshold-driven filter (per leg)."""
+    """Position.is_leg_profitable delegates to PositionLeg.net_pnl > 0 (fee-aware)."""
 
-    def test_yes_leg_profitable_when_current_above_entry_plus_threshold(self) -> None:
+    def test_yes_leg_profitable_when_price_rose(self) -> None:
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -240,11 +240,32 @@ class TestIsLegProfitable:
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
-        assert p.is_leg_profitable(leg, 0.05) is True
-        assert p.is_leg_profitable(leg, 0.10) is True
-        assert p.is_leg_profitable(leg, 0.20) is False  # 0.60 < 0.50 + 0.20
+        assert p.is_leg_profitable(leg) is True
 
-    def test_no_leg_profitable_when_current_below_entry_minus_threshold(self) -> None:
+    def test_no_leg_profitable_when_its_own_price_rose(self) -> None:
+        """A NO leg is profitable when its own price *rises*, same direction as YES.
+
+        ``entry_price``/``current_price`` are always the traded token's
+        own price, so "worth more now" is the profitable direction
+        regardless of side (see the 2026-07-09 P&L sign fix).
+        """
+        leg = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c",
+            token_id="tok",
+            direction="NO",
+            entry_price=0.50,
+            current_price=0.60,
+            cost_usdc=1.0,
+            shares=2.0,
+            opened_at="2026-07-03 12:00:00",
+        )
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg) is True
+
+    def test_no_leg_not_profitable_when_price_falls(self) -> None:
+        """A falling NO price is a *loss* (the old, inverted assumption), not profit."""
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -258,9 +279,7 @@ class TestIsLegProfitable:
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
-        assert p.is_leg_profitable(leg, 0.05) is True
-        assert p.is_leg_profitable(leg, 0.10) is True
-        assert p.is_leg_profitable(leg, 0.20) is False  # 0.40 > 0.50 - 0.20
+        assert p.is_leg_profitable(leg) is False
 
     def test_no_current_price_never_profitable(self) -> None:
         leg = PositionLeg(
@@ -276,11 +295,10 @@ class TestIsLegProfitable:
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
-        assert p.is_leg_profitable(leg, 0.0) is False
-        assert p.is_leg_profitable(leg, 0.50) is False
+        assert p.is_leg_profitable(leg) is False
 
-    def test_exact_threshold_does_count(self) -> None:
-        """``>=`` boundary: current == entry + threshold IS profitable."""
+    def test_breakeven_is_not_profitable(self) -> None:
+        """current == entry (zero gross P&L) does not count as profitable."""
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -288,16 +306,61 @@ class TestIsLegProfitable:
             token_id="tok",
             direction="YES",
             entry_price=0.50,
-            current_price=0.55,
+            current_price=0.50,
             cost_usdc=1.0,
             shares=2.0,
             opened_at="2026-07-03 12:00:00",
         )
         p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
-        # current 0.55, entry 0.50, threshold 0.05 -> 0.55 >= 0.55 -> True
-        assert p.is_leg_profitable(leg, 0.05) is True
-        # current 0.55, entry 0.50, threshold 0.06 -> 0.55 < 0.56 -> False
-        assert p.is_leg_profitable(leg, 0.06) is False
+        assert p.is_leg_profitable(leg) is False
+
+    def test_open_leg_not_profitable_if_projected_close_fee_flips_net_negative(self) -> None:
+        """A small positive gross move can still be a net loss once the pending
+        close-order taker fee (not yet paid — the leg is still open) is
+        counted; ``is_leg_profitable`` must reflect that, not just the
+        gross price move.
+        """
+        leg = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c",
+            token_id="tok",
+            direction="YES",
+            entry_price=0.50,
+            current_price=0.52,
+            cost_usdc=100.0,
+            shares=200.0,
+            fee_rate=0.5,
+            fees_paid=1.0,  # entry fee already paid
+            opened_at="2026-07-03 12:00:00",
+        )
+        # gross = 100*(0.52/0.50 - 1) = 4.0; projected close fee =
+        # 200*0.5*0.52*0.48 = 24.96 -> net = 4.0 - 1.0 - 24.96 < 0.
+        assert leg.net_pnl == pytest.approx(-21.96, abs=0.001)
+        p = Position(id=1, run_id="r1", opened_at="2026-07-03 12:00:00", legs=[leg])
+        assert p.is_leg_profitable(leg) is False
+
+    def test_closed_leg_uses_actual_fees_only_no_double_counted_close_fee(self) -> None:
+        """A closed leg's ``fees_paid`` already includes the real close fee, so
+        no projected fee should be subtracted a second time."""
+        leg = PositionLeg(
+            id=1,
+            position_id=1,
+            condition_id="c",
+            token_id="tok",
+            direction="YES",
+            entry_price=0.50,
+            exit_price=0.60,
+            cost_usdc=1.0,
+            shares=2.0,
+            fee_rate=0.05,
+            fees_paid=0.02,
+            status="closed",
+            opened_at="2026-07-03 12:00:00",
+        )
+        # gross = 1.0*(0.60/0.50 - 1) = 0.2; net = 0.2 - 0.02 (no extra
+        # close-fee subtraction — it's already inside fees_paid).
+        assert leg.net_pnl == pytest.approx(0.18, abs=0.001)
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +450,7 @@ class TestServiceNotFoundPaths:
 
     async def test_close_unknown_position_returns_failure(self, mock_clob: MagicMock) -> None:
         """A non-existent position id returns a failure result (not an exception)."""
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         result = await service.close_position_manual(9999)
         assert result.success is False
         assert "not found" in (result.error_message or "").lower()
@@ -411,7 +474,7 @@ class TestServiceNotFoundPaths:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         assert await service.list_open_positions() == []
 
 
@@ -465,7 +528,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
 
         result = await service.close_position_manual(1)
         assert result.success is True
@@ -518,7 +581,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
 
         result = await service.close_position_manual(2)
         assert result.success is False
@@ -553,7 +616,7 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
 
         result = await service.close_position_manual(3)
         assert result.success is True
@@ -607,7 +670,7 @@ class TestCloseWithSharedDb:
 
         mock_clob.place_market_order.side_effect = _side_effect
 
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
 
         batch = await service.close_all_positions()
         assert batch.total == 3
@@ -624,36 +687,37 @@ class TestCloseWithSharedDb:
         finally:
             await verify.close()
 
-    async def test_close_profitable_filters_by_threshold(
+    async def test_close_profitable_filters_by_net_pnl(
         self,
         mock_clob: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
         temp_db: str,
     ) -> None:
-        """close_profitable only closes positions meeting the threshold."""
+        """close_profitable only closes positions with a positive net P&L."""
         seed = await async_connection.get_async_connection(temp_db)
-        # position 20: YES, current 0.80 (above threshold +0.20) -> profitable
+        # position 20: YES, current 0.80 (price rose) -> profitable
         await _seed_open_position(
             seed,
             position_id=20,
             current_price=0.80,
             entry_price=0.50,
         )
-        # position 21: YES, current 0.55 (below threshold) -> not profitable
+        # position 21: YES, current 0.40 (price fell) -> not profitable
         await _seed_open_position(
             seed,
             position_id=21,
             token_id="tok21",
-            current_price=0.55,
+            current_price=0.40,
             entry_price=0.50,
         )
-        # position 22: NO, current 0.29 (below threshold of 0.30) -> profitable
+        # position 22: NO, current 0.65 (its own price rose -> profitable,
+        # same direction-agnostic rule as YES; see 2026-07-09 P&L sign fix)
         await _seed_open_position(
             seed,
             position_id=22,
             token_id="tok22",
             direction="NO",
-            current_price=0.29,
+            current_price=0.65,
             entry_price=0.50,
         )
         await seed.close()
@@ -665,10 +729,10 @@ class TestCloseWithSharedDb:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
 
         batch = await service.close_profitable_positions()
-        # Only 20 and 22 are profitable (default threshold 0.20).
+        # Only 20 and 22 have positive net P&L; 21 (price fell) is skipped.
         assert batch.total == 2
         assert {r.position_id for r in batch.results} == {20, 22}
         assert all(r.success for r in batch.results)
@@ -773,7 +837,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.pnl == 0.0
         assert view.unrealized_pnl == 0.0
@@ -801,7 +865,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.unrealized_pnl == pytest.approx(0.80)
         assert view.pnl == pytest.approx(0.80)
@@ -834,7 +898,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.unrealized_pnl == pytest.approx(0.40)
         assert view.pnl == pytest.approx(0.40)
@@ -855,7 +919,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.unrealized_pnl == 0.0
         assert view.open_count == 1  # still counted
@@ -884,7 +948,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.realized_profit == pytest.approx(1.20)
         assert view.realized_loss == 0.0
@@ -915,7 +979,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.realized_profit == 0.0
         assert view.realized_loss == pytest.approx(-0.80)
@@ -950,7 +1014,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.realized_profit == pytest.approx(0.60)
         assert view.realized_loss == 0.0
@@ -991,7 +1055,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         # unrealized = 1.0 * (0.80/0.50 - 1) = 0.60
         # realized_profit = 2.0 * (0.70/0.50 - 1) = 0.80
@@ -1038,7 +1102,7 @@ class TestComputeStatistics:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.realized_pnl == pytest.approx(0.0)
         assert view.realized_pnl == pytest.approx(view.realized_profit + view.realized_loss)
@@ -1055,15 +1119,17 @@ class TestComputeStatisticsFees:
     async def test_open_position_fees_subtract_from_unrealized(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
     ) -> None:
-        """An open position's open-leg fee lives on ``positions.fees_paid`` and
-        is subtracted from the per-position mark-to-market PnL in
-        :meth:`_row_pnl`. The headline PnL is therefore net of fees.
+        """An open position's unrealized P&L is fee-aware via :attr:`PositionLeg.net_pnl`.
+
+        Subtracts fees already paid *and* the projected close-order fee
+        (the leg is still open, so that fee hasn't hit ``fees_paid`` yet).
         """
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
         # unrealized (gross) = 2.0 * (0.60/0.50 - 1) = 0.40
-        # open fee = 2 * 0.05 * 0.5 * 0.5 = 0.025
-        # unrealized (net) = 0.40 - 0.025 = 0.375
+        # open fee (paid) = 2 * 0.05 * 0.5 * 0.5 = 0.025
+        # projected close fee = 1 * 0.05 * 0.60 * 0.40 = 0.012  (shares default 1.0)
+        # unrealized (net) = 0.40 - 0.025 - 0.012 = 0.363
         await _seed_open_position(
             seed,
             position_id=1,
@@ -1082,11 +1148,11 @@ class TestComputeStatisticsFees:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
-        assert view.unrealized_pnl == pytest.approx(0.375)
+        assert view.unrealized_pnl == pytest.approx(0.363)
         assert view.fees_paid == pytest.approx(0.025)
-        assert view.pnl == pytest.approx(0.375)
+        assert view.pnl == pytest.approx(0.363)
 
     async def test_closed_position_fees_are_cumulative(
         self, mock_clob: MagicMock, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
@@ -1118,7 +1184,7 @@ class TestComputeStatisticsFees:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.fees_paid == pytest.approx(0.0205)
         assert view.realized_profit == pytest.approx(0.5795)
@@ -1150,7 +1216,7 @@ class TestComputeStatisticsFees:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.fees_paid == 0.0
         # PnL is gross (no fees recorded pre-fee-tracking)
@@ -1162,7 +1228,8 @@ class TestComputeStatisticsFees:
         """``pnl`` = sum of per-position net P&L components (already net of fees)."""
         temp_db = str(tmp_path / "stats.db")
         seed = await async_connection.get_async_connection(temp_db)
-        # Open: BUY 0.50 -> 0.80, cost 1.0, fees 0.0125 -> net 0.60-0.0125 = 0.5875
+        # Open: BUY 0.50 -> 0.80, cost 1.0, fees_paid 0.0125
+        # gross 0.60; projected close fee 2*0.05*0.80*0.20 = 0.016 -> net 0.5715
         await _seed_open_position(
             seed,
             position_id=1,
@@ -1207,10 +1274,10 @@ class TestComputeStatisticsFees:
             "get_async_connection",
             _make_patched_get_async_connection(temp_db, ac),
         )
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
-        # Per-position P&L (already net of fees via _row_pnl)
-        assert view.unrealized_pnl == pytest.approx(0.5875)
+        # Per-position P&L (fee-aware via PositionLeg.net_pnl)
+        assert view.unrealized_pnl == pytest.approx(0.5715)
         assert view.realized_profit == pytest.approx(0.754)
         assert view.realized_loss == pytest.approx(-0.423)
         # Total fees across the three positions
@@ -1223,7 +1290,7 @@ class TestComputeStatisticsFees:
 
     async def test_zero_fees_paid_field_default(self, mock_clob: MagicMock) -> None:
         """An empty DB returns ``fees_paid=0.0`` (the field default)."""
-        service = OperatorService(price_target_delta=0.20, clob=mock_clob)
+        service = OperatorService(clob=mock_clob)
         view = await service.compute_statistics()
         assert view.fees_paid == 0.0
 
@@ -1300,9 +1367,7 @@ class TestWritePathsCommit:
 
         fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
-        service = OperatorService(
-            price_target_delta=0.20, clob=mock_clob, pnl_cache=pnl_cache
-        )
+        service = OperatorService(clob=mock_clob, pnl_cache=pnl_cache)
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -1353,9 +1418,7 @@ class TestWritePathsCommit:
         fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
         await pnl_cache.write(1, 0.55)  # pre-existing cached price
-        service = OperatorService(
-            price_target_delta=0.20, clob=mock_clob, pnl_cache=pnl_cache
-        )
+        service = OperatorService(clob=mock_clob, pnl_cache=pnl_cache)
         leg = PositionLeg(
             id=1,
             position_id=1,
@@ -1429,13 +1492,10 @@ class TestEnricherIntegration:
         return PnlCache(fake_redis, ttl_seconds=60)
 
     @pytest.fixture
-    def service_with_enricher(
-        self, mock_clob: MagicMock, pnl_cache: Any
-    ) -> OperatorService:
+    def service_with_enricher(self, mock_clob: MagicMock, pnl_cache: Any) -> OperatorService:
         from weather_forecast.services.position_enricher import PositionEnricher
 
         return OperatorService(
-            price_target_delta=0.20,
             clob=mock_clob,
             pnl_cache=pnl_cache,
             enricher=PositionEnricher(pnl_cache=pnl_cache),

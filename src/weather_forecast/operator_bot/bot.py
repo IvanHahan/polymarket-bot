@@ -183,7 +183,6 @@ class OperatorBot:
         self._clob = clob
         self._registry = registry
         self._service = OperatorService(
-            price_target_delta=config.price_target_delta,
             clob=clob,
             pnl_cache=pnl_cache,
             enricher=enricher,

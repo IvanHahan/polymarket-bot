@@ -140,17 +140,19 @@ async def on_close_profitable_request(callback: CallbackQuery, state: FSMContext
     await state.set_state(ConfirmFSM.confirming)
     try:
         await callback.message.edit_text(  # type: ignore[union-attr]
-            "Close all *profitable* open positions? The threshold is the "
-            "same as the auto\\-exit monitor\\. Unprofitable positions "
-            "are skipped\\.",
+            "Close all *profitable* open positions? A position counts as "
+            "profitable if its net P&L \\(after fees, including the "
+            "pending close fee\\) is positive right now\\. Unprofitable "
+            "positions are skipped\\.",
             reply_markup=confirm_keyboard("close_profitable"),
         )
     except Exception:  # noqa: BLE001
         logger.warning("edit_text failed; sending fresh confirmation message")
         await callback.message.answer(
-            "Close all *profitable* open positions? The threshold is the "
-            "same as the auto\\-exit monitor\\. Unprofitable positions "
-            "are skipped\\.",
+            "Close all *profitable* open positions? A position counts as "
+            "profitable if its net P&L \\(after fees, including the "
+            "pending close fee\\) is positive right now\\. Unprofitable "
+            "positions are skipped\\.",
             reply_markup=confirm_keyboard("close_profitable"),
         )
     await callback.answer()

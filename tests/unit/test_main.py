@@ -34,7 +34,6 @@ def _settings(
         operator_bot=OperatorBotConfig(
             telegram_bot_token="test-token",
             telegram_chat_id=111,
-            price_target_delta=price_target_delta,
         ),
         position_monitor=SimpleNamespace(
             price_target_delta=price_target_delta,

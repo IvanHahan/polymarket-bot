@@ -44,7 +44,8 @@ async def cmd_help(message: Message) -> None:
         "\\- /help \\— this message\n\n"
         "*Notes*\n"
         "\\- All close actions are *manual* \\(no auto\\-exit\\) and require confirmation\n"
-        '\\- "Close profitable" uses the same threshold as the auto\\-exit monitor\n'
+        '\\- "Close profitable" closes positions with positive net P&L '
+        "\\(fees included\\) right now\n"
         "\\- The bot is gated to a chat\\-id allowlist; unauthorised "
         "requests are silently dropped\n"
     )

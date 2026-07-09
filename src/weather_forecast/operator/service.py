@@ -51,7 +51,7 @@ class OperatorService:
 
     Example::
 
-        service = OperatorService(price_target_delta=0.20, clob=ClobClientWrapper(ClobClientConfig(...)))
+        service = OperatorService(clob=ClobClientWrapper(ClobClientConfig(...)))
         positions = await service.list_open_positions()
         for p in positions:
             print(p.label, p.entry_price, p.current_price)
@@ -60,7 +60,6 @@ class OperatorService:
     def __init__(
         self,
         *,
-        price_target_delta: float,
         clob: ClobClientWrapper,
         pnl_cache: PnlCache | None = None,
         enricher: PositionEnricher | None = None,
@@ -69,8 +68,6 @@ class OperatorService:
         """Initialise the service.
 
         Args:
-            price_target_delta: Price improvement threshold required to
-                consider a position profitable (``exit_.price_target_delta``).
             clob: A configured :class:`ClobClientWrapper`. The wrapper is
                 sync; the service wraps its calls in
                 :func:`asyncio.to_thread` when invoked from the async
@@ -90,21 +87,10 @@ class OperatorService:
                 the sqlite dev/test path — those fall back to the
                 un-pooled connect-per-call path.
         """
-        self._price_target_delta = price_target_delta
         self._clob = clob
         self._pnl_cache = pnl_cache
         self._enricher = enricher
         self._postgres = postgres
-
-    @property
-    def price_target_delta(self) -> float:
-        """Profitability threshold passed to :meth:`Position.is_leg_profitable`.
-
-        Exposed for UI layers (e.g. the Telegram keyboard builder) that
-        need the same threshold the close path uses, so the rendered
-        "close profitable" affordance matches the action it triggers.
-        """
-        return self._price_target_delta
 
     # ------------------------------------------------------------------
     # Reads
@@ -155,17 +141,13 @@ class OperatorService:
 
     @staticmethod
     def _leg_pnl(leg: PositionLeg) -> float | None:
-        """Compute signed P&L for a single leg, net of fees.
+        """Compute signed P&L for a single leg, net of every fee.
 
-        Returns ``None`` if the leg has no mark price (no current_price
-        for an open leg, no exit_price for a closed one). Returns the
-        net (gross - fees_paid) of the leg. Pre-fee-tracking legs (NULL
-        fee_rate / fees_paid=0.0) contribute their full gross P&L.
+        Delegates to :attr:`PositionLeg.net_pnl` — fee-aware for open
+        legs (includes the projected close-order fee, not just fees
+        paid so far). Returns ``None`` if the leg has no mark price.
         """
-        gross = leg.gross_pnl
-        if gross is None:
-            return None
-        return gross - leg.fees_paid
+        return leg.net_pnl
 
     @staticmethod
     def _leg_fees(leg: PositionLeg) -> float:
@@ -484,21 +466,19 @@ class OperatorService:
         return CloseResults(results=results)
 
     async def close_profitable_positions(self) -> CloseResults:
-        """Close only positions that are profitable per the configured threshold.
+        """Close only positions that would realize a net gain right now.
 
         "Profitable" is determined by
         :meth:`Position.is_leg_profitable` (per-leg check, NOT
-        aggregate — the threshold is the price move per leg). A
-        multi-leg position is profitable if any of its open legs is
-        profitable; we close the whole position when at least one
-        leg qualifies (per-leg close support is a future
+        aggregate — each leg's fee-aware :attr:`PositionLeg.net_pnl`,
+        which already accounts for the pending close-order fee, must
+        be positive). A multi-leg position is profitable if any of
+        its open legs is profitable; we close the whole position when
+        at least one leg qualifies (per-leg close support is a future
         enhancement).
         """
-        threshold = self._price_target_delta
         positions = await self.list_open_positions()
-        profitable = [
-            p for p in positions if any(p.is_leg_profitable(leg, threshold) for leg in p.open_legs)
-        ]
+        profitable = [p for p in positions if any(p.is_leg_profitable(leg) for leg in p.open_legs)]
         if not profitable:
             return CloseResults(results=[])
 

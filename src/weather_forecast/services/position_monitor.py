@@ -202,31 +202,11 @@ def _leg_gross_pnl(leg: PositionLeg, current_price: float) -> float:
 def _position_estimated_net_pnl(position: Position) -> float | None:
     """Compute the estimated net P&L if all open legs were closed now.
 
-    Net of the open-leg fees already paid (cumulative) and the
-    estimated close-leg fees for the open legs (computed via the
-    conservative taker-fee model). Closed legs contribute their
-    already-realised net P&L (gross at exit - closed-leg fees).
-
-    Returns ``None`` if any leg is missing a mark price (no
-    current_price for an open leg, no exit_price for a closed leg).
-    For pre-fee-tracking legs (``fee_rate is None``) the open-leg
-    fee is the leg's recorded ``fees_paid`` (which is 0.0 for
-    pre-fee-tracking legs); the close-leg fee is 0.0 too.
+    Delegates to :attr:`Position.net_pnl` — fee-aware for open legs
+    (paid fees plus the projected close-order fee). Returns ``None``
+    if any leg is missing a mark price.
     """
-    total = 0.0
-    for leg in position.legs:
-        price = leg.exit_price if leg.status == "closed" else leg.current_price
-        if price is None or leg.entry_price <= 0:
-            return None
-        gross = _leg_gross_pnl(leg, price)
-        # Leg's net contribution: gross minus its cumulative fees_paid
-        # (which is open-fee for open legs, open+close for closed).
-        total += gross - leg.fees_paid
-        # Subtract the estimated close fee for still-open legs. The fee
-        # formula is share-based; the share count is on the leg.
-        if leg.status == "open" and leg.fee_rate is not None:
-            total -= compute_taker_fee(leg.shares, price, leg.fee_rate)
-    return total
+    return position.net_pnl
 
 
 def _should_take_profit(position: Position) -> bool:
