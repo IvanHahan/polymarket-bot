@@ -59,6 +59,8 @@ weather_strategy:
   # Minimum sigma floor for the fitted distribution (avoids degenerate
   # spikes on single-model / near-perfect-agreement ensembles).
   ensemble_min_std: 1.0
+  max_signals_per_run: 5
+  require_bias: false
 
 # Position monitor (T-049) — exit delta and stop-loss defaults. The
 # runtime value is read from settings.position_monitor.

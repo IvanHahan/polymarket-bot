@@ -27,7 +27,6 @@ from weather_forecast.strategies.weather_strategy import (
 )
 from weather_forecast.trader.clob import ClobClientConfig
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -157,6 +156,8 @@ class TestWeatherStrategyConfig:
         assert cfg.model_weights == {}
         assert cfg.ensemble_min_std == 1.0
         assert cfg.ensemble_max_std == 2.0
+        assert cfg.max_signals_per_run == 5
+        assert cfg.require_bias is False
         assert cfg.clob.dry_run is True
 
     def test_clob_is_a_dedicated_config(self) -> None:
@@ -332,7 +333,7 @@ class TestRunCities:
         with (
             patch.object(
                 s,
-                "_process_market",
+                "_score_market",
                 side_effect=boom_on_london,
             ),
             patch(
@@ -362,7 +363,7 @@ class TestMarketFirstPipeline:
         )
         markets = MarketList(markets=[mock_market])
         fetch_mock = AsyncMock(return_value=markets)
-        process_mock = AsyncMock()
+        score_mock = AsyncMock(return_value=None)
 
         with (
             patch(
@@ -372,13 +373,13 @@ class TestMarketFirstPipeline:
                 "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
                 new=fetch_mock,
             ),
-            patch.object(s, "_process_market", new=process_mock),
+            patch.object(s, "_score_market", new=score_mock),
         ):
             await s.run_cities()
 
         fetch_mock.assert_awaited_once()
         set_cities_mock.assert_called_once_with({"london"})
-        process_mock.assert_awaited_once()
+        score_mock.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_forecast_cache_hit(
@@ -529,7 +530,7 @@ class TestMarketFirstPipeline:
             "_get_forecast",
             new=AsyncMock(),
         ) as get_forecast_mock:
-            await s._process_market(
+            result = await s._score_market(
                 market,
                 "run-1",
                 AsyncMock(),
@@ -540,6 +541,7 @@ class TestMarketFirstPipeline:
             )
 
         get_forecast_mock.assert_not_awaited()
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_allowed_city_keys_respects_filter(
@@ -552,6 +554,144 @@ class TestMarketFirstPipeline:
         assert s._allowed_city_keys(["london"]) == {"london"}
         assert s._allowed_city_keys(None) == {"london", "paris"}
         assert s._allowed_city_keys(["paris", "missing"]) == {"paris"}
+
+
+class TestGlobalRanking:
+    @pytest.mark.asyncio
+    async def test_emits_only_top_ranked_when_capped(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.models.market import Market, MarketList
+        from weather_forecast.strategies.opportunity_ranker import ScoredOpportunity
+
+        second = Market(
+            condition_id="cond-high",
+            question="Will London temperature be 22°C?",
+            city="London",
+            bucket_temp=22.0,
+            token_ids={"Yes": "tk-yes-2", "No": "tk-no-2"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=mock_market.expiration_date,
+        )
+        low = ScoredOpportunity(
+            score=0.01,
+            edge=0.10,
+            kelly=0.10,
+            liquidity=1000.0,
+            city_key="london",
+            city_name="London",
+            market=mock_market,
+            side="BUY_YES",
+            token_id="tk-yes",
+            target_price=0.21,
+            side_prob=0.7,
+            side_price=0.2,
+            signal=SignalDirection.BUY_YES,
+        )
+        high = ScoredOpportunity(
+            score=0.05,
+            edge=0.20,
+            kelly=0.25,
+            liquidity=1000.0,
+            city_key="london",
+            city_name="London",
+            market=second,
+            side="BUY_YES",
+            token_id="tk-yes-2",
+            target_price=0.31,
+            side_prob=0.8,
+            side_price=0.3,
+            signal=SignalDirection.BUY_YES,
+        )
+
+        config = WeatherStrategyConfig(
+            max_signals_per_run=1,
+            clob=ClobClientConfig(dry_run=True),
+        )
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=config,
+            portfolio_cap=5,
+            count_open_positions=AsyncMock(return_value=0),
+        )
+
+        async def score_side_effect(market: Market, *args: object, **kwargs: object):
+            return high if market.condition_id == "cond-high" else low
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(return_value=MarketList(markets=[mock_market, second])),
+            ),
+            patch.object(s, "_score_market", side_effect=score_side_effect),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            results = await s.run_cities()
+
+        bus.publish.assert_awaited_once()
+        payload = bus.publish.call_args[0][1]
+        assert payload["legs"][0]["condition_id"] == "cond-high"
+        assert results[0].signals_found == 1
+
+    @pytest.mark.asyncio
+    async def test_no_emit_when_portfolio_full(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.models.market import MarketList
+        from weather_forecast.strategies.opportunity_ranker import ScoredOpportunity
+
+        opp = ScoredOpportunity(
+            score=0.05,
+            edge=0.20,
+            kelly=0.25,
+            liquidity=1000.0,
+            city_key="london",
+            city_name="London",
+            market=mock_market,
+            side="BUY_YES",
+            token_id="tk-yes",
+            target_price=0.21,
+            side_prob=0.7,
+            side_price=0.2,
+            signal=SignalDirection.BUY_YES,
+        )
+        config = WeatherStrategyConfig(
+            max_signals_per_run=5,
+            clob=ClobClientConfig(dry_run=True),
+        )
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=config,
+            portfolio_cap=3,
+            count_open_positions=AsyncMock(return_value=3),
+        )
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(return_value=MarketList(markets=[mock_market])),
+            ),
+            patch.object(s, "_score_market", new=AsyncMock(return_value=opp)),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            results = await s.run_cities()
+
+        bus.publish.assert_not_awaited()
+        assert sum(r.signals_found for r in results) == 0
 
 
 # ---------------------------------------------------------------------------

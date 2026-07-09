@@ -406,12 +406,14 @@ def start_scheduler() -> GlobalScheduler:
         min_edge=settings.trading.min_edge,
         kelly_fraction=settings.trading.kelly_fraction,
         min_liquidity=settings.trading.min_liquidity,
+        max_signals_per_run=settings.trading.max_open_positions,
         clob=settings.clob,
     )
     weather_job = WeatherStrategy(
         registry=registry,
         open_meteo=open_meteo,
         config=weather_config,
+        portfolio_cap=settings.trading.max_open_positions,
         schedule=Schedule(trigger_times=trigger_times),
     )
     bias_job = BiasRecalculationJob(

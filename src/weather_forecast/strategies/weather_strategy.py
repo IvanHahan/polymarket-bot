@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -29,6 +30,12 @@ from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.strategies.base import Strategy
+from weather_forecast.strategies.opportunity_ranker import (
+    ScoredOpportunity,
+    compute_emission_cap,
+    compute_opportunity_score,
+    sort_opportunities,
+)
 from weather_forecast.trader.clob import ClobClientConfig, ClobClientWrapper
 from weather_forecast.trader.sizing import compute_kelly_fraction
 
@@ -72,6 +79,8 @@ class WeatherStrategyConfig(BaseModel):
             probability distribution (prevents a degenerate spike).
         ensemble_max_std: Standard-deviation threshold above which the
             ensemble is flagged ``low`` confidence.
+        max_signals_per_run: Maximum signals emitted per strategy run.
+        require_bias: When ``True``, skip cities with no bias factors.
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -82,7 +91,22 @@ class WeatherStrategyConfig(BaseModel):
     model_weights: dict[str, float] = Field(default_factory=dict)
     ensemble_min_std: float = Field(default=1.0, gt=0.0)
     ensemble_max_std: float = Field(default=2.0, gt=0.0)
+    max_signals_per_run: int = Field(default=5, gt=0)
+    require_bias: bool = False
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
+
+
+async def default_count_open_positions() -> int:
+    """Return the number of open positions (used by :class:`WeatherStrategy`)."""
+    from weather_forecast.db.async_connection import get_async_connection
+    from weather_forecast.db.position_crud import PositionCrud
+
+    conn = await get_async_connection()
+    try:
+        crud = PositionCrud(conn)
+        return await crud.count_open()
+    finally:
+        await conn.close()
 
 
 @dataclass
@@ -131,6 +155,9 @@ class WeatherStrategy(Strategy):
         open_meteo: OpenMeteoClient,
         schedule: Schedule | None = None,
         config: WeatherStrategyConfig | None = None,
+        *,
+        portfolio_cap: int = 5,
+        count_open_positions: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
         super().__init__(
             job_id="weather_strategy",
@@ -140,6 +167,11 @@ class WeatherStrategy(Strategy):
         self._registry = registry
         self._open_meteo = open_meteo
         self._config = config or WeatherStrategyConfig()
+        if portfolio_cap <= 0:
+            msg = f"portfolio_cap must be positive, got {portfolio_cap}"
+            raise ValueError(msg)
+        self._portfolio_cap = portfolio_cap
+        self._count_open_positions = count_open_positions or default_count_open_positions
 
     # ------------------------------------------------------------------
     # Job interface (used by GlobalScheduler)
@@ -221,11 +253,12 @@ class WeatherStrategy(Strategy):
 
         city_results: dict[str, CityResult] = {}
         forecast_cache: dict[str, EnsembleForecast | None] = {}
+        candidates: list[ScoredOpportunity] = []
 
         async with httpx.AsyncClient(timeout=30.0) as http_client:
             for market in markets:
                 try:
-                    await self._process_market(
+                    scored = await self._score_market(
                         market,
                         run_id,
                         http_client,
@@ -234,6 +267,8 @@ class WeatherStrategy(Strategy):
                         city_results,
                         forecast_cache,
                     )
+                    if scored is not None:
+                        candidates.append(scored)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception(
                         "[{}] Unhandled error evaluating market {}: {}",
@@ -241,6 +276,37 @@ class WeatherStrategy(Strategy):
                         market.condition_id[:8],
                         exc,
                     )
+
+        open_count = await self._count_open_positions()
+        emission_cap = compute_emission_cap(
+            candidate_count=len(candidates),
+            max_signals_per_run=cfg.max_signals_per_run,
+            max_open_positions=self._portfolio_cap,
+            open_position_count=open_count,
+        )
+        ranked = sort_opportunities(candidates)
+        to_emit = ranked[:emission_cap]
+
+        if candidates and emission_cap < len(candidates):
+            logger.info(
+                "[{}] Ranking {} candidate(s); emitting top {} "
+                "(open={}/{}, cap={})",
+                run_id,
+                len(candidates),
+                emission_cap,
+                open_count,
+                self._portfolio_cap,
+                cfg.max_signals_per_run,
+            )
+
+        for opportunity in to_emit:
+            await self._emit_opportunity(opportunity, run_id)
+            if opportunity.city_key not in city_results:
+                city_results[opportunity.city_key] = CityResult(
+                    city=opportunity.city_name,
+                    run_id=run_id,
+                )
+            city_results[opportunity.city_key].signals_found += 1
 
         results = list(city_results.values())
         total_signals = sum(r.signals_found for r in results)
@@ -260,7 +326,7 @@ class WeatherStrategy(Strategy):
             return set(active.keys())
         return {key for key in city_keys if key in active}
 
-    async def _process_market(
+    async def _score_market(
         self,
         market: Market,
         run_id: str,
@@ -269,15 +335,15 @@ class WeatherStrategy(Strategy):
         allowed_keys: set[str],
         city_results: dict[str, CityResult],
         forecast_cache: dict[str, EnsembleForecast | None],
-    ) -> None:
-        """Evaluate a single market when it passes registry gates."""
+    ) -> ScoredOpportunity | None:
+        """Score a single market when it passes registry gates."""
         if market.city is None:
             logger.debug(
                 "[{}] Skipping market {}: no parsed city",
                 run_id,
                 market.condition_id[:8],
             )
-            return
+            return None
 
         resolved = self._registry.lookup_by_name(market.city)
         if resolved is None:
@@ -287,7 +353,7 @@ class WeatherStrategy(Strategy):
                 market.condition_id[:8],
                 market.city,
             )
-            return
+            return None
 
         city_key, city_cfg = resolved
         if city_key not in allowed_keys:
@@ -297,10 +363,18 @@ class WeatherStrategy(Strategy):
                 market.condition_id[:8],
                 city_cfg.name,
             )
-            return
+            return None
 
         if city_key not in city_results:
             city_results[city_key] = CityResult(city=city_cfg.name, run_id=run_id)
+
+        if self._config.require_bias and not load_bias_factors_for_city(city_cfg.name):
+            logger.debug(
+                "[{}] Skipping {}: no bias factors (require_bias=True)",
+                run_id,
+                city_cfg.name,
+            )
+            return None
 
         ensemble = await self._get_forecast(
             city_key,
@@ -312,10 +386,16 @@ class WeatherStrategy(Strategy):
         if ensemble is None:
             city_results[city_key].success = False
             city_results[city_key].error = "Forecast fetch failed"
-            return
+            return None
 
-        if await self._evaluate_market(market, ensemble, city_cfg, run_id, clob_wrapper):
-            city_results[city_key].signals_found += 1
+        return await self._build_scored_opportunity(
+            market,
+            ensemble,
+            city_key,
+            city_cfg,
+            run_id,
+            clob_wrapper,
+        )
 
     async def _get_forecast(
         self,
@@ -386,17 +466,18 @@ class WeatherStrategy(Strategy):
         return ensemble
 
     # ------------------------------------------------------------------
-    # Internal: evaluate a single market (edge + Kelly + emit)
+    # Internal: score a single market (no emit)
     # ------------------------------------------------------------------
 
-    async def _evaluate_market(
+    async def _build_scored_opportunity(
         self,
         market: Market,
         ensemble: EnsembleForecast,
+        city_key: str,
         city_cfg: CityRecord,
         run_id: str,
         clob_wrapper: ClobClientWrapper,
-    ) -> bool:
+    ) -> ScoredOpportunity | None:
         cfg = self._config
 
         if market.bucket_temp is None:
@@ -405,9 +486,8 @@ class WeatherStrategy(Strategy):
                 run_id,
                 market.condition_id[:8],
             )
-            return False
+            return None
 
-        # ---- Resolve target forecast date from market expiration ----
         target_date = self._resolve_target_date(market, ensemble)
         if target_date is None:
             logger.debug(
@@ -415,7 +495,7 @@ class WeatherStrategy(Strategy):
                 run_id,
                 market.condition_id[:8],
             )
-            return False
+            return None
 
         try:
             ensemble_result = compute_ensemble(
@@ -431,7 +511,7 @@ class WeatherStrategy(Strategy):
                 city_cfg.name,
                 exc,
             )
-            return False
+            return None
 
         if ensemble_result.confidence == "low":
             logger.info(
@@ -440,7 +520,7 @@ class WeatherStrategy(Strategy):
                 city_cfg.name,
                 ensemble_result.std,
             )
-            return False
+            return None
 
         distribution = fit_normal(ensemble_result, min_std=cfg.ensemble_min_std)
 
@@ -457,9 +537,8 @@ class WeatherStrategy(Strategy):
                 city_cfg.name,
                 exc,
             )
-            return False
+            return None
 
-        # ---- Exact key match: find the bucket where bucket_temp is the lower bound ----
         target_key = f"{market.bucket_temp}–{market.bucket_temp + 1.0}°C"
         forecast_prob = bucket_probs.probabilities.get(target_key)
 
@@ -469,15 +548,14 @@ class WeatherStrategy(Strategy):
                 run_id,
                 market.bucket_temp,
             )
-            return False
+            return None
 
         yes_token_id = market.token_ids.get("Yes")
         if not yes_token_id:
             logger.debug("[{}] No YES token for market {}", run_id, market.condition_id[:8])
-            return False
+            return None
         no_token_id = market.token_ids.get("No")
 
-        # ---- Fetch the YES midpoint (the reference price for edge detection) ----
         try:
             yes_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, yes_token_id)
         except Exception as exc:  # noqa: BLE001
@@ -487,11 +565,8 @@ class WeatherStrategy(Strategy):
                 market.condition_id[:8],
                 exc,
             )
-            return False
+            return None
 
-        # A degenerate midpoint (0.0 or >=1.0) means the book is one-sided or
-        # empty — there is no tradeable price. Treat it as "no price" rather
-        # than a 100%-edge opportunity.
         if not (0.0 < yes_price < 1.0):
             logger.info(
                 "[{}] Skipping {}: degenerate YES midpoint {:.4f}",
@@ -499,9 +574,8 @@ class WeatherStrategy(Strategy):
                 market.condition_id[:8],
                 yes_price,
             )
-            return False
+            return None
 
-        # ---- Edge detection (forecast vs the YES price) ----
         signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
         if signal is None:
             logger.debug(
@@ -511,22 +585,18 @@ class WeatherStrategy(Strategy):
                 forecast_prob,
                 yes_price,
             )
-            return False
+            return None
 
-        # ---- Resolve the side-relevant price, probability, and target token ----
-        # BUY_YES trades the YES token; BUY_NO trades the NO token. The order
-        # price, the recorded entry price, and Kelly must all be computed
-        # against the *side being traded*, not the YES price.
         side = signal.value
         if side == "BUY_YES":
             side_price = yes_price
             side_prob = forecast_prob
             target_price = min(yes_price + 0.01, 0.99)
             token_id = yes_token_id
-        else:  # BUY_NO
+        else:
             if not no_token_id:
                 logger.debug("[{}] No NO token for market {}", run_id, market.condition_id[:8])
-                return False
+                return None
             try:
                 no_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, no_token_id)
             except Exception as exc:  # noqa: BLE001
@@ -536,7 +606,7 @@ class WeatherStrategy(Strategy):
                     market.condition_id[:8],
                     exc,
                 )
-                return False
+                return None
             if not (0.0 < no_price < 1.0):
                 logger.info(
                     "[{}] Skipping {}: degenerate NO midpoint {:.4f}",
@@ -544,14 +614,12 @@ class WeatherStrategy(Strategy):
                     market.condition_id[:8],
                     no_price,
                 )
-                return False
+                return None
             side_price = no_price
             side_prob = 1.0 - forecast_prob
-            # Buy NO eagerly: pay a cent above the NO midpoint.
             target_price = min(no_price + 0.01, 0.99)
             token_id = no_token_id
 
-        # ---- Kelly computation (side-aware: side_prob vs side_price) ----
         f_kelly = compute_kelly_fraction(
             side_prob,
             side_price,
@@ -565,43 +633,88 @@ class WeatherStrategy(Strategy):
                 side_prob,
                 side_price,
             )
-            return False
+            return None
 
-        # ---- Emit signal ----
-        # Awaited (publish(), not emit()'s fire-and-forget): this job
-        # runs inside a fresh asyncio.run() per APScheduler trigger
-        # (see jobs/scheduler.py), so a fire-and-forget task scheduled
-        # near the end of the coroutine risks being cancelled by
-        # asyncio.run()'s cleanup before its XADD ever executes. This
-        # is the actual trading signal — worth the extra await.
+        edge = abs(forecast_prob - yes_price)
+        score = compute_opportunity_score(
+            edge,
+            f_kelly,
+            market.liquidity,
+            cfg.min_liquidity,
+        )
+
+        return ScoredOpportunity(
+            score=score,
+            edge=edge,
+            kelly=f_kelly,
+            liquidity=market.liquidity,
+            city_key=city_key,
+            city_name=city_cfg.name,
+            market=market,
+            side=side,
+            token_id=token_id,
+            target_price=target_price,
+            side_prob=side_prob,
+            side_price=side_price,
+            signal=signal,
+        )
+
+    async def _emit_opportunity(self, opportunity: ScoredOpportunity, run_id: str) -> None:
+        """Publish a ranked trade signal to the event bus."""
         await get_bus().publish(
             EventType.POSITION_OPEN_REQUEST,
             {
                 "run_id": run_id,
                 "legs": [
                     {
-                        "condition_id": market.condition_id,
-                        "token_id": token_id,
-                        "side": side,
-                        "price": target_price,
-                        "ratio": f_kelly,
-                        "forecast_prob": side_prob,
-                        "market_price": side_price,
-                        "market_question": market.question,
+                        "condition_id": opportunity.market.condition_id,
+                        "token_id": opportunity.token_id,
+                        "side": opportunity.side,
+                        "price": opportunity.target_price,
+                        "ratio": opportunity.kelly,
+                        "forecast_prob": opportunity.side_prob,
+                        "market_price": opportunity.side_price,
+                        "market_question": opportunity.market.question,
                     }
                 ],
                 "category": None,
             },
         )
         logger.info(
-            "[{}] Signal emitted for {}: {} prob={:.4f} price={:.4f} kelly={:.4f}",
+            "[{}] Signal emitted for {}: {} score={:.4f} prob={:.4f} price={:.4f} kelly={:.4f}",
             run_id,
-            market.condition_id[:8],
-            signal,
-            side_prob,
-            side_price,
-            f_kelly,
+            opportunity.market.condition_id[:8],
+            opportunity.signal,
+            opportunity.score,
+            opportunity.side_prob,
+            opportunity.side_price,
+            opportunity.kelly,
         )
+
+    async def _evaluate_market(
+        self,
+        market: Market,
+        ensemble: EnsembleForecast,
+        city_cfg: CityRecord,
+        run_id: str,
+        clob_wrapper: ClobClientWrapper,
+    ) -> bool:
+        """Score and immediately emit (used by unit tests and scripts)."""
+        resolved = self._registry.lookup_by_name(city_cfg.name)
+        if resolved is None:
+            return False
+        city_key, _ = resolved
+        opportunity = await self._build_scored_opportunity(
+            market,
+            ensemble,
+            city_key,
+            city_cfg,
+            run_id,
+            clob_wrapper,
+        )
+        if opportunity is None:
+            return False
+        await self._emit_opportunity(opportunity, run_id)
         return True
 
     @staticmethod
