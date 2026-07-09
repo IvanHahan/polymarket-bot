@@ -5,7 +5,7 @@
 # Settings only exposes the typed wrapper.
 trading:
   min_edge: 0.08
-  kelly_fraction: 0.25
+  kelly_fraction: 1.0
   position_budget: 50.0
   max_open_positions: 5
   min_liquidity: 500
@@ -43,7 +43,7 @@ schedule:
 # reads this section from ``default.yaml`` at startup.
 weather_strategy:
   min_edge: 0.08
-  kelly_fraction: 0.25
+  kelly_fraction: 1.0
   min_liquidity: 500.0
   # Forecast model weights for ensemble. Higher weight = more trust.
   # These must be models the fetcher actually supports (best_match,
