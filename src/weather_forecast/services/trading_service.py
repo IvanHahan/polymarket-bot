@@ -49,6 +49,7 @@ from weather_forecast.models.position import CloseReason, PositionLeg
 from weather_forecast.models.trade import SUCCESS_ORDER_STATUSES
 from weather_forecast.services.pnl_cache import PnlCache
 from weather_forecast.services.service import Service, ServiceStatus
+from weather_forecast.engine.pricing import is_plausible_mark_for_entry
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -120,13 +121,10 @@ class CloseRequest(BaseModel):
         signal_price: The leg price that satisfied the take-profit /
             stop-loss check on the price monitor's side, or ``None``
             for a manual close. This is necessarily a *different*
-            price snapshot than the one this service will actually
-            fetch and sell at (:meth:`TradingService._resolve_exit_price_for_leg`
-            re-fetches a fresh midpoint) — the gap between the two is
-            logged at close time so a "take profit" close that
-            realizes a loss (the signal-time price reverted before
-            execution) is diagnosable from the logs instead of
-            looking like a silent contradiction.
+            price snapshot than the one recorded at close time (live:
+            the CLOB fill price; dry-run: a book-derived estimate) —
+            the gap between the two is logged so a "take profit" close
+            that realizes a loss is diagnosable from the logs.
     """
 
     position_id: int = Field(gt=0)
@@ -541,27 +539,52 @@ class TradingService(Service):
             try:
                 closed_legs: list[tuple[int, float]] = []
                 for leg in open_legs:
-                    exit_price = await self._resolve_exit_price_for_leg(leg)
-                    if exit_price is None:
-                        continue
+                    if self._clob.dry_run:
+                        exit_price = await self._resolve_exit_price_for_leg(leg)
+                        if exit_price is None:
+                            continue
+                        order_price = exit_price
+                    else:
+                        order_price = self._order_price_hint(leg)
+                        if order_price is None:
+                            logger.warning(
+                                "TradingService: skip live close leg {} "
+                                "(no price hint for market order)",
+                                leg.id,
+                            )
+                            continue
+
                     result = await self._place_order(
-                        leg.token_id, exit_price, leg.shares, "SELL", fee_rate=leg.fee_rate
+                        leg.token_id, order_price, leg.shares, "SELL", fee_rate=leg.fee_rate
                     )
                     if result is None:
                         continue
-                    close_fee = self._close_fee_for_leg_for_position(leg, exit_price)
-                    self._log_close_diagnostics(leg, exit_price, close_fee, req)
+
+                    if self._clob.dry_run:
+                        recorded_exit = exit_price
+                    else:
+                        recorded_exit = self._exit_price_from_order_result(result)
+                        if recorded_exit is None:
+                            logger.error(
+                                "TradingService: live close leg {} missing API fill "
+                                "price; leg left open",
+                                leg.id,
+                            )
+                            continue
+
+                    close_fee = self._close_fee_for_leg_for_position(leg, recorded_exit)
+                    self._log_close_diagnostics(leg, recorded_exit, close_fee, req)
                     await self._record_close_leg(
                         conn,
                         req.position_id,
                         leg.id,
-                        exit_price,
+                        recorded_exit,
                         leg.token_id,
                         leg.condition_id,
                         close_fee,
                         reason=req.reason,
                     )
-                    closed_legs.append((leg.id, exit_price))
+                    closed_legs.append((leg.id, recorded_exit))
 
                 if closed_legs:
                     avg_exit = sum(p for _, p in closed_legs) / len(closed_legs)
@@ -633,20 +656,71 @@ class TradingService(Service):
         return result
 
     async def _resolve_exit_price_for_leg(self, leg: PositionLeg) -> float | None:
-        """Fetch the current midpoint; fall back to the cached current_price.
+        """Resolve a simulated exit price for **dry-run** closes only.
 
-        Returns ``None`` if neither source has a valid price.
+        Live closes record the exchange fill from
+        :meth:`_exit_price_from_order_result` instead — this path must
+        not substitute for a real API fill.
         """
+        book_mark: float | None = None
         try:
-            mid = await asyncio.to_thread(self._clob.get_midpoint_price, leg.token_id)
+            book_mark = await asyncio.to_thread(self._clob.get_mark_price, leg.token_id)
         except Exception:
-            mid = None
+            book_mark = None
 
-        if mid is not None and 0.01 <= mid <= 0.99:
-            return mid
-        if leg.current_price is not None:
-            return leg.current_price
+        candidates: list[tuple[str, float | None]] = [
+            ("book", book_mark),
+            ("midpoint", await self._safe_midpoint(leg.token_id)),
+            ("cached", leg.current_price),
+        ]
+
+        for source, price in candidates:
+            if price is None:
+                continue
+            if not (0.01 <= price <= 0.99):
+                continue
+            if not is_plausible_mark_for_entry(leg.entry_price, price):
+                logger.warning(
+                    "TradingService: rejecting {} exit price {:.4f} for leg {} "
+                    "(entry={:.4f}; implausible for penny/illiquid token)",
+                    source,
+                    price,
+                    leg.id,
+                    leg.entry_price,
+                )
+                continue
+            return price
         return None
+
+    @staticmethod
+    def _order_price_hint(leg: PositionLeg) -> float | None:
+        """Price hint for live market-order fee/slippage — not the recorded exit."""
+        if leg.current_price is not None and 0.01 <= leg.current_price <= 0.99:
+            return leg.current_price
+        if 0.01 <= leg.entry_price <= 0.99:
+            return leg.entry_price
+        return None
+
+    @staticmethod
+    def _exit_price_from_order_result(result: Any) -> float | None:
+        """Extract the per-share fill price returned by the CLOB order API."""
+        price = getattr(result, "price", None)
+        if price is None:
+            return None
+        try:
+            fill_price = float(price)
+        except (TypeError, ValueError):
+            return None
+        if 0.01 <= fill_price <= 0.99:
+            return fill_price
+        return None
+
+    async def _safe_midpoint(self, token_id: str) -> float | None:
+        """Fetch REST midpoint, returning ``None`` on any failure."""
+        try:
+            return await asyncio.to_thread(self._clob.get_midpoint_price, token_id)
+        except Exception:
+            return None
 
     @staticmethod
     def _log_close_diagnostics(
@@ -659,15 +733,10 @@ class TradingService(Service):
 
         ``req.signal_price`` (set only for the price monitor's auto
         take-profit/stop-loss path) is the price that satisfied the
-        exit check; ``exit_price`` is a *separately, freshly fetched*
-        midpoint (see :meth:`_resolve_exit_price_for_leg`) — the two
-        can legitimately differ because a market order fills at
-        whatever the book looks like *now*, not at signal time. This
-        gap is otherwise invisible: the DB only records ``exit_price``
-        and the stamped ``reason``, so a "take profit" close that
-        actually lost money looks like a silent contradiction in
-        Telegram. Logging the drift (and flagging the surprising case
-        loudly) makes the cause diagnosable from the logs alone.
+        exit check; ``exit_price`` is the recorded close price (live:
+        the CLOB fill; dry-run: a book-derived estimate) — the two can
+        legitimately differ because a market order fills at whatever
+        the book looks like *now*, not at signal time.
         """
         reason_str = req.reason.value if req.reason is not None else "manual"
         if req.signal_price is not None:

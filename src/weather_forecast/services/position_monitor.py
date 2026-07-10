@@ -60,7 +60,7 @@ from websockets.exceptions import ConnectionClosed
 
 from weather_forecast.db import async_connection
 from weather_forecast.db.position_crud import PositionCrud
-from weather_forecast.engine.fees import compute_taker_fee
+from weather_forecast.engine.pricing import mark_from_book_side_levels, mark_from_top_of_book
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.models.position import CloseReason, Position, PositionLeg
 from weather_forecast.services.pnl_cache import PnlCache
@@ -674,6 +674,7 @@ class PositionMonitorService(Service):
         )
 
 
+
 def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
     """Extract ``(asset_id, mark_price)`` pairs from any CLOB market event.
 
@@ -703,14 +704,14 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
       when there is no book data at all (empty ``bids`` and ``asks``).
     - ``price_change`` — per-asset price-level update. A single
       dict with a ``price_changes`` array. Each change carries
-      ``best_bid`` and ``best_ask`` directly, so the midpoint is
-      their average.
+      ``best_bid`` and ``best_ask`` directly; the mark is derived
+      via :func:`~weather_forecast.engine.pricing.mark_from_top_of_book`
     - ``last_trade_price`` — a trade execution. The trade price is
       the mark (good enough; the next book/price_change will refine
       it).
     - ``best_bid_ask`` — top-of-book update (requires
-      ``custom_feature_enabled: true``). Same midpoint computation
-      as ``price_change``.
+      ``custom_feature_enabled: true``). Same mark derivation as
+      ``price_change`` via :func:`~weather_forecast.engine.pricing.mark_from_top_of_book`.
 
     Returns a flat list of ``(asset_id, price)`` pairs ready for the
     leg update path. Empty list for unknown shapes.
@@ -732,18 +733,13 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
         bids = data.get("bids") or []
         asks = data.get("asks") or []
         try:
-            if bids and asks:
-                best_bid = max(float(b["price"]) for b in bids)
-                best_ask = min(float(a["price"]) for a in asks)
-                return [(asset_id, (best_bid + best_ask) / 2.0)]
-            if asks:
-                best_ask = min(float(a["price"]) for a in asks)
-                return [(asset_id, best_ask)]
-            last = data.get("last_trade_price")
-            if last is not None:
-                return [(asset_id, float(last))]
+            last_raw = data.get("last_trade_price")
+            last = float(last_raw) if last_raw is not None else None
+            mark = mark_from_book_side_levels(bids, asks, last_trade_price=last)
+            if mark is not None:
+                return [(asset_id, mark)]
             return []
-        except (KeyError, ValueError, TypeError, IndexError):
+        except (ValueError, TypeError):
             return []
 
     if event_type == "price_change":
@@ -755,10 +751,11 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
             if not asset_id or best_bid is None or best_ask is None:
                 continue
             try:
-                midpoint = (float(best_bid) + float(best_ask)) / 2.0
+                mark = mark_from_top_of_book(float(best_bid), float(best_ask))
             except (ValueError, TypeError):
                 continue
-            out.append((asset_id, midpoint))
+            if mark is not None:
+                out.append((asset_id, mark))
         return out
 
     if event_type == "best_bid_ask":
@@ -768,9 +765,12 @@ def _extract_price_updates(data: Any) -> list[tuple[str, float]]:
         if not bba_asset_id or bba_bid is None or bba_ask is None:
             return []
         try:
-            return [(bba_asset_id, (float(bba_bid) + float(bba_ask)) / 2.0)]
+            mark = mark_from_top_of_book(float(bba_bid), float(bba_ask))
         except (ValueError, TypeError):
             return []
+        if mark is None:
+            return []
+        return [(bba_asset_id, mark)]
 
     if event_type == "last_trade_price":
         asset_id = data.get("asset_id")
