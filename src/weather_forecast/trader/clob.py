@@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import OrderResult, TradeSignal
+from weather_forecast.engine.pricing import mark_from_book_side_levels
 
 # CLOB REST endpoints (read-only, no auth required)
 _CLOB_HOST = "https://clob.polymarket.com"
@@ -160,6 +161,11 @@ class ClobClientWrapper:
             self._dry_run,
         )
 
+    @property
+    def dry_run(self) -> bool:
+        """Whether the wrapper short-circuits order submission."""
+        return self._dry_run
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
@@ -192,6 +198,54 @@ class ClobClientWrapper:
             mid,
         )
         return mid
+
+    def get_mark_price(self, token_id: str) -> float | None:
+        """Fetch a book-derived mark price, hardened against empty books.
+
+        Unlike :meth:`get_midpoint_price` (REST ``/midpoint``), this scans
+        the live ``/book`` bid/ask levels with the same degenerate-book
+        guards as the WebSocket price monitor — avoiding bogus ``0.5``
+        marks on illiquid penny tokens that inflated closed P&L when
+        :class:`~weather_forecast.services.trading_service.TradingService`
+        recorded take-profit exits.
+
+        Args:
+            token_id: Polymarket token ID.
+
+        Returns:
+            Mark price in ``[0.01, 0.99]``, or ``None`` when the book
+            does not yield a trustworthy price.
+
+        Raises:
+            httpx.HTTPStatusError: On non-2xx response.
+            httpx.RequestError: On network failure.
+        """
+        self._enforce_rate_limit()
+        params = {"token_id": token_id}
+
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(_ORDER_BOOK_URL, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+        bids = data.get("bids", [])
+        asks = data.get("asks", [])
+        mark = mark_from_book_side_levels(bids, asks)
+        if mark is None or not (_MIN_PRICE <= mark <= _MAX_PRICE):
+            logger.debug(
+                "Book mark unavailable: token_id={}... bids={} asks={}",
+                token_id[:8],
+                len(bids),
+                len(asks),
+            )
+            return None
+
+        logger.debug(
+            "Book mark fetched: token_id={}... price={:.4f}",
+            token_id[:8],
+            mark,
+        )
+        return mark
 
     def get_order_book_depth(self, token_id: str) -> float:
         """Check available liquidity on the order book for a token.

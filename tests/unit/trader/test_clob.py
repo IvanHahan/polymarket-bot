@@ -198,6 +198,35 @@ def test_get_order_book_depth_empty_book(wrapper: ClobClientWrapper) -> None:
     assert depth == 0.0
 
 
+def test_get_mark_price_scans_book_levels(wrapper: ClobClientWrapper) -> None:
+    """Book mark must not trust REST /midpoint on illiquid penny tokens."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "bids": [["0.001", "10"], ["0.002", "5"]],
+        "asks": [["0.999", "10"], ["0.026", "5"]],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        mark = wrapper.get_mark_price("token-123")
+
+    assert mark == pytest.approx(0.014)
+
+
+def test_get_mark_price_returns_none_for_degenerate_book(wrapper: ClobClientWrapper) -> None:
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "bids": [],
+        "asks": [["1.0", "1"]],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("httpx.Client.get", return_value=mock_response):
+        mark = wrapper.get_mark_price("token-123")
+
+    assert mark is None
+
+
 # ---------------------------------------------------------------------------
 # Order validation
 # ---------------------------------------------------------------------------

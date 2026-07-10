@@ -620,6 +620,40 @@ class TestMessageHandling:
         assert received[0]["reason"] == "take_profit"
         assert received[0]["signal_price"] == 0.45
 
+    async def test_degenerate_best_bid_ask_does_not_trigger_take_profit(self) -> None:
+        """Penny NO leg must not exit on bid=0 / ask=1 placeholder tick."""
+        leg = _leg(
+            token_id="tk-1",
+            direction="NO",
+            entry_price=0.0105,
+            current_price=None,
+            fee_rate=0.05,
+            fees_paid=1.53,
+            cost_usdc=30.93,
+        )
+        pos = _position(legs=[leg], target_delta=0.20)
+        received: list[Any] = []
+        svc = PositionMonitorService(PriceMonitorConfig())
+        svc._bus.on("position_close", lambda p: received.append(p))
+        with _patched_db([pos]), _ws_cm([[]]):
+            await svc.start()
+            try:
+                msg = json.dumps(
+                    {
+                        "event_type": "best_bid_ask",
+                        "asset_id": "tk-1",
+                        "best_bid": "0",
+                        "best_ask": "1",
+                        "spread": "1",
+                    }
+                )
+                await svc._handle_message(msg)
+                assert received == []
+                assert svc.has_positions is True
+                assert leg.current_price is None
+            finally:
+                await svc.stop()
+
     async def test_unknown_token_id_ignored(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):
@@ -894,6 +928,58 @@ class TestExtractPriceUpdates:
             "best_ask": "0.6",
         }
         assert _extract_price_updates(data) == [("tk-1", 0.5)]
+
+    def test_best_bid_ask_zero_bid_placeholder_ask_returns_empty(self) -> None:
+        """Regression for the 2026-07-09 false take-profit incident.
+
+        Illiquid penny NO tokens often report ``best_bid=0``,
+        ``best_ask=1``, ``spread=1`` — averaging into 0.5 falsely
+        tripped take-profit and inflated closed P&L.
+        """
+        data = {
+            "event_type": "best_bid_ask",
+            "asset_id": "tk-1",
+            "best_bid": "0",
+            "best_ask": "1",
+            "spread": "1",
+        }
+        assert _extract_price_updates(data) == []
+
+    def test_best_bid_ask_zero_bid_real_ask_uses_ask(self) -> None:
+        data = {
+            "event_type": "best_bid_ask",
+            "asset_id": "tk-1",
+            "best_bid": "0",
+            "best_ask": "0.001",
+        }
+        assert _extract_price_updates(data) == [("tk-1", pytest.approx(0.001))]
+
+    def test_price_change_wide_spread_returns_empty(self) -> None:
+        data = {
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "tk-1", "best_bid": "0.001", "best_ask": "0.999"},
+            ],
+        }
+        assert _extract_price_updates(data) == []
+
+    def test_price_change_zero_bid_placeholder_ask_returns_empty(self) -> None:
+        data = {
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "tk-1", "best_bid": "0", "best_ask": "1"},
+            ],
+        }
+        assert _extract_price_updates(data) == []
+
+    def test_price_change_tight_spread_uses_midpoint(self) -> None:
+        data = {
+            "event_type": "price_change",
+            "price_changes": [
+                {"asset_id": "tk-1", "best_bid": "0.002", "best_ask": "0.026"},
+            ],
+        }
+        assert _extract_price_updates(data) == [("tk-1", pytest.approx(0.014))]
 
     def test_last_trade_price_event_uses_trade_price(self) -> None:
         data = {

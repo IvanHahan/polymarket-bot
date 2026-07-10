@@ -87,6 +87,8 @@ def mock_clob() -> MagicMock:
         size=1.0,
     )
     clob.get_midpoint_price.return_value = 0.55
+    clob.get_mark_price.return_value = None
+    clob.dry_run = True
     return clob
 
 
@@ -534,6 +536,101 @@ class TestCloseDiagnosticsLogging:
             if "realized net P&L is negative" in c.args[0]
         ]
         assert not warning_calls
+
+    async def test_take_profit_close_rejects_bogus_midpoint_on_penny_leg(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        """Regression: REST /midpoint=0.5 must not record +$1500 fantasy P&L."""
+        mock_clob.get_mark_price.return_value = None
+        mock_clob.get_midpoint_price.return_value = 0.50
+        mock_clob.place_market_order.return_value = OrderResult(
+            order_id="",
+            status="dry_run",
+            filled_amount=0.0,
+            price=0.0145,
+            size=1.0,
+        )
+        _seed_position(
+            db_path,
+            position_id=974,
+            token_id="tok-penny",
+            entry_price=0.0145,
+            current_price=0.0145,
+            cost_usdc=50.0,
+        )
+
+        with patch("weather_forecast.services.trading_service.logger") as mock_logger:
+            await service._handle_close(
+                CloseRequest(position_id=974, reason="take_profit", signal_price=0.50)
+            )
+
+        # Midpoint rejected; cached tick used instead.
+        mock_clob.place_market_order.assert_called_once()
+        assert mock_clob.place_market_order.call_args.kwargs["price"] == pytest.approx(0.0145)
+        reject_calls = [
+            c
+            for c in mock_logger.warning.call_args_list
+            if "rejecting" in c.args[0]
+            and "exit price" in c.args[0]
+            and len(c.args) > 1
+            and c.args[1] == "midpoint"
+        ]
+        assert len(reject_calls) == 1
+
+        conn = connection.get_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT exit_price FROM position_legs WHERE position_id = ?",
+                (974,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        assert row["exit_price"] == pytest.approx(0.0145)
+
+    async def test_live_close_records_api_fill_not_computed_midpoint(
+        self,
+        service: TradingService,
+        mock_clob: MagicMock,
+        db_path: str,
+    ) -> None:
+        """Live closes must persist the CLOB fill price, not a pre-trade estimate."""
+        mock_clob.dry_run = False
+        mock_clob.get_mark_price.return_value = None
+        mock_clob.get_midpoint_price.return_value = 0.50
+        mock_clob.place_market_order.return_value = OrderResult(
+            order_id="ord-live-1",
+            status="filled",
+            filled_amount=100.0,
+            price=0.0160,
+            size=100.0,
+        )
+        _seed_position(
+            db_path,
+            position_id=975,
+            token_id="tok-live",
+            entry_price=0.0145,
+            current_price=0.0150,
+            cost_usdc=50.0,
+        )
+
+        await service._handle_close(CloseRequest(position_id=975, reason="take_profit"))
+
+        mock_clob.get_mark_price.assert_not_called()
+        mock_clob.get_midpoint_price.assert_not_called()
+        conn = connection.get_connection(db_path)
+        try:
+            row = conn.execute(
+                "SELECT exit_price FROM position_legs WHERE position_id = ?",
+                (975,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        assert row["exit_price"] == pytest.approx(0.0160)
 
 
 # ===========================================================================
