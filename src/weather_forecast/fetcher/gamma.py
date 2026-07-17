@@ -493,6 +493,19 @@ class GammaClient:
         The query form is the one documented to work for hex
         ``condition_id`` lookups.
 
+        Important — closed markets are excluded by default
+        ----------------------------------------------------
+        Gamma's ``/markets`` list defaults to ``closed=false``, so a
+        settled market is invisible to a bare ``condition_ids=`` query
+        and comes back as an empty list. Without a follow-up query with
+        ``closed=true``, every resolved market would be misclassified
+        as ``not_found`` and the resolver would never redeem. This
+        method therefore:
+
+        1. Queries with the default (open/active markets).
+        2. If that returns an empty list, retries with ``closed=true``.
+        3. Only if both are empty does it return ``not_found=True``.
+
         Args:
             condition_id: Polymarket market condition id (the same
                 ``condition_id`` carried on every position leg for
@@ -505,9 +518,9 @@ class GammaClient:
             caller treats ``None`` as a soft (transient) failure:
             the next poll tick retries.
 
-            When the API responds 200 with an empty list (the
-            market is not in Gamma's index — removed, archived, or
-            never existed), the returned
+            When both the active and closed queries respond 200 with
+            an empty list (the market is not in Gamma's index —
+            removed, archived, or never existed), the returned
             :class:`MarketResolution` has ``not_found=True`` and
             ``closed=False``. The resolver debounces consecutive
             not-found polls and emits
@@ -526,17 +539,52 @@ class GammaClient:
               ambiguous). The resolver emits
               :attr:`EventType.POSITION_RESOLUTION_UNKNOWN` and
               leaves the position ``open``.
-            - ``not_found``: True when the response did not include
-              the requested ``condition_id`` (the market is not
-              in Gamma's index). See "Returns" above.
+            - ``not_found``: True when neither the active nor the
+              closed query returned the requested ``condition_id``.
             - ``resolved_at``: from the ``endDate`` field if it is
               parseable as ISO 8601; else ``None`` (we don't
               depend on it for decision logic).
         """
+        # Active / open markets first (Gamma default closed=false).
+        result = self._get_market_once(condition_id, closed=None)
+        if result is None:
+            return None  # soft HTTP/parse failure — caller retries
+        if not result.not_found:
+            return result
+
+        # Settled markets are excluded by Gamma's default closed=false
+        # filter. Retry with closed=true so resolution can proceed.
+        closed_result = self._get_market_once(condition_id, closed=True)
+        if closed_result is None:
+            return None
+        return closed_result
+
+    def _get_market_once(
+        self,
+        condition_id: str,
+        *,
+        closed: bool | None,
+    ) -> MarketResolution | None:
+        """Single Gamma ``/markets`` lookup for ``condition_id``.
+
+        Args:
+            condition_id: Hex condition id to look up.
+            closed: When ``True``, include only closed markets.
+                When ``None``, omit the param (Gamma defaults to
+                open/active markets only).
+
+        Returns:
+            A parsed :class:`MarketResolution`, ``not_found=True``
+            on an empty matching list, or ``None`` on transport /
+            parse failure.
+        """
         url = f"{self.base_url}/markets"
+        params: dict[str, str] = {"condition_ids": condition_id}
+        if closed is not None:
+            params["closed"] = "true" if closed else "false"
         try:
             self._enforce_rate_limit()
-            response = httpx.get(url, params={"condition_ids": condition_id}, timeout=30.0)
+            response = httpx.get(url, params=params, timeout=30.0)
         except httpx.HTTPError as exc:
             logger.warning("Gamma get_market: HTTP error for {}: {}", condition_id, exc)
             return None
@@ -552,7 +600,8 @@ class GammaClient:
             return None
 
         # The query form returns a list (zero or more markets). An
-        # empty list means Gamma has no record of this condition_id.
+        # empty list means this query's filter found nothing — the
+        # caller may retry with a different ``closed`` value.
         if isinstance(raw, list):
             if not raw:
                 return MarketResolution(
