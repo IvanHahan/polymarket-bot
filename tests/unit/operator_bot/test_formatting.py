@@ -426,6 +426,7 @@ def _service(
     is_paused: bool = False,
     last_error: str | None = None,
     started_at: datetime | None = None,
+    operational_state: str | None = None,
 ) -> ServiceSnapshot:
     """Build a ServiceSnapshot stand-in for the formatter tests."""
     return ServiceSnapshot(
@@ -435,6 +436,7 @@ def _service(
         is_paused=is_paused,
         last_error=last_error,
         started_at=started_at,
+        operational_state=operational_state,
     )
 
 
@@ -495,6 +497,15 @@ class TestFormatServices:
         out = format_services([_service(service_id="price_monitor")])
         # Underscore in the service id is escaped for MarkdownV2.
         assert "price\\_monitor" in out
+
+    def test_operational_state_rendered_when_set(self) -> None:
+        out = format_services([_service(operational_state="waiting_for_positions")])
+        assert "state:" in out
+        assert "waiting\\_for\\_positions" in out
+
+    def test_operational_state_absent_when_none(self) -> None:
+        out = format_services([_service(operational_state=None)])
+        assert "state:" not in out
 
     def test_name_with_special_chars_is_escaped(self) -> None:
         """A service name with a dot / parenthesis is escaped for MarkdownV2."""

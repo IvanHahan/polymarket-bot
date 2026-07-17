@@ -75,6 +75,11 @@ class ServiceSnapshot:
     The registry exposes this to the operator (Telegram status screen,
     CLI tools, log lines). ``is_paused`` is a convenience over
     ``status == ServiceStatus.PAUSED``; both are kept in sync.
+
+    ``operational_state`` is an optional, service-defined detail
+    layered on top of the fixed :class:`ServiceStatus` lifecycle
+    (e.g. a monitor that is ``RUNNING`` but
+    ``waiting_for_positions`` vs ``monitoring_positions``).
     """
 
     service_id: str
@@ -83,6 +88,7 @@ class ServiceSnapshot:
     is_paused: bool
     last_error: str | None
     started_at: datetime | None
+    operational_state: str | None = None
 
 
 class Service(ABC):
@@ -106,6 +112,11 @@ class Service(ABC):
     - ``STOPPED`` -> ``STARTING`` (top of ``start()``, base class) ->
       ``RUNNING`` (subclass's ``_run`` after the work begins) -> ``STOPPED``
       (clean return / cancellation) or ``FAILED`` (exception).
+
+    Subclasses may additionally publish an
+    :attr:`operational_state` string (typically from a service-local
+    ``StrEnum``) for finer-grained observability without changing
+    registry lifecycle semantics.
     """
 
     def __init__(self, service_id: str, name: str) -> None:
@@ -120,6 +131,7 @@ class Service(ABC):
         self._status: ServiceStatus = ServiceStatus.STOPPED
         self._last_error: str | None = None
         self._started_at: datetime | None = None
+        self._operational_state: str | None = None
         self._task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------
@@ -147,6 +159,16 @@ class Service(ABC):
         return self._started_at
 
     @property
+    def operational_state(self) -> str | None:
+        """Optional service-defined detail beyond :class:`ServiceStatus`.
+
+        ``None`` for services that do not publish a custom state.
+        Cleared automatically when the service leaves ``RUNNING`` /
+        ``STARTING``.
+        """
+        return self._operational_state
+
+    @property
     def task(self) -> asyncio.Task[None] | None:
         """The asyncio task backing this service, or ``None`` if not started.
 
@@ -165,6 +187,7 @@ class Service(ABC):
             is_paused=self.is_paused,
             last_error=self._last_error,
             started_at=self._started_at,
+            operational_state=self._operational_state,
         )
 
     # ------------------------------------------------------------------
@@ -321,17 +344,33 @@ class Service(ABC):
     def _mark_stopped(self) -> None:
         """Mark the service as stopped. The default :meth:`stop` (or
         the done-callback on clean return / cancellation) calls this
-        once the service is fully shut down. Resets ``started_at``."""
+        once the service is fully shut down. Resets ``started_at``
+        and clears any operational state."""
         self._status = ServiceStatus.STOPPED
         self._started_at = None
+        self._operational_state = None
 
     def _mark_failed(self, error: str) -> None:
         """Mark the service as failed. The done-callback calls this on
         unhandled exceptions, and the registry calls it on
         ``start_all`` / ``start`` exceptions (preserving the message
-        in ``last_error``)."""
+        in ``last_error``). Clears any operational state."""
         self._status = ServiceStatus.FAILED
         self._last_error = error
+        self._operational_state = None
+
+    def _set_operational_state(self, state: str | StrEnum | None) -> None:
+        """Publish a service-defined operational detail.
+
+        Args:
+            state: A string (or ``StrEnum`` value) describing the
+                service's current mode of work, or ``None`` to clear.
+                Registry lifecycle methods ignore this field.
+        """
+        if state is None:
+            self._operational_state = None
+        else:
+            self._operational_state = str(state)
 
 
 __all__ = ["Service", "ServiceSnapshot", "ServiceStatus"]

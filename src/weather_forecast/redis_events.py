@@ -27,7 +27,7 @@ Design
   :meth:`RedisEventBus.add_listener` (e.g. ``"Trading Service"``) is
   slugified into the Redis consumer group id. Different names on the
   same stream fan out (each gets its own copy, e.g. both
-  ``PositionWatcher`` and ``TelegramNotifier`` see every
+  the position monitor / resolver and ``TelegramNotifier`` see every
   ``position_opened``); the same name across multiple process
   instances would load-balance (only relevant once this process is
   actually split — see AGENTS.md).

@@ -519,13 +519,12 @@ class TestFormatters:
 
 
 class TestSubscriptionCount:
-    async def test_subscribes_to_all_five_event_types(self) -> None:
+    async def test_subscribes_to_all_event_types(self) -> None:
         notifier = TelegramNotifier(_make_bot())
         await _start_and_wait(notifier)
         try:
-            # The notifier subscribes to 5 event types: OPENED, CLOSED,
-            # RESOLVED, RESOLUTION_UNKNOWN, REDEEM_FAILED.
-            assert len(notifier._listeners) == 5
+            # Position lifecycle (5) + city-discovery skip alerts (4).
+            assert len(notifier._listeners) == 9
         finally:
             await notifier.stop()
 
@@ -540,5 +539,9 @@ class TestSubscriptionCount:
             EventType.POSITION_RESOLVED,
             EventType.POSITION_RESOLUTION_UNKNOWN,
             EventType.POSITION_REDEEM_FAILED,
+            EventType.SETTLEMENT_UNAVAILABLE,
+            EventType.STATION_UNMAPPED,
+            EventType.STATION_CONFLICT,
+            EventType.CITY_UNKNOWN,
         ]:
             assert len(notifier._bus.subscribers(event_type)) == 0

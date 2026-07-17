@@ -53,9 +53,9 @@ def _settings(
 class TestBuildServices:
     """Tests for the service registry builder."""
 
-    def test_registers_all_six_services(self) -> None:
-        """All nine services (redis, event_bus, scheduler, trading, bot, notifier,
-        monitor, resolver, watcher) are registered."""
+    def test_registers_all_services(self) -> None:
+        """All eight services (redis, event_bus, scheduler, trading, bot, notifier,
+        monitor, resolver) are registered."""
         with (
             patch("weather_forecast.main.start_scheduler") as mock_start,
             patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
@@ -67,7 +67,6 @@ class TestBuildServices:
             patch(
                 "weather_forecast.services.position_resolver.PositionResolverService"
             ) as mock_resolver_cls,
-            patch("weather_forecast.services.position_watcher.PositionWatcher") as mock_watcher_cls,
             patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
         ):
             mock_scheduler = MagicMock()
@@ -86,9 +85,6 @@ class TestBuildServices:
             mock_resolver = MagicMock()
             mock_resolver.service_id = "position_resolver"
             mock_resolver_cls.return_value = mock_resolver
-            mock_watcher = MagicMock()
-            mock_watcher.service_id = "position_watcher"
-            mock_watcher_cls.return_value = mock_watcher
             registry = asyncio.run(_build_services(_settings()))
         assert "redis" in registry
         assert "event_bus" in registry
@@ -98,8 +94,8 @@ class TestBuildServices:
         assert "telegram_notifier" in registry
         assert "price_monitor" in registry
         assert "position_resolver" in registry
-        assert "position_watcher" in registry
-        assert len(registry) == 9
+        assert "position_watcher" not in registry
+        assert len(registry) == 8
 
     def test_price_monitor_uses_exit_price_target_delta(self) -> None:
         """``settings.position_monitor.price_target_delta`` is passed in the config."""
@@ -109,7 +105,6 @@ class TestBuildServices:
             patch(
                 "weather_forecast.services.position_monitor.PositionMonitorService"
             ) as mock_svc_cls,
-            patch("weather_forecast.services.position_watcher.PositionWatcher"),
             patch("weather_forecast.services.trading_service.TradingService"),
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
         ):
@@ -135,7 +130,6 @@ class TestBuildServices:
                 patch("weather_forecast.main.start_scheduler"),
                 patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
                 patch("weather_forecast.services.position_monitor.PositionMonitorService"),
-                patch("weather_forecast.services.position_watcher.PositionWatcher"),
                 patch("weather_forecast.services.telegrambot.OperatorBotService"),
                 patch("weather_forecast.services.trading_service.TradingService"),
                 patch("weather_forecast.trader.clob.ClobClientWrapper"),
@@ -149,37 +143,12 @@ class TestBuildServices:
         finally:
             reset_bus()
 
-    def test_watcher_receives_monitor_instance(self) -> None:
-        """The watcher is constructed with the monitor instance."""
-        with (
-            patch("weather_forecast.main.start_scheduler"),
-            patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
-            patch(
-                "weather_forecast.services.position_monitor.PositionMonitorService"
-            ) as mock_mon_cls,
-            patch("weather_forecast.services.position_watcher.PositionWatcher") as mock_watcher_cls,
-            patch("weather_forecast.services.telegrambot.OperatorBotService"),
-            patch("weather_forecast.services.trading_service.TradingService"),
-            patch("weather_forecast.trader.clob.ClobClientWrapper"),
-        ):
-            mock_build_redis.return_value = MagicMock()
-            mock_mon = MagicMock()
-            mock_mon.service_id = "price_monitor"
-            mock_mon_cls.return_value = mock_mon
-            mock_watcher = MagicMock()
-            mock_watcher.service_id = "position_watcher"
-            mock_watcher_cls.return_value = mock_watcher
-            asyncio.run(_build_services(_settings()))
-        args, _ = mock_watcher_cls.call_args
-        assert args[0] is mock_mon
-
     def test_sqlite_database_url_skips_postgres_service(self) -> None:
         """No ``PostgresService`` is registered on the sqlite dev/test path."""
         with (
             patch("weather_forecast.main.start_scheduler"),
             patch("weather_forecast.db.redis_client.build_redis") as mock_build_redis,
             patch("weather_forecast.services.position_monitor.PositionMonitorService"),
-            patch("weather_forecast.services.position_watcher.PositionWatcher"),
             patch("weather_forecast.services.telegrambot.OperatorBotService"),
             patch("weather_forecast.services.trading_service.TradingService"),
             patch("weather_forecast.trader.clob.ClobClientWrapper"),
@@ -200,7 +169,6 @@ class TestBuildServices:
             patch(
                 "weather_forecast.services.position_resolver.PositionResolverService"
             ) as mock_resolver_cls,
-            patch("weather_forecast.services.position_watcher.PositionWatcher"),
             patch("weather_forecast.services.telegrambot.OperatorBotService"),
             patch("weather_forecast.services.trading_service.TradingService") as mock_trade_cls,
             patch("weather_forecast.trader.clob.ClobClientWrapper"),

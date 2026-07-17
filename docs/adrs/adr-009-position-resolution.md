@@ -1,9 +1,10 @@
 # ADR-009: Position resolution architecture
 
-- **Status:** Accepted
+- **Status:** Accepted (watcher gating / STOPPED-when-empty lifecycle superseded by ADR-016)
 - **Date:** 2026-07-07
 - **Supersedes:** none
-- **Related:** T-061 (`docs/TRACKER.md`); ADR-008 (service abstraction)
+- **Superseded in part by:** ADR-016 (self-owned bus subscriptions + operational states; resolver stays `RUNNING` and publishes `waiting_for_positions` / `monitoring_positions`)
+- **Related:** T-061 (`docs/TRACKER.md`); ADR-008 (service abstraction); ADR-016
 
 ## Context
 

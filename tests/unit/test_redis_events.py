@@ -130,7 +130,7 @@ class TestFanOut:
     async def test_two_named_listeners_both_receive_the_same_event(
         self, bus: RedisEventBus
     ) -> None:
-        """Mirrors PositionWatcher + TelegramNotifier both subscribing to
+        """Mirrors monitor + TelegramNotifier both subscribing to
         position_opened: distinct names must each get their own copy."""
         watcher_seen: list[Any] = []
         notifier_seen: list[Any] = []

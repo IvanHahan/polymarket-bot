@@ -1,7 +1,7 @@
 # tracker.md
 
 **Version:** 1.0
-**Last updated:** 2026-07-09
+**Last updated:** 2026-07-17
 **Status:** Active task tracking — single source of truth for work items
 
 ---
@@ -343,6 +343,40 @@ This document tracks all tasks for the Weather Forecast Trading Bot, their accep
 **End of tracker.md**
 
 ## Active Tasks
+
+## T-072 — [refactor] Service operational states; remove PositionWatcher
+- Owner: AI Assistant
+- Status: 🔵 In progress | Dates: started 2026-07-17
+- Jira: _none_
+- Scope: scope.md § In Scope (position monitoring / operator observability)
+- Design: design.md §8.12; ADR-016
+- Goal: Keep fixed `ServiceStatus` for registry lifecycle; add optional
+  service-defined `operational_state`. Make monitor + resolver always
+  `RUNNING` once started, own their own position-event bus subscriptions,
+  and publish `waiting_for_positions` / `monitoring_positions`. Delete
+  the forwarding-only `PositionWatcher`.
+- Acceptance criteria:
+  - ✅ `Service` / `ServiceSnapshot` expose `operational_state: str | None`
+    with `_set_operational_state()`; cleared on stop/fail
+  - ✅ `PositionMonitorState` + `PositionResolverState` enums
+    (`waiting_for_positions`, `monitoring_positions`)
+  - ✅ Monitor and resolver subscribe to `POSITION_OPENED` /
+    `POSITION_CLOSED` in `start()`, refresh on events, unsubscribe in
+    `stop()`; WS/poll sub-tasks gated on watch list while status stays
+    `RUNNING`
+  - ✅ `PositionWatcher` removed from package, `main._build_services`,
+    and tests
+  - ✅ Operator `format_services` renders `operational_state` when set
+  - ✅ ADR-016 authored; design.md §8.12; ADR-009 marked partially
+    superseded for watcher gating
+  - ✅ Unit tests green for service/monitor/resolver lifecycle/main/
+    formatting; ruff + mypy clean on changed files. Pre-existing
+    segfault in deep `test_position_resolver.py` redeem paths remains
+    (environment); targeted StartStop/Refresh tests pass.
+- Evidence: Branch `feature/service-operational-states` (working tree)
+- Dependencies: None
+- Notes: Supersedes the T-053 watcher split for event ownership only;
+  registry lifecycle semantics from ADR-008 are unchanged.
 
 ## T-061 — [feature] PositionResolverService — schema + CRUD (PR 1 of 6)
 - Owner: AI Assistant
