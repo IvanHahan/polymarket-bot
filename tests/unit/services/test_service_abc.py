@@ -67,6 +67,7 @@ class TestServiceConstructor:
         assert svc.status == ServiceStatus.STOPPED
         assert svc.last_error is None
         assert svc.started_at is None
+        assert svc.operational_state is None
         assert svc.task is None
         assert not svc.is_paused
 
@@ -78,6 +79,15 @@ class TestServiceConstructor:
         assert not snap.is_paused
         assert snap.last_error is None
         assert snap.started_at is None
+        assert snap.operational_state is None
+
+    def test_set_operational_state(self) -> None:
+        svc = NoOpService("svc3")
+        svc._set_operational_state("waiting_for_positions")
+        assert svc.operational_state == "waiting_for_positions"
+        assert svc.snapshot().operational_state == "waiting_for_positions"
+        svc._set_operational_state(None)
+        assert svc.operational_state is None
 
 
 # ---------------------------------------------------------------------------
@@ -210,10 +220,12 @@ class TestServiceSnapshot:
         svc = NoOpService()
         await svc.start()
         await asyncio.sleep(0)
+        svc._set_operational_state("monitoring_positions")
         await svc.stop()
         snap = svc.snapshot()
         assert snap.status == ServiceStatus.STOPPED
         assert snap.started_at is None
+        assert snap.operational_state is None
 
     async def test_snapshot_after_failure(self) -> None:
         svc = FailingService()
@@ -223,3 +235,4 @@ class TestServiceSnapshot:
         snap = svc.snapshot()
         assert snap.status == ServiceStatus.FAILED
         assert snap.last_error is not None
+        assert snap.operational_state is None

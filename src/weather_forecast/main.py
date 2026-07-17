@@ -64,24 +64,19 @@ async def _build_services(
       ``position_opened`` / ``position_closed`` after each DB commit.
     - The Telegram operator bot (always enabled when configured).
     - The ``PositionMonitorService`` — always-on WebSocket price monitor.
-      ``_run`` refreshes the watch list from the DB on startup and blocks;
-      the WS runs as a sub-task only while there are positions to watch.
-    - The ``PositionResolverService`` (T-061) — periodic poll + (PR 4)
-      WebSocket trigger for Polymarket market resolution. Disabled
-      by default (``settings.position_resolver.enabled``); when
-      enabled, it stays in ``STOPPED`` until the first open position
-      triggers a refresh via the watcher.
-    - The ``PositionWatcher`` — always-on event-bus subscriber that
-      calls ``PositionMonitorService.refresh()`` and
-      ``PositionResolverService.refresh()`` on every
-      ``position_opened`` / ``position_closed`` event. Registered
-      after the monitor and resolver so they have refreshed before
-      events start flowing.
+      Subscribes to ``position_opened`` / ``position_closed`` itself,
+      refreshes the watch list from the DB on startup and on each
+      event, and runs the WS as a sub-task only while there are
+      positions to watch (``waiting_for_positions`` vs
+      ``monitoring_positions`` operational states).
+    - The ``PositionResolverService`` (T-061) — always-on periodic
+      poll + (PR 4) WebSocket trigger for Polymarket market
+      resolution. Same self-owned bus subscription and operational
+      states as the monitor; the poll sub-task only runs while the
+      watch list is non-empty.
 
     Order matters for ``start_all`` / ``stop_all`` — first registered
-    starts first, last registered stops first. The watcher is
-    registered after the monitor and resolver so their sub-tasks stop
-    first on shutdown.
+    starts first, last registered stops first.
 
     Returns:
         The populated :class:`ServiceRegistry`. ``amain`` drives its
@@ -97,7 +92,6 @@ async def _build_services(
     from weather_forecast.services.position_enricher import PositionEnricher
     from weather_forecast.services.position_monitor import PositionMonitorService
     from weather_forecast.services.position_resolver import PositionResolverService
-    from weather_forecast.services.position_watcher import PositionWatcher
     from weather_forecast.services.postgres_service import PostgresService
     from weather_forecast.services.redeemer import MockRedeemer, Redeemer, Web3Redeemer
     from weather_forecast.services.redis_service import RedisService
@@ -203,7 +197,6 @@ async def _build_services(
         settings.position_resolver, gamma, redeemer, redis=redis, postgres=postgres
     )
     services.register(resolver)
-    services.register(PositionWatcher(monitor, resolver))
     return services
 
 

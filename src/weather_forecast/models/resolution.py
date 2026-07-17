@@ -24,9 +24,7 @@ Lifecycle
 3. A :class:`PositionResolutionEvent` is built from the aggregated leg
    outcomes and emitted on the bus under :attr:`EventType.POSITION_RESOLVED`.
    The same event is also emitted under :attr:`EventType.POSITION_CLOSED`
-   so the existing :class:`~weather_forecast.services.position_watcher.PositionWatcher`
-   refreshes the price monitor's watch list (no behavior change to
-   that path).
+   so the position monitor and resolver refresh their watch lists.
 
 Edge cases
 ----------

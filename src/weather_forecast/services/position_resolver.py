@@ -38,12 +38,12 @@ PR 4 scope (this commit)
   position is already ``closed`` and is filtered out at the top of
   :meth:`_check_position`).
 
-- The service is gated only on the existence of at least one open
-  position (mirrors :class:`PositionMonitorService`). The master
-  kill switch was removed — the watch-list gate is enough to keep
-  the service idle when there's no work to do. The
-  :class:`PositionWatcher` triggers a :meth:`refresh` on every
-  ``POSITION_OPENED`` / ``POSITION_CLOSED`` event.
+- The service is always-on once started (``ServiceStatus.RUNNING``).
+  The poll sub-task is gated on a non-empty watch list; the service
+  publishes :class:`PositionResolverState` via ``operational_state``
+  (``waiting_for_positions`` vs ``monitoring_positions``). It owns
+  its own ``POSITION_OPENED`` / ``POSITION_CLOSED`` bus subscriptions
+  and calls :meth:`refresh` on each.
 
 What is NOT in PR 4
 -------------------
@@ -59,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
@@ -67,7 +68,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.db import async_connection, position_lock
 from weather_forecast.db.position_crud import PositionCrud
-from weather_forecast.events import EventType, get_bus
+from weather_forecast.events import EventType, Listener, get_bus
 from weather_forecast.models.position import CloseReason
 from weather_forecast.models.resolution import MarketResolution, PositionResolutionEvent
 from weather_forecast.services.redeemer import Redeemer, RedeemError
@@ -90,13 +91,12 @@ if TYPE_CHECKING:
 class ResolverConfig(BaseSettings):
     """Configuration for the :class:`PositionResolverService`.
 
-    The resolver has no master kill switch: it is always on. It
-    only does work when the watch list is non-empty (at least one
-    open position); otherwise the service stays in ``STOPPED`` and
-    consumes no resources. The :class:`PositionWatcher` calls
-    :meth:`refresh` on every ``POSITION_OPENED`` / ``POSITION_CLOSED``
-    bus event so the resolver transitions to ``RUNNING`` within one
-    event-bus round-trip when the first position opens.
+    The resolver has no master kill switch: once started it stays
+    ``RUNNING``. Work (the poll sub-task) only runs when the watch
+    list is non-empty; otherwise the service publishes
+    :attr:`PositionResolverState.WAITING_FOR_POSITIONS` and
+    consumes no poll resources. It owns its own
+    ``POSITION_OPENED`` / ``POSITION_CLOSED`` bus subscriptions.
 
     Attributes:
         poll_interval_seconds: How often the safety-net Gamma poll
@@ -120,6 +120,18 @@ class ResolverConfig(BaseSettings):
     poll_interval_seconds: int = Field(default=900, ge=1)
     redeem_on_resolution: bool = True
     redeem_retry_delays: list[float] = Field(default_factory=lambda: [1.0, 4.0, 16.0])
+
+
+class PositionResolverState(StrEnum):
+    """Operational states for :class:`PositionResolverService`.
+
+    Layered on top of the fixed :class:`ServiceStatus` lifecycle:
+    the service stays ``RUNNING`` once started; these values describe
+    whether the resolution poll is idle or actively watching markets.
+    """
+
+    WAITING_FOR_POSITIONS = "waiting_for_positions"
+    MONITORING_POSITIONS = "monitoring_positions"
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +191,7 @@ class PositionResolverService(Service):
         self._gamma = gamma
         self._redeemer = redeemer
         self._bus = get_bus()
+        self._listeners: list[Listener] = []
         self._redis = redis
         self._postgres = postgres
         self._positions_by_condition: dict[str, list[Position]] = {}
@@ -208,39 +221,40 @@ class PositionResolverService(Service):
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
-        """Start the resolver: load positions, start the poll sub-task.
+        """Start the resolver: subscribe to bus events and refresh once.
 
-        The service has no master kill switch. It only enters
-        ``RUNNING`` when the watch list is non-empty; otherwise it
-        stays in ``STOPPED`` and consumes no resources. The
-        :class:`PositionWatcher` triggers a :meth:`refresh` on every
-        position event so a newly-opened position brings the
-        resolver online within one event-bus round-trip.
+        Always marks ``RUNNING``. The poll sub-task is gated by the
+        watch list; empty → ``WAITING_FOR_POSITIONS``, non-empty →
+        ``MONITORING_POSITIONS``.
         """
         if self._status in (ServiceStatus.RUNNING, ServiceStatus.STARTING):
             return
         self._mark_starting()
-
-        await self._load_and_rebuild()
-
-        if not self._positions_by_condition:
-            self._mark_stopped()
-            logger.info("PositionResolver: no open positions; staying stopped until first open")
-            return
-
-        if self._config.poll_interval_seconds > 0:
-            self._start_poll_loop()
+        self._bus.set_loop()
+        self._listeners = [
+            self._bus.add_listener(
+                "Position Resolver", EventType.POSITION_OPENED, self._on_position_change
+            ),
+            self._bus.add_listener(
+                "Position Resolver", EventType.POSITION_CLOSED, self._on_position_change
+            ),
+        ]
+        await self.refresh()
         self._mark_running()
         logger.info(
-            "PositionResolver: started ({} condition(s), poll every {}s)",
+            "PositionResolver: started ({} condition(s), poll every {}s, state={})",
             len(self._positions_by_condition),
             self._config.poll_interval_seconds,
+            self.operational_state,
         )
 
     async def stop(self) -> None:
-        """Stop the resolver: stop the poll sub-task and mark stopped."""
+        """Stop the resolver: unsubscribe, stop poll, mark stopped."""
         if self._status in (ServiceStatus.STOPPED, ServiceStatus.PAUSED):
             return
+        for listener in self._listeners:
+            self._bus.remove_listener(listener)
+        self._listeners.clear()
         await self._stop_poll_loop()
         self._positions_by_condition = {}
         self._unknown_emitted.clear()
@@ -252,57 +266,47 @@ class PositionResolverService(Service):
         """Unused — :meth:`start` and :meth:`stop` are overridden directly."""
         raise NotImplementedError
 
+    async def _on_position_change(self, _payload: Any) -> None:
+        """Reload the watch list on ``position_opened`` / ``position_closed``."""
+        try:
+            await self.refresh()
+        except Exception:  # noqa: BLE001
+            logger.exception("PositionResolver: refresh() failed on position event")
+
     # ------------------------------------------------------------------
-    # Public refresh hook (consumed by PositionWatcher)
+    # Public refresh hook (startup + bus events)
     # ------------------------------------------------------------------
 
     async def refresh(self) -> None:
-        """Reload the watch list from the DB and gate start/stop on the result.
+        """Reload the watch list from the DB and gate the poll sub-task.
 
-        Called by :class:`PositionWatcher` on
-        ``POSITION_OPENED`` / ``POSITION_CLOSED`` bus events. The
-        refresh reloads the watch list, then drives a start/stop
-        transition when the existence of the watch list changes
-        (mirrors :meth:`PositionMonitorService.refresh`).
+        Called on startup and on every ``POSITION_OPENED`` /
+        ``POSITION_CLOSED`` bus event.
 
-        - Watch list was empty, now non-empty: start the poll.
-        - Watch list was non-empty, now empty: stop the poll.
+        - Watch list non-empty: start the poll, set
+          ``MONITORING_POSITIONS``.
+        - Watch list empty: stop the poll, set
+          ``WAITING_FOR_POSITIONS``.
 
         Idempotent: a no-op when the watch-list state is unchanged.
-        On DB error the existing watch list is kept and the service
-        state is not changed.
+        On DB error the existing watch list and operational state are
+        kept. The service remains ``RUNNING`` either way.
         """
-        had_positions = bool(self._positions_by_condition)
         await self._load_and_rebuild()
         has_positions = bool(self._positions_by_condition)
 
-        if has_positions and not had_positions and self._status == ServiceStatus.STOPPED:
+        if has_positions:
             if self._config.poll_interval_seconds > 0:
-                self._mark_starting()
                 self._start_poll_loop()
-                self._mark_running()
-                logger.info(
-                    "PositionResolver: started ({} condition(s), poll every {}s)",
-                    len(self._positions_by_condition),
-                    self._config.poll_interval_seconds,
-                )
-        elif (
-            not has_positions
-            and had_positions
-            and self._status
-            in (
-                ServiceStatus.RUNNING,
-                ServiceStatus.STARTING,
-            )
-        ):
-            await self._stop_poll_loop()
-            self._mark_stopped()
-            logger.info("PositionResolver: no open positions; stopped")
-        else:
+            self._set_operational_state(PositionResolverState.MONITORING_POSITIONS)
             logger.debug(
-                "PositionResolver: watch list rebuilt ({} condition(s))",
+                "PositionResolver: monitoring {} condition(s)",
                 len(self._positions_by_condition),
             )
+        else:
+            await self._stop_poll_loop()
+            self._set_operational_state(PositionResolverState.WAITING_FOR_POSITIONS)
+            logger.debug("PositionResolver: waiting for positions")
 
     # ------------------------------------------------------------------
     # Read-only state (for tests + future status screen)
@@ -672,12 +676,11 @@ class PositionResolverService(Service):
                 resolved_at=datetime.now(UTC),
             )
             self._bus.emit(EventType.POSITION_RESOLVED, event.model_dump())
-            # Re-emit under POSITION_CLOSED so the existing
-            # PositionWatcher → monitor.refresh() chain drops the WS
-            # subscription. The token_id / condition_id in the payload
-            # are the resolved market's; the existing watcher's _on_change
-            # ignores the payload and just calls monitor.refresh() so
-            # the value doesn't matter.
+            # Re-emit under POSITION_CLOSED so the monitor (and this
+            # resolver) refresh their watch lists and drop the WS /
+            # poll work for the resolved position. The token_id /
+            # condition_id in the payload are the resolved market's;
+            # both services ignore the payload and reload from the DB.
             self._bus.emit(
                 EventType.POSITION_CLOSED,
                 {
@@ -851,7 +854,7 @@ class PositionResolverService(Service):
             await conn.commit()
 
 
-__all__ = ["PositionResolverService", "ResolverConfig"]
+__all__ = ["PositionResolverService", "PositionResolverState", "ResolverConfig"]
 
 
 def _unused_marker(_x: Any) -> None:  # pragma: no cover

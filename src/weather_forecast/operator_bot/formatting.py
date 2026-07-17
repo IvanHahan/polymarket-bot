@@ -219,8 +219,9 @@ def format_services(services: list[ServiceSnapshot]) -> str:
 
     Each registered service is shown with an icon that reflects its
     effective state (paused / running / starting / stopped / failed), its
-    name and status word, the start time (if it ever reached ``RUNNING``),
-    and — if the service is ``FAILED`` — a short error excerpt.
+    name and status word, an optional service-defined operational
+    state, the start time (if it ever reached ``RUNNING``), and —
+    if the service is ``FAILED`` — a short error excerpt.
 
     Args:
         services: Service snapshots (from ``ServiceRegistry.get_status()``).
@@ -250,6 +251,8 @@ def format_services(services: list[ServiceSnapshot]) -> str:
             icon = "⚪"  # stopped
         lines.append(f"{icon} *{escape_md2(s.name)}* \\({escape_md2(effective)}\\)")
         lines.append(f"   id: `{escape_md2(s.service_id)}`")
+        if s.operational_state:
+            lines.append(f"   state: `{escape_md2(s.operational_state)}`")
         if s.started_at is not None:
             lines.append(f"   started: {_fmt_dt(s.started_at)}")
         if s.last_error:

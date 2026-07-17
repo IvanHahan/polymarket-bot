@@ -6,9 +6,10 @@ message to the operator's Telegram chat via :class:`OperatorBot`.
 
 Lifecycle
 ---------
-Always-on subscriber (same pattern as :class:`PositionWatcher`):
-``_run`` subscribes to both events, marks ``RUNNING``, and blocks until
-cancelled. The ``finally`` block unsubscribes on shutdown.
+Always-on subscriber (same pattern as the position monitor /
+resolver bus listeners): ``_run`` subscribes to both events, marks
+``RUNNING``, and blocks until cancelled. The ``finally`` block
+unsubscribes on shutdown.
 
 Both handlers create a short-lived DB connection, fetch the position,
 format the message, and call ``bot.send_message()``. Connection errors

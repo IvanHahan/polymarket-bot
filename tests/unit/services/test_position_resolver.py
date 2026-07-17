@@ -1,16 +1,18 @@
 """Unit tests for the PositionResolverService (T-061).
 
-The resolver has no master kill switch — it is always on and
-stays in ``STOPPED`` when the watch list is empty. The tests
-cover:
+The resolver has no master kill switch — once started it stays
+``RUNNING``. The poll sub-task is gated on a non-empty watch list;
+the service publishes :class:`PositionResolverState` operational
+states and owns its own ``position_opened`` / ``position_closed``
+bus subscriptions. The tests cover:
 
 - Construction with default config (no ``enabled`` field).
-- Start when the watch list is empty: service stays STOPPED.
-- Start when the watch list has positions: service runs.
-- Stop cancels the poll sub-task cleanly.
+- Start when the watch list is empty: RUNNING + waiting, no poll.
+- Start when the watch list has positions: RUNNING + monitoring.
+- Stop cancels the poll sub-task cleanly and unsubscribes.
 - The periodic poll iterates at the configured cadence and updates
   ``last_poll_at`` + ``watch_list_size``.
-- :meth:`refresh` reloads the watch list (used by the watcher in PR 4).
+- :meth:`refresh` reloads the watch list and gates the poll task.
 
 DB and time are mocked. The poll sub-task uses ``asyncio.sleep``,
 which is patched to fire immediately so the test doesn't have to
@@ -34,6 +36,7 @@ from weather_forecast.models.resolution import MarketResolution
 from weather_forecast.services import ServiceStatus
 from weather_forecast.services.position_resolver import (
     PositionResolverService,
+    PositionResolverState,
     ResolverConfig,
 )
 
@@ -353,11 +356,13 @@ class TestStartStop:
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
+                assert svc.operational_state == PositionResolverState.MONITORING_POSITIONS
                 assert svc.watch_list_size == 2
                 assert svc._poll_task is not None
                 assert not svc._poll_task.done()
             finally:
                 await svc.stop()
+        assert svc.operational_state is None
 
     async def test_stop_cancels_poll_task(self) -> None:
         pos = _position(legs=[_leg(condition_id="cond-A")])
@@ -370,38 +375,45 @@ class TestStartStop:
             assert svc._poll_task is None
             assert svc.watch_list_size == 0
 
-    async def test_db_error_on_start_keeps_service_stopped(self) -> None:
+    async def test_db_error_on_start_stays_running_waiting(self) -> None:
         """A DB error on the initial load must not crash the service.
 
-        The current skeleton keeps the existing watch list (empty)
-        and does not mark the service RUNNING.
+        The loader keeps the existing watch list (empty); the service
+        still marks ``RUNNING`` with ``WAITING_FOR_POSITIONS``.
         """
         with _patched_db_raising():
             svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
-            # _load_and_rebuild catches the exception and returns; the
-            # service then sees an empty watch list and stays STOPPED
-            # (per the new "no positions = no work" gate).
-            assert svc.status == ServiceStatus.STOPPED
+            assert svc.status == ServiceStatus.RUNNING
+            assert svc.operational_state == PositionResolverState.WAITING_FOR_POSITIONS
             assert svc.watch_list_size == 0
             assert svc._poll_task is None
             await svc.stop()
 
-    async def test_start_with_no_open_positions_stays_stopped(self) -> None:
-        """Empty DB → no watch list → service stays STOPPED.
-
-        Mirrors the monitor: no work to do, no resources held. The
-        watcher will call ``refresh()`` when the first position opens.
-        """
+    async def test_start_with_no_open_positions_stays_running_waiting(self) -> None:
+        """Empty DB → no watch list → RUNNING but waiting, no poll task."""
         with _patched_db([]):
             svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
-                assert svc.status == ServiceStatus.STOPPED
+                assert svc.status == ServiceStatus.RUNNING
+                assert svc.operational_state == PositionResolverState.WAITING_FOR_POSITIONS
                 assert svc.watch_list_size == 0
                 assert svc._poll_task is None
             finally:
                 await svc.stop()
+
+    async def test_start_subscribes_to_bus_and_stop_unsubscribes(self) -> None:
+        with _patched_db([]):
+            svc = PositionResolverService(ResolverConfig(), _fake_gamma())
+            await svc.start()
+            try:
+                assert len(svc._bus.subscribers("position_opened")) == 1
+                assert len(svc._bus.subscribers("position_closed")) == 1
+            finally:
+                await svc.stop()
+            assert len(svc._bus.subscribers("position_opened")) == 0
+            assert len(svc._bus.subscribers("position_closed")) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -488,7 +500,7 @@ class TestPollBehaviour:
 
 
 # ---------------------------------------------------------------------------
-# Refresh hook (used by PositionWatcher — T-061)
+# Refresh hook (startup + self-owned bus events)
 # ---------------------------------------------------------------------------
 
 
@@ -505,14 +517,13 @@ class TestRefresh:
             await svc.start()
             try:
                 assert svc.watch_list_size == 1
-            finally:
-                # Simulate a state change: DB now has pos2 instead.
                 with _patched_db([pos2]):
                     await svc.refresh()
                 assert svc.watch_list_size == 1
-                # The condition has changed from cond-A to cond-B.
                 assert "cond-B" in svc._positions_by_condition
                 assert "cond-A" not in svc._positions_by_condition
+            finally:
+                await svc.stop()
 
     async def test_refresh_db_error_keeps_existing_watch_list(self) -> None:
         pos = _position(legs=[_leg(condition_id="cond-A")])
@@ -521,51 +532,49 @@ class TestRefresh:
             await svc.start()
             try:
                 assert svc.watch_list_size == 1
+                assert svc.operational_state == PositionResolverState.MONITORING_POSITIONS
                 # Now the DB raises; refresh must keep the existing watch list.
                 with _patched_db_raising():
                     await svc.refresh()
                 assert svc.watch_list_size == 1
                 assert "cond-A" in svc._positions_by_condition
+                assert svc.operational_state == PositionResolverState.MONITORING_POSITIONS
             finally:
                 await svc.stop()
 
-    async def test_refresh_starts_service_when_first_position_appears(self) -> None:
-        """Empty DB → refresh after a position is opened → service starts.
-
-        Mirrors the monitor's lifecycle: refresh() drives start() when
-        the watch list transitions from empty to non-empty.
-        """
+    async def test_refresh_starts_poll_when_first_position_appears(self) -> None:
+        """Empty DB → refresh after a position opens → poll starts."""
         pos = _position(legs=[_leg(condition_id="cond-A")])
-        # First DB: empty. Service stays STOPPED.
         with _patched_db([]):
             svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
-                assert svc.status == ServiceStatus.STOPPED
+                assert svc.status == ServiceStatus.RUNNING
+                assert svc.operational_state == PositionResolverState.WAITING_FOR_POSITIONS
                 assert svc.watch_list_size == 0
-                # Now the watcher fires refresh() because a position opened.
                 with _patched_db([pos]):
                     await svc.refresh()
-                # The watch list is now non-empty → service must be RUNNING.
                 assert svc.watch_list_size == 1
                 assert svc.status == ServiceStatus.RUNNING
+                assert svc.operational_state == PositionResolverState.MONITORING_POSITIONS
                 assert svc._poll_task is not None
             finally:
                 await svc.stop()
 
-    async def test_refresh_stops_service_when_last_position_closes(self) -> None:
-        """A position is closed → refresh → service stops (no work to do)."""
+    async def test_refresh_stops_poll_when_last_position_closes(self) -> None:
+        """Last position closes → refresh → poll stops, still RUNNING."""
         pos = _position(legs=[_leg(condition_id="cond-A")])
         with _patched_db([pos]):
             svc = PositionResolverService(ResolverConfig(), _fake_gamma())
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
-                # Last position closes; DB now empty.
+                assert svc.operational_state == PositionResolverState.MONITORING_POSITIONS
                 with _patched_db([]):
                     await svc.refresh()
                 assert svc.watch_list_size == 0
-                assert svc.status == ServiceStatus.STOPPED
+                assert svc.status == ServiceStatus.RUNNING
+                assert svc.operational_state == PositionResolverState.WAITING_FOR_POSITIONS
                 assert svc._poll_task is None
             finally:
                 await svc.stop()

@@ -720,6 +720,10 @@ class TestGetMarket:
     422 for hex ``condition_id`` values, treating them as integers).
     Successful responses are lists of one-or-more market objects
     (or empty when the condition is not in the index).
+
+    Settled markets require a second query with ``closed=true``
+    because Gamma defaults to ``closed=false`` and hides them from
+    the bare ``condition_ids`` lookup.
     """
 
     @staticmethod
@@ -886,6 +890,11 @@ class TestGetMarket:
                 }
             )
         )
+        # Active query misses → closed=true fallback also empty.
+        respx.get(
+            f"{GAMMA_API_BASE}/markets",
+            params={"condition_ids": "c-request", "closed": "true"},
+        ).mock(return_value=httpx.Response(200, json=[]))
         client = GammaClient()
         result = client.get_market("c-request")
         assert result is not None
@@ -894,13 +903,18 @@ class TestGetMarket:
 
     @respx.mock
     def test_empty_list_returns_not_found(self) -> None:
-        """An empty list response means the condition is not in
-        Gamma's index. Return a not-found resolution so the resolver
-        can debounce and emit POSITION_RESOLUTION_UNKNOWN after a
-        few consecutive not-found polls."""
+        """An empty list on both the active and closed queries means
+        the condition is not in Gamma's index. Return a not-found
+        resolution so the resolver can debounce and emit
+        POSITION_RESOLUTION_UNKNOWN after a few consecutive
+        not-found polls."""
         respx.get(f"{GAMMA_API_BASE}/markets", params={"condition_ids": "c-gone"}).mock(
             return_value=httpx.Response(200, json=[])
         )
+        respx.get(
+            f"{GAMMA_API_BASE}/markets",
+            params={"condition_ids": "c-gone", "closed": "true"},
+        ).mock(return_value=httpx.Response(200, json=[]))
         client = GammaClient()
         result = client.get_market("c-gone")
         assert result is not None
@@ -908,6 +922,40 @@ class TestGetMarket:
         assert result.not_found is True
         assert result.closed is False
         assert result.winning_outcome is None
+
+    @respx.mock
+    def test_closed_market_found_via_closed_true_fallback(self) -> None:
+        """Regression: Gamma defaults ``closed=false``, so a settled
+        market is invisible to a bare ``condition_ids`` query. The
+        client must retry with ``closed=true`` or every resolved
+        market is misclassified as ``not_found`` and never redeemed.
+        """
+        # Register the more-specific closed=true route first so respx
+        # does not let the bare condition_ids route swallow it.
+        respx.get(
+            f"{GAMMA_API_BASE}/markets",
+            params={"condition_ids": "0xee70d0", "closed": "true"},
+        ).mock(
+            return_value=self._mock_list(
+                {
+                    "conditionId": "0xee70d0",
+                    "closed": True,
+                    "outcomes": '["Yes", "No"]',
+                    "outcomePrices": '["0.00", "1.00"]',
+                    "endDate": "2026-07-10T12:00:00Z",
+                }
+            )
+        )
+        respx.get(f"{GAMMA_API_BASE}/markets", params={"condition_ids": "0xee70d0"}).mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        client = GammaClient()
+        result = client.get_market("0xee70d0")
+        assert result is not None
+        assert result.not_found is False
+        assert result.closed is True
+        assert result.winning_outcome == "NO"
+        assert result.invalid is False
 
     @respx.mock
     def test_http_404_returns_none(self) -> None:

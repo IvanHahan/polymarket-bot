@@ -1,10 +1,11 @@
 """Unit tests for the WebSocket price monitor service (T-049, T-052, T-059).
 
-The monitor owns the WebSocket lifecycle and the watch list, both driven
-by :meth:`PositionMonitorService.refresh` (a DB reload + WS sub-task
-gate). The event-bus subscription lives in the companion
-:class:`~weather_forecast.services.position_watcher.PositionWatcher`
-(see ``test_position_watcher.py``).
+The monitor owns the WebSocket lifecycle, the watch list, and its own
+``position_opened`` / ``position_closed`` bus subscriptions. Both are
+driven by :meth:`PositionMonitorService.refresh` (a DB reload + WS
+sub-task gate). While ``RUNNING``, the service publishes
+:class:`PositionMonitorState` operational states
+(``waiting_for_positions`` / ``monitoring_positions``).
 
 T-059: the monitor's watch list is now a dict of :class:`Position`
 instead of the legacy ``PositionWatch`` dataclass. Each position
@@ -30,6 +31,7 @@ from weather_forecast.models.position import Position, PositionLeg
 from weather_forecast.services import ServiceStatus
 from weather_forecast.services.position_monitor import (
     PositionMonitorService,
+    PositionMonitorState,
     PriceMonitorConfig,
     _extract_price_updates,
     _leg_gross_pnl,
@@ -505,38 +507,44 @@ class TestServiceLifecycle:
             try:
                 assert svc.status == ServiceStatus.RUNNING
                 assert svc.has_positions is True
+                assert svc.operational_state == PositionMonitorState.MONITORING_POSITIONS
+                assert svc._ws_task is not None
             finally:
                 await svc.stop()
         assert svc.status == ServiceStatus.STOPPED
+        assert svc.operational_state is None
 
-    async def test_start_with_no_positions_stays_stopped(self) -> None:
+    async def test_start_with_no_positions_stays_running_waiting(self) -> None:
         with _patched_db([]), _ws_cm([[]]):
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
-                assert svc.status == ServiceStatus.STOPPED
+                assert svc.status == ServiceStatus.RUNNING
                 assert svc.has_positions is False
+                assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
                 # WS sub-task should not have been started
                 assert svc._ws_task is None
             finally:
                 await svc.stop()
 
-    async def test_db_error_during_start_stays_stopped(self) -> None:
+    async def test_db_error_during_start_stays_running_waiting(self) -> None:
         with _patched_db_raising(), _ws_cm([[]]):
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             try:
-                assert svc.status == ServiceStatus.STOPPED
+                assert svc.status == ServiceStatus.RUNNING
                 assert svc.has_positions is False
+                assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
             finally:
                 await svc.stop()
 
-    async def test_refresh_transitions_to_running_when_positions_appear(self) -> None:
+    async def test_refresh_starts_ws_when_positions_appear(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([]), _ws_cm([[]]):
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
-            assert svc.status == ServiceStatus.STOPPED
+            assert svc.status == ServiceStatus.RUNNING
+            assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
             assert svc.has_positions is False
         # Now positions appear — simulate a position_opened event.
         with _patched_db([pos]), _ws_cm([[]]):
@@ -544,21 +552,53 @@ class TestServiceLifecycle:
             try:
                 assert svc.status == ServiceStatus.RUNNING
                 assert svc.has_positions is True
+                assert svc.operational_state == PositionMonitorState.MONITORING_POSITIONS
+                assert svc._ws_task is not None
             finally:
                 await svc.stop()
 
-    async def test_refresh_transitions_to_stopped_when_positions_vanish(self) -> None:
+    async def test_refresh_stops_ws_when_positions_vanish(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):
             svc = PositionMonitorService(PriceMonitorConfig())
             await svc.start()
             assert svc.status == ServiceStatus.RUNNING
+            assert svc.operational_state == PositionMonitorState.MONITORING_POSITIONS
         # Now positions vanish — simulate a position_closed event.
         with _patched_db([]), _ws_cm([[]]):
             await svc.refresh()
             try:
-                assert svc.status == ServiceStatus.STOPPED
+                assert svc.status == ServiceStatus.RUNNING
                 assert svc.has_positions is False
+                assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
+                assert svc._ws_task is None
+            finally:
+                await svc.stop()
+
+    async def test_start_subscribes_to_bus_and_stop_unsubscribes(self) -> None:
+        with _patched_db([]), _ws_cm([[]]):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            try:
+                assert len(svc._bus.subscribers("position_opened")) == 1
+                assert len(svc._bus.subscribers("position_closed")) == 1
+            finally:
+                await svc.stop()
+            assert len(svc._bus.subscribers("position_opened")) == 0
+            assert len(svc._bus.subscribers("position_closed")) == 0
+
+    async def test_bus_position_opened_triggers_refresh(self) -> None:
+        pos = _position(legs=[_leg(token_id="tk-1")])
+        with _patched_db([]), _ws_cm([[]]):
+            svc = PositionMonitorService(PriceMonitorConfig())
+            await svc.start()
+            assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
+        with _patched_db([pos]), _ws_cm([[]]):
+            try:
+                svc._bus.emit("position_opened", {"position_id": 1})
+                await asyncio.sleep(0.05)
+                assert svc.has_positions is True
+                assert svc.operational_state == PositionMonitorState.MONITORING_POSITIONS
             finally:
                 await svc.stop()
 
