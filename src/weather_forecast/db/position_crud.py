@@ -489,11 +489,14 @@ class PositionCrud:
         """Mark a single leg as resolved by a Polymarket market resolution.
 
         Sets the leg's ``resolution_outcome``, ``payout_usdc``, and
-        ``simulated`` fields, transitions its status to ``"closed"``,
-        and stamps ``closed_at``. The position aggregate is **not**
-        touched here — the caller is expected to follow up with
-        :meth:`maybe_close` so the position row updates in a single
-        batch with the leg writes.
+        ``simulated`` fields, stamps ``exit_price`` to the binary
+        settlement mark (``1.0`` won / ``0.0`` lost or invalid) so
+        :attr:`~weather_forecast.models.position.PositionLeg.net_pnl`
+        is computable for resolved legs, transitions status to
+        ``"closed"``, and stamps ``closed_at``. The position aggregate
+        is **not** touched here — the caller is expected to follow up
+        with :meth:`maybe_close` so the position row updates in a
+        single batch with the leg writes.
 
         Idempotent (T-061): the ``AND status = 'open'`` clause makes
         the update a no-op for already-closed legs, so a re-run of
@@ -520,17 +523,24 @@ class PositionCrud:
                 the operator's signal to distinguish simulated vs
                 real USDC movements in the status screen.
         """
+        # Binary settlement marks: a winning CTF token redeems at $1,
+        # a losing token is worth $0. ``invalid`` uses 0.0 so net_pnl
+        # is defined rather than None (operator still reviews via
+        # RESOLUTION_UNKNOWN / resolution_outcome).
+        exit_price = 1.0 if outcome == "won" else 0.0
         await self._execute(
             """
             UPDATE position_legs
             SET status = 'closed',
                 closed_at = CURRENT_TIMESTAMP,
+                exit_price = ?,
+                current_price = ?,
                 resolution_outcome = ?,
                 payout_usdc = ?,
                 simulated = ?
             WHERE id = ? AND status = 'open'
             """,
-            (outcome, payout_usdc, int(simulated), leg_id),
+            (exit_price, exit_price, outcome, payout_usdc, int(simulated), leg_id),
         )
 
     async def get_open_positions_by_condition(self, condition_id: str) -> list[Position]:

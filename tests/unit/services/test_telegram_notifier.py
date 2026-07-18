@@ -88,6 +88,34 @@ class TestOnResolved:
         finally:
             await notifier.stop()
 
+    async def test_closed_handler_skips_resolution_reason(self) -> None:
+        """POSITION_CLOSED with reason=resolution must not Telegram-
+        notify — POSITION_RESOLVED already covers settlement for the
+        operator. Watch-list consumers still receive the bus event.
+        """
+        notifier = TelegramNotifier(_make_bot())
+        await notifier._on_closed(
+            {
+                "position_id": 12,
+                "token_id": "tok",
+                "condition_id": "0xab35db",
+                "reason": "resolution",
+            }
+        )
+        notifier._bot.send_message.assert_not_awaited()
+
+    async def test_closed_handler_skips_resolution_enum_reason(self) -> None:
+        from weather_forecast.models.position import CloseReason
+
+        notifier = TelegramNotifier(_make_bot())
+        await notifier._on_closed(
+            {
+                "position_id": 12,
+                "reason": CloseReason.RESOLUTION,
+            }
+        )
+        notifier._bot.send_message.assert_not_awaited()
+
     async def test_handles_lost_outcome(self) -> None:
         notifier = TelegramNotifier(_make_bot())
         await _start_and_wait(notifier)

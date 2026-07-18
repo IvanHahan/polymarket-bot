@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from weather_forecast.db.async_connection import db_connection
 from weather_forecast.db.position_crud import PositionCrud
 from weather_forecast.events import EventType, Listener, get_bus
+from weather_forecast.models.position import CloseReason
 from weather_forecast.operator_bot.formatting import escape_md2
 from weather_forecast.services.service import Service
 
@@ -154,7 +155,26 @@ class TelegramNotifier(Service):
             logger.exception("TelegramNotifier: failed to notify open #{}", position_id)
 
     async def _on_closed(self, payload: Any) -> None:
-        """Query the position and send a close notification."""
+        """Query the position and send a close notification.
+
+        Resolution closes are skipped here: the resolver also emits
+        :attr:`EventType.POSITION_RESOLVED`, and
+        :meth:`_on_resolved` is the operator-facing message for that
+        path. Emitting both produced a confusing pair of messages
+        (generic "closed (market resolution)" with P&L N/A plus the
+        proper Resolved won/lost payout line). ``POSITION_CLOSED`` is
+        still emitted for watch-list refresh; only the Telegram
+        notification is suppressed.
+        """
+        if isinstance(payload, dict):
+            reason = payload.get("reason")
+            if reason == CloseReason.RESOLUTION or reason == CloseReason.RESOLUTION.value:
+                logger.debug(
+                    "TelegramNotifier: skipping closed notification for resolution "
+                    "(POSITION_RESOLVED covers it)"
+                )
+                return
+
         position_id = _extract_id(payload)
         if position_id is None:
             logger.warning("TelegramNotifier: invalid closed payload {!r}", payload)
