@@ -332,7 +332,8 @@ class TestMarkResolvedLeg:
         leg_id = pos.legs[0].id
         await crud.mark_resolved_leg(leg_id, "won", payout_usdc=10.0)
         cur = await conn.execute(
-            "SELECT status, resolution_outcome, payout_usdc, closed_at "
+            "SELECT status, resolution_outcome, payout_usdc, closed_at, "
+            "exit_price, current_price "
             "FROM position_legs WHERE id = ?",
             (leg_id,),
         )
@@ -341,18 +342,23 @@ class TestMarkResolvedLeg:
         assert row["resolution_outcome"] == "won"
         assert row["payout_usdc"] == 10.0
         assert row["closed_at"] is not None
+        assert row["exit_price"] == 1.0
+        assert row["current_price"] == 1.0
 
     async def test_losing_leg_records_zero_payout(self, crud: PositionCrud, conn: Any) -> None:
         pos = await crud.create(run_id="r1", legs=[_sample_leg()])
         await crud.mark_resolved_leg(pos.legs[0].id, "lost", payout_usdc=0.0)
         cur = await conn.execute(
-            "SELECT status, resolution_outcome, payout_usdc FROM position_legs WHERE id = ?",
+            "SELECT status, resolution_outcome, payout_usdc, exit_price, current_price "
+            "FROM position_legs WHERE id = ?",
             (pos.legs[0].id,),
         )
         row = await cur.fetchone()
         assert row["status"] == "closed"
         assert row["resolution_outcome"] == "lost"
         assert row["payout_usdc"] == 0.0
+        assert row["exit_price"] == 0.0
+        assert row["current_price"] == 0.0
 
     async def test_invalid_market_records_outcome(self, crud: PositionCrud, conn: Any) -> None:
         pos = await crud.create(run_id="r1", legs=[_sample_leg()])
