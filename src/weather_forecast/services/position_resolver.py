@@ -742,10 +742,12 @@ class PositionResolverService(Service):
            production use.
         2. If ``config.redeem_on_resolution`` is ``False``, log a skip
            and return. The leg is still marked ``won`` in the DB.
-        3. Otherwise, call ``redeemer.redeem(leg.token_id, leg.shares)``
+        3. Otherwise, call ``redeemer.redeem(leg.condition_id, leg.shares)``
            with exponential backoff per
            ``config.redeem_retry_delays``. On success, update the leg's
-           ``simulated`` column from the result.
+           ``simulated`` column from the result. CTF ``redeemPositions``
+           needs the market ``condition_id`` (0x-hex), not the CLOB
+           ERC-1155 ``token_id``.
         4. After all retries exhausted, leave the leg as ``simulated=False``
            (no on-chain action was taken; the leg is still ``won`` from
            the DB's perspective but the USDC transfer is pending),
@@ -773,7 +775,7 @@ class PositionResolverService(Service):
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
-                result = await self._redeemer.redeem(leg.token_id, leg.shares)
+                result = await self._redeemer.redeem(leg.condition_id, leg.shares)
             except RedeemError as exc:
                 last_error = exc
                 logger.warning(

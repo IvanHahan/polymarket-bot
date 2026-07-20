@@ -375,7 +375,7 @@ class TestWeb3RedeemerRedeem:
 
     async def test_rejects_token_id_that_is_not_condition_id(self) -> None:
         r = Web3Redeemer(rpc_url="https://polygon-rpc.com", private_key=_TEST_PRIVATE_KEY)
-        with pytest.raises(RedeemError, match="condition-id indexer"):
+        with pytest.raises(RedeemError, match="0x-prefixed 64-char hex"):
             await r.redeem("12345", shares=1.0)
         r.close()
 

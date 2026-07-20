@@ -186,16 +186,19 @@ class _FakeConn:
                     break
             return _FakeCursor([])
         if "UPDATE POSITION_LEGS" in sql_upper and params is not None:
-            # mark_resolved_leg: params = (outcome, payout, simulated, leg_id)
+            # mark_resolved_leg params:
+            # (exit_price, current_price, outcome, payout, simulated, leg_id)
             # Schema: SET ... WHERE id = ? AND status = 'open'
-            leg_id = params[3]
+            leg_id = params[5]
             for row in self._leg_rows:
                 if row["id"] == leg_id and row["status"] == "open":
                     row["status"] = "closed"
                     row["closed_at"] = "2026-07-07T18:00:00"
-                    row["resolution_outcome"] = params[0]
-                    row["payout_usdc"] = params[1]
-                    row["simulated"] = params[2]
+                    row["exit_price"] = params[0]
+                    row["current_price"] = params[1]
+                    row["resolution_outcome"] = params[2]
+                    row["payout_usdc"] = params[3]
+                    row["simulated"] = params[4]
                     break
             return _FakeCursor([])
         if "UPDATE POSITIONS" in sql_upper and "NOT EXISTS" in sql_upper:
@@ -1050,15 +1053,24 @@ class TestRedeemFlow:
         pos = _position(
             position_id=52,
             run_id="r52",
-            legs=[_leg(leg_id=12, direction="YES", condition_id="cond-A", shares=4.0)],
+            legs=[
+                _leg(
+                    leg_id=12,
+                    direction="YES",
+                    condition_id="cond-A",
+                    token_id="decimal-token-999",
+                    shares=4.0,
+                )
+            ],
         )
         with _patched_db([pos]):
             svc = PositionResolverService(ResolverConfig(), gamma, redeemer=mr)
             await svc.start()
             try:
                 await svc._check_position(pos, gamma.responses["cond-A"])
-                # Redeemer was called once with the right args.
-                assert mr.calls == [("tk", 4.0)]
+                # Redeemer must receive condition_id, never the CLOB token_id
+                # (Web3Redeemer / CTF redeemPositions keys off condition id).
+                assert mr.calls == [("cond-A", 4.0)]
                 updated = await svc._reload_position(52)
                 assert updated is not None
                 # The leg's simulated flag reflects the redeemer result.
