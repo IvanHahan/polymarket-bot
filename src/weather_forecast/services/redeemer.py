@@ -136,13 +136,13 @@ class Redeemer(Protocol):
     with any conformant implementation works.
     """
 
-    async def redeem(self, token_id: str, shares: float) -> RedeemResult:
-        """Redeem ``shares`` of the winning token ``token_id``.
+    async def redeem(self, condition_id: str, shares: float) -> RedeemResult:
+        """Redeem winning shares for the resolved market ``condition_id``.
 
         Args:
-            token_id: The Polymarket token id (the YES or NO
-                token of the resolved market, depending on which
-                side won).
+            condition_id: The Polymarket market condition id
+                (0x-prefixed 64-char hex). CTF ``redeemPositions``
+                keys off this id, not the CLOB ERC-1155 token id.
             shares: The number of shares to redeem. Equals
                 ``PositionLeg.shares`` for winning legs (1 winning
                 token = $1 USDC, so ``shares`` USDC is transferred
@@ -223,7 +223,7 @@ class MockRedeemer:
         self._fail_on_next_with = None
         self._fail_forever = False
 
-    async def redeem(self, token_id: str, shares: float) -> RedeemResult:
+    async def redeem(self, condition_id: str, shares: float) -> RedeemResult:
         """Record the call and return a :class:`RedeemResult`.
 
         Raises:
@@ -236,11 +236,11 @@ class MockRedeemer:
                 self._fail_on_next_with = None
             raise exc
 
-        self.calls.append((token_id, shares))
-        # Generate a synthetic tx hash: prefix + token_id[:8] + counter
-        tx_hash = f"{self._tx_hash_prefix}{token_id[:8]}{len(self.calls):04d}"
+        self.calls.append((condition_id, shares))
+        # Generate a synthetic tx hash: prefix + condition_id[:8] + counter
+        tx_hash = f"{self._tx_hash_prefix}{condition_id[:8]}{len(self.calls):04d}"
         return RedeemResult(
-            token_id=token_id,
+            token_id=condition_id,
             shares=shares,
             tx_hash=tx_hash,
             simulated=self._simulated,
@@ -539,34 +539,14 @@ class Web3Redeemer:
     # Redeemer protocol
     # ------------------------------------------------------------------
 
-    async def redeem(self, token_id: str, shares: float) -> RedeemResult:
+    async def redeem(self, condition_id: str, shares: float) -> RedeemResult:
         """Submit a ``redeemPositions`` transaction to the CTF.
 
-        The ``token_id`` is the Polymarket token id (e.g.
-        ``"1234…"``). For a winning YES or NO token, the resolver
-        maps this to the underlying conditionId and calls
-        ``redeemPositions`` with ``indexSets = [1, 2]``.
-
-        **Mapping caveat:** Polymarket's ``token_id`` is the ERC1155
-        token id; the on-chain ``conditionId`` is the keccak256 of
-        the condition preparation event. They are not directly
-        derivable from one another without an indexer. For PR 7
-        we accept the condition id in the form
-        ``"0x{64_hex}"`` via the ``token_id`` parameter when it is
-        already that shape; if ``token_id`` is a non-66-char
-        decimal string (the typical Polymarket token id format),
-        this implementation cannot map it and raises
-        :class:`RedeemError`. **A follow-up PR will integrate a
-        condition-id indexer** (e.g. a cached lookup populated
-        from the CTF deployment's ``ConditionPreparation`` events
-        at startup). Until then, operators must either use a
-        different redeemer (e.g. the MockRedeemer for DRY_RUN) or
-        pre-resolve condition ids externally.
-
         Args:
-            token_id: Either the Polymarket token id (decimal
-                string) — currently rejected — or the 0x-prefixed
-                64-char condition id (accepted).
+            condition_id: The Polymarket market condition id as a
+                0x-prefixed 64-char hex string. This is the same
+                ``leg.condition_id`` the resolver already stores —
+                not the CLOB ERC-1155 ``token_id``.
             shares: Number of shares (unused for the on-chain call
                 but echoed in the result for logging).
 
@@ -575,23 +555,29 @@ class Web3Redeemer:
             the on-chain tx hash.
 
         Raises:
-            RedeemError: If the RPC call fails, the chain id
+            RedeemError: If ``condition_id`` is not a 0x-hex
+                condition id, the RPC call fails, the chain id
                 mismatches, gas estimation fails unrecoverably, the
                 transaction reverts, or the receipt does not arrive
                 within the timeout.
         """
-        if not (isinstance(token_id, str) and token_id.startswith("0x") and len(token_id) == 66):
+        if not (
+            isinstance(condition_id, str)
+            and condition_id.startswith("0x")
+            and len(condition_id) == 66
+        ):
             raise RedeemError(
-                "Web3Redeemer: token_id must be a 0x-prefixed 64-char hex "
-                "condition id. A condition-id indexer is a follow-up PR; "
-                "use MockRedeemer (DRY_RUN) until then."
+                "Web3Redeemer: condition_id must be a 0x-prefixed 64-char hex "
+                f"string (got {condition_id!r})"
             )
         if shares <= 0:
             raise RedeemError(f"Web3Redeemer: shares must be positive (got {shares})")
 
         try:
             self._ensure_chain()
-            calldata = _encode_redeem_positions_call(condition_id_hex=token_id, index_sets=[1, 2])
+            calldata = _encode_redeem_positions_call(
+                condition_id_hex=condition_id, index_sets=[1, 2]
+            )
             data_hex = "0x" + calldata.hex()
 
             nonce = self._get_nonce()
@@ -615,7 +601,7 @@ class Web3Redeemer:
             logger.info(
                 "Web3Redeemer: sent redeemPositions tx={} (condition={}, gas={})",
                 tx_hash_hex,
-                token_id[:10] + "…",
+                condition_id[:10] + "…",
                 gas_limit,
             )
             receipt = self._wait_for_receipt(tx_hash_hex)
@@ -626,7 +612,7 @@ class Web3Redeemer:
                 receipt.get("gasUsed"),
             )
             return RedeemResult(
-                token_id=token_id,
+                token_id=condition_id,
                 shares=shares,
                 tx_hash=tx_hash_hex,
                 simulated=False,
