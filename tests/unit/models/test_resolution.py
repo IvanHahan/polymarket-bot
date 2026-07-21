@@ -98,12 +98,25 @@ class TestPositionResolutionEvent:
             outcome="won",
             payout_usdc=10.0,
             resolved_at=datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC),
+            net_pnl_usdc=3.5,
         )
         assert evt.position_id == 1
         assert evt.run_id == "r1"
         assert evt.condition_id == "c1"
         assert evt.outcome == "won"
         assert evt.payout_usdc == 10.0
+        assert evt.net_pnl_usdc == 3.5
+
+    def test_net_pnl_optional_defaults_none(self) -> None:
+        evt = PositionResolutionEvent(
+            position_id=1,
+            run_id="r1",
+            condition_id="c1",
+            outcome="lost",
+            payout_usdc=0.0,
+            resolved_at=datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC),
+        )
+        assert evt.net_pnl_usdc is None
 
     def test_outcome_lost(self) -> None:
         evt = PositionResolutionEvent(
@@ -113,9 +126,11 @@ class TestPositionResolutionEvent:
             outcome="lost",
             payout_usdc=0.0,
             resolved_at=datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC),
+            net_pnl_usdc=-5.0,
         )
         assert evt.outcome == "lost"
         assert evt.payout_usdc == 0.0
+        assert evt.net_pnl_usdc == -5.0
 
     def test_outcome_mixed(self) -> None:
         evt = PositionResolutionEvent(

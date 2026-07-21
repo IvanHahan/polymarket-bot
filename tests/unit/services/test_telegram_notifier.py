@@ -420,7 +420,6 @@ class TestFormatters:
         assert "market resolution" in text
 
     def test_format_resolved_won(self) -> None:
-
         text = _format_resolved(
             {
                 "position_id": 1,
@@ -451,6 +450,84 @@ class TestFormatters:
         assert "$0.00" in text
         # No run_id line.
         assert "Run:" not in text
+
+    def test_format_resolved_shows_bet_vs_result(self) -> None:
+        """The notification shows what we bet on and what won."""
+        text = _format_resolved(
+            {
+                "position_id": 5,
+                "outcome": "lost",
+                "payout_usdc": 0.0,
+                "condition_id": "cond-B",
+                "run_id": "r-1",
+                "winning_outcome": "YES",
+                "bet_direction": "NO",
+                "market_question": "Will London reach ≥22°C on Jul 15?",
+                "net_pnl_usdc": -4.50,
+            }
+        )
+        assert "Bet:" in text
+        assert "NO" in text
+        assert "Result:" in text
+        assert "YES" in text
+        assert "London" in text
+        assert "P&L:" in text
+        assert "-$4.50" in text
+
+    def test_format_resolved_won_with_context(self) -> None:
+        """Won resolution includes question and matching bet/result."""
+        text = _format_resolved(
+            {
+                "position_id": 6,
+                "outcome": "won",
+                "payout_usdc": 8.0,
+                "condition_id": "cond-C",
+                "run_id": "r-2",
+                "winning_outcome": "NO",
+                "bet_direction": "NO",
+                "market_question": "Will Paris reach ≥30°C on Jul 20?",
+                "net_pnl_usdc": 3.25,
+            }
+        )
+        assert "won" in text
+        assert "Bet:" in text
+        assert "NO" in text
+        assert "Result:" in text
+        assert "Paris" in text
+        assert "+$8.00" in text
+        assert "P&L:" in text
+        assert "+$3.25" in text
+
+    def test_format_resolved_lost_shows_negative_pnl(self) -> None:
+        """A loss shows signed P&L, not only Payout: $0.00."""
+        text = _format_resolved(
+            {
+                "position_id": 8,
+                "outcome": "lost",
+                "payout_usdc": 0.0,
+                "condition_id": "cond-E",
+                "run_id": "r-4",
+                "net_pnl_usdc": -12.34,
+            }
+        )
+        assert "P&L:" in text
+        assert "-$12.34" in text
+        assert "$0.00" in text
+
+    def test_format_resolved_without_context_fields(self) -> None:
+        """Graceful fallback when context fields are absent (old events)."""
+        text = _format_resolved(
+            {
+                "position_id": 7,
+                "outcome": "won",
+                "payout_usdc": 3.0,
+                "condition_id": "cond-D",
+                "run_id": "r-3",
+            }
+        )
+        assert "Resolved" in text
+        assert "Bet:" not in text
+        assert "P&L:" not in text
 
     def test_format_resolution_unknown_invalid(self) -> None:
         text = _format_resolution_unknown(

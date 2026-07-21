@@ -381,9 +381,17 @@ def _fmt_money(value: float) -> str:
 def _format_resolved(payload: dict[str, Any]) -> str:
     """Render a POSITION_RESOLVED notification.
 
-    Carries the position's aggregated outcome (``won`` / ``lost`` /
-    ``mixed`` / ``invalid``) and the realized USDC payout. The
-    leading emoji reflects the outcome: 🎉 for won, 📉 for lost,
+    Shows what we bet on vs what actually happened, plus signed net
+    P&L (not just redemption payout — a loss is ``Payout: $0`` but
+    still cost money). Example::
+
+        💸 Resolved #12: lost
+        Will London reach ≥22°C on Jul 15?
+        Bet: NO | Result: YES
+        P&L: -$4.50
+        Payout: $0.00
+
+    The leading emoji reflects the outcome: 🎉 for won, 💸 for lost,
     ⚖️ for mixed, ⚠️ for invalid.
     """
     position_id = payload.get("position_id", "?")
@@ -391,12 +399,26 @@ def _format_resolved(payload: dict[str, Any]) -> str:
     payout = float(payload.get("payout_usdc", 0.0) or 0.0)
     condition_id = str(payload.get("condition_id", ""))
     run_id = str(payload.get("run_id", ""))
+    winning_outcome = payload.get("winning_outcome")
+    bet_direction = payload.get("bet_direction")
+    market_question = payload.get("market_question")
+    net_pnl = payload.get("net_pnl_usdc")
 
     emoji_map = {"won": "🎉", "lost": "💸", "mixed": "⚖️", "invalid": "⚠️"}
     emoji = emoji_map.get(outcome, "•")
 
     lines = [f"{emoji} *Resolved \\#{position_id}*: `{escape_md2(outcome)}`"]
+    if market_question:
+        lines.append(escape_md2(market_question[:100]))
+    if bet_direction and winning_outcome:
+        lines.append(
+            f"Bet: `{escape_md2(bet_direction)}` \\| Result: `{escape_md2(winning_outcome)}`"
+        )
+    elif bet_direction:
+        lines.append(f"Bet: `{escape_md2(bet_direction)}`")
     lines.append(f"Market: `{escape_md2(condition_id[:8])}`")
+    if net_pnl is not None:
+        lines.append(f"P&L: `{_fmt_money(float(net_pnl))}`")
     if payout > 0:
         lines.append(f"Payout: `{_fmt_money(payout)}`")
     elif payout == 0 and outcome == "lost":

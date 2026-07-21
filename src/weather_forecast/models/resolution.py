@@ -152,6 +152,13 @@ class PositionResolutionEvent(BaseModel):
         payout_usdc: The realized USDC payout summed across all
             resolved legs in this position. ``0.0`` for a loss or
             invalid. Matches :attr:`Position.resolution_payout_usdc`.
+            This is redemption cash only — not net profit/loss.
+        net_pnl_usdc: Signed net P&L after fees
+            (``payout − cost − fees`` via :attr:`Position.net_pnl`).
+            Negative on a loss (money spent on the losing side);
+            positive when redemption exceeds cost+fees. ``None`` if
+            the reloaded position has no mark yet (should not happen
+            after :meth:`mark_resolved_leg` stamps exit_price).
         resolved_at: When the resolver finalised the position (UTC).
             The market's resolution time is on the
             :class:`MarketResolution` event, not on the bus payload.
@@ -163,6 +170,10 @@ class PositionResolutionEvent(BaseModel):
     outcome: PositionResolutionOutcome
     payout_usdc: float = Field(ge=0.0)
     resolved_at: datetime
+    winning_outcome: MarketDirection | None = None
+    bet_direction: MarketDirection | None = None
+    market_question: str | None = None
+    net_pnl_usdc: float | None = None
 
     @field_validator("resolved_at", mode="before")
     @classmethod

@@ -667,6 +667,14 @@ class PositionResolverService(Service):
             # (PR 6) can render the partial state. The final emit
             # happens after the last market resolves.
             outcome_aggregate: str = updated.resolution_outcome or "mixed"
+            # Derive per-leg context for the notification: the first
+            # resolved leg's direction is the "bet" side, and the
+            # market_question gives the operator the human-readable
+            # condition (e.g. "Will London reach 22 °C on July 15?").
+            bet_direction = open_legs[0].direction if open_legs else None
+            market_question = next(
+                (leg.market_question for leg in open_legs if leg.market_question), None
+            )
             event = PositionResolutionEvent(
                 position_id=updated.id,
                 run_id=updated.run_id,
@@ -674,6 +682,10 @@ class PositionResolverService(Service):
                 outcome=outcome_aggregate,  # type: ignore[arg-type]
                 payout_usdc=float(updated.resolution_payout_usdc),
                 resolved_at=datetime.now(UTC),
+                winning_outcome=market_resolution.winning_outcome,
+                bet_direction=bet_direction,
+                market_question=market_question,
+                net_pnl_usdc=updated.net_pnl,
             )
             self._bus.emit(EventType.POSITION_RESOLVED, event.model_dump())
             # Re-emit under POSITION_CLOSED so the monitor (and this

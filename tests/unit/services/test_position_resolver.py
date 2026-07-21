@@ -910,6 +910,11 @@ class TestCheckPosition:
                 assert payload["condition_id"] == "cond-A"
                 assert payload["outcome"] == "won"
                 assert payload["payout_usdc"] == 3.0
+                assert payload["winning_outcome"] == "YES"
+                assert payload["bet_direction"] == "YES"
+                # net_pnl is signed profit after fees (exit stamped at 1.0).
+                assert payload["net_pnl_usdc"] is not None
+                assert payload["net_pnl_usdc"] > 0
                 # The POSITION_CLOSED event carries a resolution reason.
                 payload_c = closed[0][1]
                 assert payload_c["position_id"] == 45
