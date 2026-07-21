@@ -23,7 +23,7 @@ from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
-from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
+from weather_forecast.engine.probabilities import fit_normal, probability_for_bucket
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
@@ -53,6 +53,26 @@ DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [
 ]
 
 _DEFAULT_SCHEDULE = Schedule(trigger_times=DEFAULT_TRIGGER_TIMES)
+
+
+def _residual_std_for_ensemble(city_name: str, model_names: list[str]) -> float | None:
+    """Return the max historical bias residual std for ensemble models.
+
+    Uses stored bias-factor residual std as a lower bound on forecast
+    uncertainty. Returns ``None`` when no usable factors exist so
+    :func:`fit_normal` falls back to ensemble disagreement + floor.
+    """
+    bias_factors = load_bias_factors_for_city(city_name)
+    if not bias_factors:
+        return None
+    residuals = [
+        bias_factors[name].std
+        for name in model_names
+        if name in bias_factors and bias_factors[name].std > 0
+    ]
+    if not residuals:
+        return None
+    return max(residuals)
 
 
 class WeatherStrategyConfig(BaseModel):
@@ -291,8 +311,7 @@ class WeatherStrategy(Strategy):
 
         if candidates and emission_cap < len(candidates):
             logger.info(
-                "[{}] Ranking {} candidate(s); emitting top {} "
-                "(open={}/{}, cap={})",
+                "[{}] Ranking {} candidate(s); emitting top {} (open={}/{}, cap={})",
                 run_id,
                 len(candidates),
                 emission_cap,
@@ -536,33 +555,17 @@ class WeatherStrategy(Strategy):
             )
             return None
 
-        distribution = fit_normal(ensemble_result, min_std=cfg.ensemble_min_std)
-
-        bucket_low = market.bucket_temp - 1.0
-        bucket_high = market.bucket_temp + 1.0
-        buckets = [bucket_low, market.bucket_temp, bucket_high]
-
-        try:
-            bucket_probs = map_to_buckets(distribution, buckets)
-        except ValueError as exc:
-            logger.warning(
-                "[{}] Bucket mapping failed for {}: {}",
-                run_id,
-                city_cfg.name,
-                exc,
-            )
-            return None
-
-        target_key = f"{market.bucket_temp}–{market.bucket_temp + 1.0}°C"
-        forecast_prob = bucket_probs.probabilities.get(target_key)
-
-        if forecast_prob is None:
-            logger.debug(
-                "[{}] No matching bucket for market temp {:.1f}",
-                run_id,
-                market.bucket_temp,
-            )
-            return None
+        residual_std = _residual_std_for_ensemble(city_cfg.name, ensemble_result.model_names)
+        distribution = fit_normal(
+            ensemble_result,
+            min_std=cfg.ensemble_min_std,
+            residual_std=residual_std,
+        )
+        forecast_prob = probability_for_bucket(
+            distribution,
+            market.bucket_temp,
+            market.bucket_kind,
+        )
 
         yes_token_id = market.token_ids.get("Yes")
         if not yes_token_id:
@@ -593,11 +596,12 @@ class WeatherStrategy(Strategy):
         signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
         if signal is None:
             logger.debug(
-                "[{}] No edge for {}: forecast={:.4f} yes={:.4f}",
+                "[{}] No edge for {}: forecast={:.4f} yes={:.4f} kind={}",
                 run_id,
                 market.condition_id[:8],
                 forecast_prob,
                 yes_price,
+                market.bucket_kind,
             )
             return None
 

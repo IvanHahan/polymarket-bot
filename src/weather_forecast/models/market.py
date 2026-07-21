@@ -2,12 +2,32 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+
+class BucketKind(StrEnum):
+    """How the market question maps onto the continuous temperature axis.
+
+    Aligned with the 1°C half-open bins used for exact markets ``[T, T+1)``:
+
+    * ``EXACT`` — probability mass in ``[T, T+1)``.
+    * ``AT_MOST`` — ``(-∞, T+1)`` (``T°C or below`` / ``at most T``).
+    * ``AT_LEAST`` — ``[T, ∞)`` (``T°C or above`` / ``at least T``).
+    * ``BELOW`` — ``(-∞, T)`` (bare ``below T`` / ``under T``).
+    * ``ABOVE`` — ``[T+1, ∞)`` (bare ``above T`` / ``over T``).
+    """
+
+    EXACT = "exact"
+    AT_MOST = "at_most"
+    AT_LEAST = "at_least"
+    BELOW = "below"
+    ABOVE = "above"
 
 
 class Market(BaseModel):
@@ -19,6 +39,8 @@ class Market(BaseModel):
             on June 5 -- will it be 18°C?").
         city: City name extracted from the question text.
         bucket_temp: Temperature bucket value extracted from the question.
+        bucket_kind: How ``bucket_temp`` maps onto the continuous axis
+            (exact 1°C bin vs open-ended tails).
         token_ids: Mapping of outcome name ("Yes", "No") to token ID string.
         outcome_prices: Mapping of outcome name to current price (0.01-0.99).
         liquidity: Total market liquidity in USD.
@@ -29,6 +51,7 @@ class Market(BaseModel):
     question: str = Field(min_length=1)
     city: str | None = None
     bucket_temp: float | None = None
+    bucket_kind: BucketKind = BucketKind.EXACT
     token_ids: dict[str, str] = Field(default_factory=dict)
     outcome_prices: dict[str, float] = Field(default_factory=dict)
     liquidity: float = Field(ge=0.0)
@@ -143,10 +166,12 @@ class ParsedQuestion(BaseModel):
     Attributes:
         city: Extracted city name, or None if not found.
         bucket_temp: Extracted temperature value, or None if not found.
+        bucket_kind: How the temperature maps onto the continuous axis.
     """
 
     city: str | None = None
     bucket_temp: float | None = None
+    bucket_kind: BucketKind = BucketKind.EXACT
 
 
 # Known city names from configuration. These are used for heuristic extraction
@@ -332,6 +357,26 @@ _FAHRENHEIT_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 
+def _infer_bucket_kind(question: str) -> BucketKind:
+    """Infer open-ended vs exact bucket semantics from question phrasing.
+
+    Checks inclusive phrases (``or below``, ``at most``, …) before bare
+    ``below`` / ``above`` so ``22°C or below`` is not classified as
+    ``BELOW``.
+    """
+    q = question.lower()
+
+    if re.search(r"\bor\s+(?:below|lower)\b", q) or re.search(r"\bat\s+most\b", q):
+        return BucketKind.AT_MOST
+    if re.search(r"\bor\s+(?:above|higher)\b", q) or re.search(r"\bat\s+least\b", q):
+        return BucketKind.AT_LEAST
+    if re.search(r"\b(?:below|under)\s+", q):
+        return BucketKind.BELOW
+    if re.search(r"\b(?:above|over)\s+", q):
+        return BucketKind.ABOVE
+    return BucketKind.EXACT
+
+
 def parse_question(question: str, known_cities: set[str] | None = None) -> ParsedQuestion:
     """Extract city name and temperature bucket from a market question.
 
@@ -345,7 +390,8 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
             Defaults to the built-in list of common cities.
 
     Returns:
-        ParsedQuestion with extracted city and bucket_temp (None if not found).
+        ParsedQuestion with extracted city, bucket_temp, and bucket_kind
+        (``EXACT`` when no open-ended phrasing is detected).
     """
     cities = known_cities if known_cities is not None else _KNOWN_CITIES
     question_lower = question.lower()
@@ -395,4 +441,5 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
                 except (ValueError, IndexError):
                     continue
 
-    return ParsedQuestion(city=city, bucket_temp=bucket_temp)
+    bucket_kind = _infer_bucket_kind(question) if bucket_temp is not None else BucketKind.EXACT
+    return ParsedQuestion(city=city, bucket_temp=bucket_temp, bucket_kind=bucket_kind)

@@ -30,9 +30,10 @@ from weather_forecast.city_registry import get_city_registry
 from weather_forecast.config import get_settings
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
-from weather_forecast.engine.probabilities import fit_normal, map_to_buckets
+from weather_forecast.engine.probabilities import fit_normal, probability_for_bucket
 from weather_forecast.fetcher.noaa import NoaaClient
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
+from weather_forecast.models.market import BucketKind
 from weather_forecast.trader.sizing import compute_kelly_fraction
 
 
@@ -215,22 +216,7 @@ def _simulate_trade(
         return None
 
     distribution = fit_normal(result)
-    buckets = [bucket_temp - 1.0, bucket_temp, bucket_temp + 1.0]
-
-    try:
-        bucket_probs = map_to_buckets(distribution, buckets)
-    except ValueError:
-        return None
-
-    # Find probability for the bucket containing the market temp
-    forecast_prob = None
-    for key, prob in bucket_probs.probabilities.items():
-        if str(bucket_temp) in key:
-            forecast_prob = prob
-            break
-
-    if forecast_prob is None:
-        return None
+    forecast_prob = probability_for_bucket(distribution, bucket_temp, BucketKind.EXACT)
 
     signal = detect_edge(forecast_prob, market_price, min_edge)
     if signal is None:
@@ -251,10 +237,8 @@ def _simulate_trade(
     if size_usdc <= 0:
         return None
 
-    # Determine outcome: did the actual temp fall in the bucket?
-    bucket_low = bucket_temp - 0.5  # approximate half-width
-    bucket_high = bucket_temp + 0.5
-    in_bucket = bucket_low <= actual_temp <= bucket_high
+    # Exact 1°C bin [T, T+1) — matches probability_for_bucket(EXACT).
+    in_bucket = bucket_temp <= actual_temp < bucket_temp + 1.0
 
     if signal.value == "BUY_YES":
         outcome = 1.0 if in_bucket else 0.0
