@@ -731,15 +731,17 @@ class TestEvaluateMarket:
         mock_ensemble: SimpleNamespace,
         _shared_expiration: datetime,
     ) -> None:
+        from weather_forecast.engine.ensemble import EnsembleResult
+        from weather_forecast.models.market import BucketKind
+
         market = SimpleNamespace(
             condition_id="c1",
             bucket_temp=21.0,
+            bucket_kind=BucketKind.EXACT,
             token_ids={},
             expiration_date=_shared_expiration,
         )
         clob = MagicMock()
-
-        from weather_forecast.engine.ensemble import EnsembleResult
 
         ensemble_result = EnsembleResult(
             mean=21.0,
@@ -756,8 +758,8 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
-                "weather_forecast.strategies.weather_strategy.map_to_buckets",
-                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.7}),
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.7,
             ),
         ):
             result = await strategy._evaluate_market(
@@ -796,8 +798,8 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
-                "weather_forecast.strategies.weather_strategy.map_to_buckets",
-                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.7}),
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.7,
             ),
         ):
             result = await strategy._evaluate_market(
@@ -816,9 +818,12 @@ class TestEvaluateMarket:
         mock_ensemble: SimpleNamespace,
         _shared_expiration: datetime,
     ) -> None:
+        from weather_forecast.models.market import BucketKind
+
         market = SimpleNamespace(
             condition_id="c1",
             bucket_temp=21.0,
+            bucket_kind=BucketKind.EXACT,
             token_ids={"Yes": "tk-yes"},
             question="?",
             expiration_date=_shared_expiration,
@@ -843,8 +848,8 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
-                "weather_forecast.strategies.weather_strategy.map_to_buckets",
-                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.50}),
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.50,
             ),
             patch("weather_forecast.strategies.weather_strategy.detect_edge", return_value=None),
         ):
@@ -919,8 +924,8 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
-                "weather_forecast.strategies.weather_strategy.map_to_buckets",
-                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.70}),
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.70,
             ),
             patch(
                 "weather_forecast.strategies.weather_strategy.detect_edge",
@@ -984,8 +989,8 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
-                "weather_forecast.strategies.weather_strategy.map_to_buckets",
-                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.20}),
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.20,
             ),
             patch(
                 "weather_forecast.strategies.weather_strategy.detect_edge",
@@ -1043,8 +1048,8 @@ class TestEvaluateMarket:
             ),
             patch("weather_forecast.strategies.weather_strategy.fit_normal"),
             patch(
-                "weather_forecast.strategies.weather_strategy.map_to_buckets",
-                return_value=SimpleNamespace(probabilities={"21.0–22.0°C": 0.50}),
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.50,
             ),
             patch(
                 "weather_forecast.strategies.weather_strategy.detect_edge",
@@ -1065,3 +1070,78 @@ class TestEvaluateMarket:
             )
         assert result is False
         bus.emit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_open_ended_bucket_uses_kind(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+    ) -> None:
+        """AT_MOST markets pass bucket_kind into probability_for_bucket."""
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+        from weather_forecast.models.market import BucketKind, Market
+
+        market = Market(
+            condition_id="cond-or-below",
+            question="Will the highest temperature in London be 22°C or below?",
+            city="London",
+            bucket_temp=22.0,
+            bucket_kind=BucketKind.AT_MOST,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.15, "No": 0.85},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        clob = MagicMock()
+        clob.get_midpoint_price.return_value = 0.15
+
+        ensemble_result = EnsembleResult(
+            mean=25.0,
+            std=1.0,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.40,
+            ) as prob_mock,
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_YES,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_kelly_fraction",
+                return_value=0.10,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+            patch(
+                "weather_forecast.strategies.weather_strategy._residual_std_for_ensemble",
+                return_value=2.0,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.fit_normal",
+            ) as fit_mock,
+        ):
+            result = await strategy._evaluate_market(
+                market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+
+        assert result is True
+        fit_mock.assert_called_once()
+        assert fit_mock.call_args.kwargs.get("residual_std") == 2.0
+        assert prob_mock.call_args.args[1] == 22.0
+        assert prob_mock.call_args.args[2] == BucketKind.AT_MOST

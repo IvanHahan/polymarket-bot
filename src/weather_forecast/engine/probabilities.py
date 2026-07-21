@@ -11,6 +11,7 @@ from typing import Protocol
 from scipy import stats
 
 from weather_forecast.engine.ensemble import EnsembleResult
+from weather_forecast.models.market import BucketKind
 
 
 class FrozenDistribution(Protocol):
@@ -66,29 +67,82 @@ class BucketProbabilities:
         )
 
 
-def fit_normal(ensemble_result: EnsembleResult, min_std: float = 1.0) -> FrozenDistribution:
+def fit_normal(
+    ensemble_result: EnsembleResult,
+    min_std: float = 1.0,
+    residual_std: float | None = None,
+) -> FrozenDistribution:
     """Fit a normal distribution to ensemble statistics.
 
     Uses the ensemble mean as the distribution mean. The scale (sigma) is
-    the ensemble standard deviation, but never smaller than ``min_std`` —
-    a zero or tiny model-disagreement std (single surviving model, or
+    the maximum of:
+
+    * ensemble model-disagreement standard deviation
+    * historical bias residual std (when provided)
+    * ``min_std`` floor
+
+    A zero or tiny model-disagreement std (single surviving model, or
     near-perfect agreement) must not collapse into a degenerate spike,
     which would assign extreme probabilities to a single 1°C bucket and
-    manufacture phantom edges. The default floor of 1.0 °C reflects
-    typical next-day forecast error.
+    manufacture phantom edges. The residual std from bias correction
+    captures true forecast error when models agree but are wrong together.
+    The default floor of 1.0 °C reflects typical next-day forecast error.
 
     Args:
         ensemble_result: The computed ensemble result.
         min_std: Minimum sigma floor (°C). Defaults to 1.0.
+        residual_std: Optional historical residual std from bias
+            correction (°C). When set, used as a lower bound on sigma
+            alongside ``min_std``.
 
     Returns:
         A frozen scipy.stats.norm distribution.
     """
     mu = ensemble_result.mean
     sigma = ensemble_result.std
+    if residual_std is not None and residual_std > sigma:
+        sigma = residual_std
     if sigma < min_std:
         sigma = min_std
     return stats.norm(loc=mu, scale=sigma)
+
+
+def probability_for_bucket(
+    distribution: FrozenDistribution,
+    bucket_temp: float,
+    bucket_kind: BucketKind = BucketKind.EXACT,
+) -> float:
+    """Return YES probability for a temperature market outcome.
+
+    Exact markets use the half-open 1°C bin ``[T, T+1)``. Open-ended
+    kinds use the CDF tails aligned with that same binning (see
+    :class:`~weather_forecast.models.market.BucketKind`).
+
+    Args:
+        distribution: Frozen continuous distribution (typically from
+            :func:`fit_normal`).
+        bucket_temp: Temperature threshold or bin lower bound from the
+            market question.
+        bucket_kind: Outcome geometry (exact vs open-ended).
+
+    Returns:
+        Probability in ``[0, 1]``, rounded to 4 decimal places.
+    """
+    if bucket_kind is BucketKind.EXACT:
+        p = float(distribution.cdf(bucket_temp + 1.0) - distribution.cdf(bucket_temp))
+    elif bucket_kind is BucketKind.AT_MOST:
+        p = float(distribution.cdf(bucket_temp + 1.0))
+    elif bucket_kind is BucketKind.AT_LEAST:
+        p = float(1.0 - distribution.cdf(bucket_temp))
+    elif bucket_kind is BucketKind.BELOW:
+        p = float(distribution.cdf(bucket_temp))
+    elif bucket_kind is BucketKind.ABOVE:
+        p = float(1.0 - distribution.cdf(bucket_temp + 1.0))
+    else:
+        msg = f"unsupported bucket_kind: {bucket_kind!r}"
+        raise ValueError(msg)
+
+    return round(max(0.0, min(1.0, p)), 4)
 
 
 def map_to_buckets(

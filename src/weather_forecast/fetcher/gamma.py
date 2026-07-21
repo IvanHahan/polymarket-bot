@@ -173,6 +173,7 @@ class GammaClient:
             question=question,
             city=parsed.city,
             bucket_temp=parsed.bucket_temp,
+            bucket_kind=parsed.bucket_kind,
             token_ids=token_ids,
             outcome_prices=outcome_prices,
             liquidity=liquidity,

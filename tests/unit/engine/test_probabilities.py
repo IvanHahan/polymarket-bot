@@ -12,6 +12,7 @@ from weather_forecast.engine.probabilities import (
     BucketProbabilities,
     fit_normal,
     map_to_buckets,
+    probability_for_bucket,
 )
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
@@ -48,6 +49,32 @@ class TestFitNormal:
         assert dist.mean() == pytest.approx(20.0, abs=0.001)
         assert dist.std() == pytest.approx(1.0, abs=0.001)
 
+    def test_residual_std_widens_sigma(self):
+        """Historical residual std raises sigma above ensemble disagreement."""
+        ensemble = EnsembleResult(
+            mean=20.0,
+            std=0.5,
+            model_count=3,
+            model_names=["a", "b", "c"],
+            confidence="high",
+        )
+        dist = fit_normal(ensemble, min_std=1.0, residual_std=2.5)
+
+        assert dist.std() == pytest.approx(2.5, abs=0.001)
+
+    def test_residual_std_below_floor_uses_min_std(self):
+        """Residual below min_std still respects the floor."""
+        ensemble = EnsembleResult(
+            mean=20.0,
+            std=0.2,
+            model_count=2,
+            model_names=["a", "b"],
+            confidence="high",
+        )
+        dist = fit_normal(ensemble, min_std=1.0, residual_std=0.4)
+
+        assert dist.std() == pytest.approx(1.0, abs=0.001)
+
     def test_cdf_at_mean_is_half(self):
         """CDF at the mean of a normal distribution equals 0.5."""
         ensemble = EnsembleResult(
@@ -60,6 +87,70 @@ class TestFitNormal:
         dist = fit_normal(ensemble)
 
         assert dist.cdf(25.0) == pytest.approx(0.5, abs=0.0001)
+
+
+class TestProbabilityForBucket:
+    """Tests for open-ended vs exact bucket probability mapping."""
+
+    def test_exact_matches_one_degree_bin(self):
+        """EXACT uses CDF(T+1) - CDF(T)."""
+        from weather_forecast.models.market import BucketKind
+
+        dist = stats.norm(loc=22.0, scale=2.0)
+        expected = round(float(dist.cdf(23.0) - dist.cdf(22.0)), 4)
+        assert probability_for_bucket(dist, 22.0, BucketKind.EXACT) == expected
+
+    def test_at_most_is_left_tail_including_bin(self):
+        """AT_MOST (22°C or below) is CDF(23), not a 1°C slice."""
+        from weather_forecast.models.market import BucketKind
+
+        dist = stats.norm(loc=25.0, scale=2.0)
+        exact = probability_for_bucket(dist, 22.0, BucketKind.EXACT)
+        at_most = probability_for_bucket(dist, 22.0, BucketKind.AT_MOST)
+        assert at_most == round(float(dist.cdf(23.0)), 4)
+        assert at_most > exact
+
+    def test_at_least_is_right_tail_including_bin(self):
+        """AT_LEAST (22°C or above) is 1 - CDF(22)."""
+        from weather_forecast.models.market import BucketKind
+
+        dist = stats.norm(loc=20.0, scale=2.0)
+        at_least = probability_for_bucket(dist, 22.0, BucketKind.AT_LEAST)
+        assert at_least == round(float(1.0 - dist.cdf(22.0)), 4)
+
+    def test_below_excludes_named_bin(self):
+        """BELOW (below 22) is CDF(22), smaller than AT_MOST."""
+        from weather_forecast.models.market import BucketKind
+
+        dist = stats.norm(loc=22.0, scale=2.0)
+        below = probability_for_bucket(dist, 22.0, BucketKind.BELOW)
+        at_most = probability_for_bucket(dist, 22.0, BucketKind.AT_MOST)
+        assert below == round(float(dist.cdf(22.0)), 4)
+        assert below < at_most
+
+    def test_above_excludes_named_bin(self):
+        """ABOVE (above 22) is 1 - CDF(23)."""
+        from weather_forecast.models.market import BucketKind
+
+        dist = stats.norm(loc=22.0, scale=2.0)
+        above = probability_for_bucket(dist, 22.0, BucketKind.ABOVE)
+        at_least = probability_for_bucket(dist, 22.0, BucketKind.AT_LEAST)
+        assert above == round(float(1.0 - dist.cdf(23.0)), 4)
+        assert above < at_least
+
+    def test_open_ended_regression_not_confused_with_exact(self):
+        """Regression: open-ended markets must not get exact-bin probability."""
+        from weather_forecast.models.market import BucketKind
+
+        # Mean far above threshold → exact bin near zero, at_most near 1? Wait —
+        # mean=30, T=22 → left tail small for AT_MOST, right large for AT_LEAST.
+        dist = stats.norm(loc=30.0, scale=1.5)
+        exact = probability_for_bucket(dist, 22.0, BucketKind.EXACT)
+        at_most = probability_for_bucket(dist, 22.0, BucketKind.AT_MOST)
+        at_least = probability_for_bucket(dist, 22.0, BucketKind.AT_LEAST)
+        assert exact < 0.01
+        assert at_most < 0.01
+        assert at_least > 0.99
 
 
 class TestMapToBuckets:

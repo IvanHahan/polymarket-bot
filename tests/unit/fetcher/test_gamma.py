@@ -92,17 +92,66 @@ class TestParseQuestion:
 
     def test_extract_polymarket_temperature_format(self) -> None:
         """Parse the real Polymarket city-temperature bucket format."""
+        from weather_forecast.models.market import BucketKind
+
         q = "Will the highest temperature in London be 22°C or below?"
         result = parse_question(q)
         assert result.city == "London"
         assert result.bucket_temp == 22.0
+        assert result.bucket_kind == BucketKind.AT_MOST
 
     def test_extract_polymarket_exact_temperature(self) -> None:
         """Parse the exact-value form (e.g. 'Will ... be 23°C?')."""
+        from weather_forecast.models.market import BucketKind
+
         q = "Will the highest temperature in London be 23°C on July 3?"
         result = parse_question(q)
         assert result.city == "London"
         assert result.bucket_temp == 23.0
+        assert result.bucket_kind == BucketKind.EXACT
+
+    def test_extract_or_above_kind(self) -> None:
+        """'or above' maps to AT_LEAST."""
+        from weather_forecast.models.market import BucketKind
+
+        q = "Will the highest temperature in London be 22°C or above?"
+        result = parse_question(q)
+        assert result.bucket_kind == BucketKind.AT_LEAST
+        assert result.bucket_temp == 22.0
+
+    def test_extract_or_higher_kind(self) -> None:
+        """'or higher' maps to AT_LEAST."""
+        from weather_forecast.models.market import BucketKind
+
+        q = "Will New York hit 30°C or higher?"
+        result = parse_question(q)
+        assert result.bucket_kind == BucketKind.AT_LEAST
+
+    def test_extract_at_least_kind(self) -> None:
+        """'at least' maps to AT_LEAST."""
+        from weather_forecast.models.market import BucketKind
+
+        q = "Will London see at least 20°C?"
+        result = parse_question(q)
+        assert result.bucket_kind == BucketKind.AT_LEAST
+
+    def test_extract_bare_above_kind(self) -> None:
+        """Bare 'above' (without 'or') maps to ABOVE."""
+        from weather_forecast.models.market import BucketKind
+
+        q = "Will the temperature in London stay above 15°C?"
+        result = parse_question(q)
+        assert result.bucket_kind == BucketKind.ABOVE
+        assert result.bucket_temp == 15.0
+
+    def test_extract_bare_below_kind(self) -> None:
+        """Bare 'below' maps to BELOW."""
+        from weather_forecast.models.market import BucketKind
+
+        q = "Will the temperature in Paris fall below 10 degrees?"
+        result = parse_question(q)
+        assert result.bucket_kind == BucketKind.BELOW
+        assert result.bucket_temp == 10.0
 
     def test_extract_city_tokyo(self) -> None:
         """City 'Tokyo' is extracted from a question."""
