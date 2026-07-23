@@ -1,6 +1,6 @@
 """Open-Meteo API client with in-memory caching and retry logic.
 
-Fetches daily maximum temperature forecasts from multiple Open-Meteo
+Fetches daily high or low temperature forecasts from multiple Open-Meteo
 endpoints: best_match (general forecast), ECMWF, and GFS.
 
 The :class:`OpenMeteoClient` owns a :class:`ForecastCache` (in-memory,
@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from weather_forecast.fetcher.cache import ForecastCache
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
+from weather_forecast.models.market import TempMetric
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -107,16 +108,29 @@ class OpenMeteoClientConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _cache_key(lat: float, lon: float, model: str, days: int) -> str:
+def _cache_key(
+    lat: float, lon: float, model: str, days: int, metric: TempMetric = TempMetric.HIGH
+) -> str:
     """Build a deterministic cache key for a forecast request."""
-    payload = f"{lat:.6f}:{lon:.6f}:{model}:{days}"
+    payload = f"{lat:.6f}:{lon:.6f}:{model}:{days}:{metric.value}"
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def _archive_cache_key(lat: float, lon: float, start_date: str, end_date: str) -> str:
+def _archive_cache_key(
+    lat: float,
+    lon: float,
+    start_date: str,
+    end_date: str,
+    metric: TempMetric = TempMetric.HIGH,
+) -> str:
     """Build a deterministic cache key for an archive request."""
-    payload = f"archive:{lat:.6f}:{lon:.6f}:{start_date}:{end_date}"
+    payload = f"archive:{lat:.6f}:{lon:.6f}:{start_date}:{end_date}:{metric.value}"
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _daily_temp_field(metric: TempMetric) -> str:
+    """Open-Meteo daily variable name for the requested extreme."""
+    return "temperature_2m_max" if metric is TempMetric.HIGH else "temperature_2m_min"
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +211,7 @@ def _parse_best_match_response(
     lat: float,
     lon: float,
     data: dict[str, Any],
+    metric: TempMetric = TempMetric.HIGH,
 ) -> Forecast:
     """Parse a best_match (general forecast) API response.
 
@@ -205,6 +220,7 @@ def _parse_best_match_response(
         lat: Latitude.
         lon: Longitude.
         data: Raw JSON response from Open-Meteo.
+        metric: Daily high vs low extreme to extract.
 
     Returns:
         Parsed Forecast model.
@@ -216,11 +232,12 @@ def _parse_best_match_response(
     if not isinstance(daily, dict):
         raise OpenMeteoParseError("Missing or invalid 'daily' field in forecast response")
 
-    temperatures = daily.get("temperature_2m_max")
+    field = _daily_temp_field(metric)
+    temperatures = daily.get(field)
     dates = daily.get("time")
 
     if not isinstance(temperatures, list):
-        raise OpenMeteoParseError("Missing or invalid 'temperature_2m_max' in daily data")
+        raise OpenMeteoParseError(f"Missing or invalid '{field}' in daily data")
     if not isinstance(dates, list):
         raise OpenMeteoParseError("Missing or invalid 'time' in daily data")
     if len(temperatures) != len(dates):
@@ -236,20 +253,22 @@ def _parse_best_match_response(
             model_name="best_match",
             temperatures=[float(t) for t in temperatures],
             dates=[str(d) for d in dates],
+            metric=metric,
         )
     except (ValueError, TypeError) as exc:
         raise OpenMeteoParseError(f"Failed to parse best_match forecast: {exc}") from exc
 
 
-def _parse_hourly_to_daily_max(
+def _parse_hourly_to_daily_extreme(
     city: str,
     lat: float,
     lon: float,
     model_name: str,
     data: dict[str, Any],
     temp_field: str,
+    metric: TempMetric = TempMetric.HIGH,
 ) -> Forecast:
-    """Parse an hourly API response and compute daily maximum temperatures.
+    """Parse an hourly API response and compute daily high or low temperatures.
 
     Args:
         city: Human-readable city name.
@@ -258,9 +277,10 @@ def _parse_hourly_to_daily_max(
         model_name: Name of the model (e.g. "ecmwf", "gfs").
         data: Raw JSON response from Open-Meteo.
         temp_field: Key for the temperature array in the hourly data.
+        metric: Daily high vs low extreme to aggregate.
 
     Returns:
-        Parsed Forecast with daily max temperatures.
+        Parsed Forecast with daily extreme temperatures.
 
     Raises:
         OpenMeteoParseError: If required fields are missing or malformed.
@@ -281,16 +301,20 @@ def _parse_hourly_to_daily_max(
             f"Mismatched lengths in {model_name}: times={len(times)}, temps={len(temperatures)}"
         )
 
-    daily_max: dict[str, float] = {}
+    daily_extreme: dict[str, float] = {}
     for t_str, temp in zip(times, temperatures, strict=True):
         if temp is None:
             continue
         date_str = str(t_str)[:10]
-        if date_str not in daily_max or temp > daily_max[date_str]:
-            daily_max[date_str] = temp
+        if date_str not in daily_extreme:
+            daily_extreme[date_str] = temp
+        elif metric is TempMetric.HIGH and temp > daily_extreme[date_str]:
+            daily_extreme[date_str] = temp
+        elif metric is TempMetric.LOW and temp < daily_extreme[date_str]:
+            daily_extreme[date_str] = temp
 
-    sorted_dates = sorted(daily_max.keys())
-    sorted_temps = [float(daily_max[d]) for d in sorted_dates]
+    sorted_dates = sorted(daily_extreme.keys())
+    sorted_temps = [float(daily_extreme[d]) for d in sorted_dates]
 
     try:
         return Forecast(
@@ -300,6 +324,7 @@ def _parse_hourly_to_daily_max(
             model_name=model_name,
             temperatures=sorted_temps,
             dates=sorted_dates,
+            metric=metric,
         )
     except (ValueError, TypeError) as exc:
         raise OpenMeteoParseError(f"Failed to parse {model_name} forecast: {exc}") from exc
@@ -322,6 +347,7 @@ def _parse_archive_response(
     lon: float,
     data: dict[str, Any],
     models: list[str],
+    metric: TempMetric = TempMetric.HIGH,
 ) -> list[Forecast]:
     """Parse an archive API response into per-model Forecast objects."""
     daily = data.get("daily")
@@ -332,15 +358,16 @@ def _parse_archive_response(
     if not isinstance(dates, list):
         raise OpenMeteoParseError("Missing or invalid 'time' in archive daily data")
 
+    field = _daily_temp_field(metric)
     forecasts: list[Forecast] = []
     for model in models:
         archive_name = ARCHIVE_MODEL_MAP.get(model, model)
-        temps = daily.get(f"temperature_2m_max_{archive_name}")
+        temps = daily.get(f"{field}_{archive_name}")
         if not temps and model == "best_match":
             # The API omits the "best_match" suffix when it is the only
             # requested model, but includes it (temperature_2m_max_best_match)
             # when multiple models are requested.
-            temps = daily.get("temperature_2m_max")
+            temps = daily.get(field)
 
         if not isinstance(temps, list) or not temps:
             logger.warning("No temperature data for model {} in archive response", model)
@@ -366,6 +393,7 @@ def _parse_archive_response(
                     model_name=model,
                     temperatures=[float(t) for t in temps],
                     dates=[str(d) for d in dates],
+                    metric=metric,
                 )
             )
         except (ValueError, TypeError) as exc:
@@ -454,13 +482,14 @@ class OpenMeteoClient:
         lon: float,
         model: str,
         days: int = DEFAULT_FORECAST_DAYS,
+        metric: TempMetric = TempMetric.HIGH,
     ) -> Forecast:
         """Fetch a forecast for a single model from Open-Meteo.
 
         Supports three model identifiers:
-            - "best_match"  -> /v1/forecast (daily max temperature)
-            - "ecmwf"       -> /v1/ecmwf (hourly, compute daily max)
-            - "gfs"         -> /v1/gfs (hourly, compute daily max)
+            - "best_match"  -> /v1/forecast (daily high or low)
+            - "ecmwf"       -> /v1/ecmwf (hourly, aggregate daily extreme)
+            - "gfs"         -> /v1/gfs (hourly, aggregate daily extreme)
 
         Args:
             client: Async httpx client to use for the request.
@@ -469,6 +498,7 @@ class OpenMeteoClient:
             lon: Longitude of the location.
             model: Model identifier (best_match, ecmwf, gfs).
             days: Number of forecast days to request.
+            metric: Daily high vs low extreme to return.
 
         Returns:
             Parsed Forecast for the requested model.
@@ -477,11 +507,13 @@ class OpenMeteoClient:
             OpenMeteoError: On network, HTTP, parsing, or retry exhaustion errors.
             ValueError: If an unsupported model is requested.
         """
-        key = _cache_key(lat, lon, model, days)
+        key = _cache_key(lat, lon, model, days, metric)
         cached = self._cache.get(key)
         if isinstance(cached, dict):
             try:
-                return Forecast.from_dict(cached)
+                forecast = Forecast.from_dict(cached)
+                if forecast.metric == metric:
+                    return forecast
             except (ValueError, TypeError):
                 pass
 
@@ -490,7 +522,7 @@ class OpenMeteoClient:
             params: dict[str, Any] = {
                 "latitude": lat,
                 "longitude": lon,
-                "daily": "temperature_2m_max",
+                "daily": _daily_temp_field(metric),
                 "forecast_days": days,
                 "temperature_unit": DEFAULT_TEMPERATURE_UNIT,
                 "timezone": DEFAULT_TIMEZONE,
@@ -498,7 +530,7 @@ class OpenMeteoClient:
             raw = await _http_get_with_retry(
                 client, url, params, self.config.retry_delays, self.config.request_timeout_seconds
             )
-            forecast = _parse_best_match_response(city, lat, lon, raw)
+            forecast = _parse_best_match_response(city, lat, lon, raw, metric)
 
         elif model == "ecmwf":
             url = BASE_URL_ECMWF
@@ -511,20 +543,24 @@ class OpenMeteoClient:
             raw = await _http_get_with_retry(
                 client, url, params, self.config.retry_delays, self.config.request_timeout_seconds
             )
-            forecast = _parse_hourly_to_daily_max(city, lat, lon, "ecmwf", raw, "temperature_2m")
+            forecast = _parse_hourly_to_daily_extreme(
+                city, lat, lon, "ecmwf", raw, "temperature_2m", metric
+            )
 
         elif model == "gfs":
             url = BASE_URL_GFS
             params = {
                 "latitude": lat,
                 "longitude": lon,
-                "hourly": "temperature_2m_max",
+                "hourly": "temperature_2m",
                 "forecast_days": days,
             }
             raw = await _http_get_with_retry(
                 client, url, params, self.config.retry_delays, self.config.request_timeout_seconds
             )
-            forecast = _parse_hourly_to_daily_max(city, lat, lon, "gfs", raw, "temperature_2m_max")
+            forecast = _parse_hourly_to_daily_extreme(
+                city, lat, lon, "gfs", raw, "temperature_2m", metric
+            )
 
         else:
             raise ValueError(f"Unsupported model: {model!r}. Use 'best_match', 'ecmwf', or 'gfs'.")
@@ -544,6 +580,7 @@ class OpenMeteoClient:
         lon: float,
         models: list[str] | None = None,
         days: int = DEFAULT_FORECAST_DAYS,
+        metric: TempMetric = TempMetric.HIGH,
     ) -> EnsembleForecast:
         """Fetch forecasts from multiple Open-Meteo models concurrently.
 
@@ -554,6 +591,7 @@ class OpenMeteoClient:
             lon: Longitude of the location.
             models: List of model identifiers to fetch. Defaults to all three.
             days: Number of forecast days to request.
+            metric: Daily high vs low extreme to return.
 
         Returns:
             EnsembleForecast containing one Forecast per model that
@@ -566,7 +604,9 @@ class OpenMeteoClient:
 
         results = await asyncio.gather(
             *[
-                self.fetch_single_model(client, city, lat, lon, model, days=days)
+                self.fetch_single_model(
+                    client, city, lat, lon, model, days=days, metric=metric
+                )
                 for model in model_list
             ],
             return_exceptions=True,
@@ -594,6 +634,7 @@ class OpenMeteoClient:
             lat=lat,
             lon=lon,
             model_forecasts=model_forecasts,
+            metric=metric,
         )
 
     # ------------------------------------------------------------------
@@ -609,8 +650,9 @@ class OpenMeteoClient:
         models: list[str] | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        metric: TempMetric = TempMetric.HIGH,
     ) -> EnsembleForecast:
-        """Fetch historical daily max temperatures from the Open-Meteo archive API.
+        """Fetch historical daily extremes from the Open-Meteo archive API.
 
         Makes a single request that returns data for all requested models
         (best_match, ECMWF, GFS) for the given date range.
@@ -623,6 +665,7 @@ class OpenMeteoClient:
             models: List of model identifiers to fetch. Defaults to all three.
             start_date: Start of the historical range (inclusive). Defaults to 60 days ago.
             end_date: End of the historical range (inclusive). Defaults to today.
+            metric: Daily high vs low extreme to return.
 
         Returns:
             EnsembleForecast with one Forecast per model that had data.
@@ -639,16 +682,19 @@ class OpenMeteoClient:
         end_str = end_date.isoformat()
         model_list = models if models is not None else ["best_match", "ecmwf", "gfs"]
 
-        key = _archive_cache_key(lat, lon, start_str, end_str)
+        key = _archive_cache_key(lat, lon, start_str, end_str, metric)
         cached = self._cache.get(key)
         if isinstance(cached, dict):
             try:
-                forecasts = _parse_archive_response(city, lat, lon, cached, model_list)
+                forecasts = _parse_archive_response(
+                    city, lat, lon, cached, model_list, metric
+                )
                 return EnsembleForecast(
                     city=city,
                     lat=lat,
                     lon=lon,
                     model_forecasts={f.model_name: f for f in forecasts},
+                    metric=metric,
                 )
             except (ValueError, TypeError, OpenMeteoParseError):
                 pass
@@ -664,7 +710,7 @@ class OpenMeteoClient:
             "longitude": lon,
             "start_date": start_str,
             "end_date": end_str,
-            "daily": "temperature_2m_max",
+            "daily": _daily_temp_field(metric),
             "temperature_unit": DEFAULT_TEMPERATURE_UNIT,
             "timezone": DEFAULT_TIMEZONE,
         }
@@ -681,13 +727,16 @@ class OpenMeteoClient:
 
         self._cache.set(key, raw)
 
-        forecasts = _parse_archive_response(city, lat, lon, raw, model_list)
+        forecasts = _parse_archive_response(city, lat, lon, raw, model_list, metric)
         return EnsembleForecast(
             city=city,
             lat=lat,
             lon=lon,
             model_forecasts={f.model_name: f for f in forecasts},
+            metric=metric,
         )
+
+
 
 
 __all__ = [

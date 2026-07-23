@@ -37,11 +37,30 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     in a single transaction and is fine for a one-shot schema (no
     per-statement error handling needed because the schema has no
     ``ALTER TABLE`` statements that could fail on a re-run).
+
+    Also rebuilds ``bias_factors`` when an older schema is missing the
+    ``metric`` column (HIGH/LOW bias split) — bias rows are recomputed
+    by CityDiscoveryJob / BiasRecalculationJob.
     """
     if not _SCHEMA_PATH.exists():
         raise FileNotFoundError(f"Schema file not found: {_SCHEMA_PATH}")
+    _maybe_rebuild_bias_factors(conn)
     sql = _SCHEMA_PATH.read_text(encoding="utf-8")
     conn.executescript(sql)
+
+
+def _maybe_rebuild_bias_factors(conn: sqlite3.Connection) -> None:
+    """Drop legacy ``bias_factors`` tables that lack the ``metric`` column."""
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bias_factors'"
+    ).fetchone()
+    if row is None:
+        return
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(bias_factors)").fetchall()}
+    if "metric" in cols:
+        return
+    conn.execute("DROP TABLE bias_factors")
+
 
 
 def _set_permissions(db_path: str) -> None:

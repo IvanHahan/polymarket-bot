@@ -30,6 +30,19 @@ class BucketKind(StrEnum):
     ABOVE = "above"
 
 
+class TempMetric(StrEnum):
+    """Whether the market settles on daily high or daily low temperature.
+
+    Polymarket weather events are either ``highest temperature`` or
+    ``lowest temperature`` questions. Forecasts, NOAA bias, and edge
+    detection must use the matching extreme — scoring a low market with
+    daily-max forecasts produces systematically wrong sides.
+    """
+
+    HIGH = "high"
+    LOW = "low"
+
+
 class Market(BaseModel):
     """Represents a Polymarket weather prediction market.
 
@@ -41,6 +54,7 @@ class Market(BaseModel):
         bucket_temp: Temperature bucket value extracted from the question.
         bucket_kind: How ``bucket_temp`` maps onto the continuous axis
             (exact 1°C bin vs open-ended tails).
+        metric: Daily high vs low — which extreme the market settles on.
         token_ids: Mapping of outcome name ("Yes", "No") to token ID string.
         outcome_prices: Mapping of outcome name to current price (0.01-0.99).
         liquidity: Total market liquidity in USD.
@@ -52,6 +66,7 @@ class Market(BaseModel):
     city: str | None = None
     bucket_temp: float | None = None
     bucket_kind: BucketKind = BucketKind.EXACT
+    metric: TempMetric = TempMetric.HIGH
     token_ids: dict[str, str] = Field(default_factory=dict)
     outcome_prices: dict[str, float] = Field(default_factory=dict)
     liquidity: float = Field(ge=0.0)
@@ -167,11 +182,13 @@ class ParsedQuestion(BaseModel):
         city: Extracted city name, or None if not found.
         bucket_temp: Extracted temperature value, or None if not found.
         bucket_kind: How the temperature maps onto the continuous axis.
+        metric: Daily high vs low extreme referenced by the question.
     """
 
     city: str | None = None
     bucket_temp: float | None = None
     bucket_kind: BucketKind = BucketKind.EXACT
+    metric: TempMetric = TempMetric.HIGH
 
 
 # Known city names from configuration. These are used for heuristic extraction
@@ -377,6 +394,21 @@ def _infer_bucket_kind(question: str) -> BucketKind:
     return BucketKind.EXACT
 
 
+def _infer_temp_metric(question: str) -> TempMetric:
+    """Infer daily high vs low from question phrasing.
+
+    ``lowest`` wins over ``highest`` when both appear (should not happen
+    in Polymarket titles). Legacy questions without either word default
+    to :attr:`TempMetric.HIGH`.
+    """
+    q = question.lower()
+    if re.search(r"\blowest\b", q):
+        return TempMetric.LOW
+    if re.search(r"\bhighest\b", q):
+        return TempMetric.HIGH
+    return TempMetric.HIGH
+
+
 def parse_question(question: str, known_cities: set[str] | None = None) -> ParsedQuestion:
     """Extract city name and temperature bucket from a market question.
 
@@ -390,8 +422,8 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
             Defaults to the built-in list of common cities.
 
     Returns:
-        ParsedQuestion with extracted city, bucket_temp, and bucket_kind
-        (``EXACT`` when no open-ended phrasing is detected).
+        ParsedQuestion with extracted city, bucket_temp, bucket_kind
+        (``EXACT`` when no open-ended phrasing is detected), and metric.
     """
     cities = known_cities if known_cities is not None else _KNOWN_CITIES
     question_lower = question.lower()
@@ -442,4 +474,10 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
                     continue
 
     bucket_kind = _infer_bucket_kind(question) if bucket_temp is not None else BucketKind.EXACT
-    return ParsedQuestion(city=city, bucket_temp=bucket_temp, bucket_kind=bucket_kind)
+    metric = _infer_temp_metric(question)
+    return ParsedQuestion(
+        city=city,
+        bucket_temp=bucket_temp,
+        bucket_kind=bucket_kind,
+        metric=metric,
+    )

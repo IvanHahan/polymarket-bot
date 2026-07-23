@@ -185,7 +185,7 @@ class TestBiasRecalculationJobExecute:
         assert result.data["total"] == 1
         assert result.data["cities"][0]["city"] == "London"
         assert result.data["cities"][0]["success"] is True
-        assert result.data["cities"][0]["factors_computed"] == 1
+        assert result.data["cities"][0]["factors_computed"] == 2
 
     async def test_station_failure_is_isolated(
         self,
@@ -234,7 +234,8 @@ class TestBiasRecalculationJobExecute:
         async def fake_station(*args: Any, **kwargs: Any) -> StationData:
             nonlocal call_count
             call_count += 1
-            if call_count == 1:
+            # First city runs HIGH then LOW (2 calls); second city fails.
+            if call_count <= 2:
                 return mock_station_data
             raise ValueError("NOAA API timeout")
 

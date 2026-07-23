@@ -5,6 +5,7 @@ from weather_forecast.models.market import (
     Market,
     MarketList,
     ParsedQuestion,
+    TempMetric,
     parse_question,
 )
 from weather_forecast.models.position import (
@@ -41,6 +42,7 @@ __all__ = [
     "PositionStatus",
     "ResolutionOutcome",
     "StationData",
+    "TempMetric",
     "TradeSignal",
     "parse_question",
 ]

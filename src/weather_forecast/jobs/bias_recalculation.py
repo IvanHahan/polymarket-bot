@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 
 from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import recalculate_bias_for_city
+from weather_forecast.models.market import TempMetric
 from weather_forecast.fetcher.noaa import NoaaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
@@ -130,40 +131,45 @@ class BiasRecalculationJob(Job):
             for city_key, city_cfg in cities.items():
                 city_name = city_cfg.name
                 try:
-                    station_data = await self._noaa.fetch_station_data_async(
-                        station_id=city_cfg.station.id,
-                        station_name=city_cfg.station.name,
-                        start=start_date,
-                        end=end_date,
-                    )
+                    factors_total = 0
+                    for metric in (TempMetric.HIGH, TempMetric.LOW):
+                        station_data = await self._noaa.fetch_station_data_async(
+                            station_id=city_cfg.station.id,
+                            station_name=city_cfg.station.name,
+                            start=start_date,
+                            end=end_date,
+                            metric=metric,
+                        )
 
-                    archive_ensemble = await self._open_meteo.fetch_historical_ensemble(
-                        client=http_client,
-                        city=city_name,
-                        lat=city_cfg.lat,
-                        lon=city_cfg.lon,
-                        start_date=start_date,
-                        end_date=end_date,
-                    )
+                        archive_ensemble = await self._open_meteo.fetch_historical_ensemble(
+                            client=http_client,
+                            city=city_name,
+                            lat=city_cfg.lat,
+                            lon=city_cfg.lon,
+                            start_date=start_date,
+                            end_date=end_date,
+                            metric=metric,
+                        )
 
-                    forecasts = list(archive_ensemble.model_forecasts.values())
-                    factors = recalculate_bias_for_city(
-                        city=city_name,
-                        station_data=station_data,
-                        forecasts=forecasts,
-                    )
+                        forecasts = list(archive_ensemble.model_forecasts.values())
+                        factors = recalculate_bias_for_city(
+                            city=city_name,
+                            station_data=station_data,
+                            forecasts=forecasts,
+                        )
+                        factors_total += len(factors)
 
                     results.append(
                         {
                             "city": city_name,
                             "success": True,
-                            "factors_computed": len(factors),
+                            "factors_computed": factors_total,
                         }
                     )
                     logger.info(
                         "Bias recalculation OK for {}: {} factor(s)",
                         city_name,
-                        len(factors),
+                        factors_total,
                     )
 
                 except Exception as exc:  # noqa: BLE001

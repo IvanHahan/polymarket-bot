@@ -60,7 +60,9 @@ weather_strategy:
   # spikes on single-model / near-perfect-agreement ensembles).
   ensemble_min_std: 1.0
   max_signals_per_run: 5
-  require_bias: false
+  # Skip cities/metrics with no stored bias factors — uncorrected grid
+  # forecasts systematically mis-side heat markets vs Wunderground.
+  require_bias: true
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:

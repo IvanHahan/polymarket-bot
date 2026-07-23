@@ -119,6 +119,24 @@ class TestParseQuestion:
         assert result.bucket_kind == BucketKind.AT_LEAST
         assert result.bucket_temp == 22.0
 
+    def test_lowest_temperature_metric(self) -> None:
+        """'lowest temperature' questions map to TempMetric.LOW."""
+        from weather_forecast.models.market import TempMetric
+
+        q = "Will the lowest temperature in London be 22°C or higher on July 22?"
+        result = parse_question(q)
+        assert result.city == "London"
+        assert result.bucket_temp == 22.0
+        assert result.metric is TempMetric.LOW
+
+    def test_highest_temperature_metric(self) -> None:
+        """'highest temperature' questions map to TempMetric.HIGH."""
+        from weather_forecast.models.market import TempMetric
+
+        q = "Will the highest temperature in Seoul be 30°C or higher on July 23?"
+        result = parse_question(q)
+        assert result.metric is TempMetric.HIGH
+
     def test_extract_or_higher_kind(self) -> None:
         """'or higher' maps to AT_LEAST."""
         from weather_forecast.models.market import BucketKind

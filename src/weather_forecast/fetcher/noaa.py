@@ -1,7 +1,7 @@
 """NOAA ISD (Integrated Surface Database) station data fetcher.
 
 Fetches historical hourly weather observations from NOAA NCEI and derives
-daily maximum temperatures for bias-correction calibration.
+daily maximum or minimum temperatures for bias-correction calibration.
 
 The :class:`NoaaClient` owns a :class:`ForecastCache` (in-memory,
 TTL-bounded) and exposes :meth:`fetch_station_data` (sync) and
@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from weather_forecast.fetcher.cache import ForecastCache
 from weather_forecast.models.forecast import StationData
+from weather_forecast.models.market import TempMetric
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -295,14 +296,19 @@ def _parse_observation_datetime(record: dict[str, Any]) -> datetime | None:
     return None
 
 
-def _hourly_to_daily_max(records: list[dict[str, Any]]) -> dict[date, float | None]:
-    """Aggregate hourly observations into daily maximum temperatures.
+def _hourly_to_daily_extreme(
+    records: list[dict[str, Any]],
+    metric: TempMetric,
+) -> dict[date, float | None]:
+    """Aggregate hourly observations into daily high or low temperatures.
 
     Args:
         records: List of raw NOAA observation records.
+        metric: Whether to take the daily maximum (``TempMetric.HIGH``) or
+            minimum (``TempMetric.LOW``) across hourly readings.
 
     Returns:
-        Mapping from calendar date to the maximum temperature observed on
+        Mapping from calendar date to the extreme temperature observed on
         that day.  Dates with no valid temperature readings map to ``None``.
     """
     temps_by_date: dict[date, list[float]] = defaultdict(list)
@@ -315,11 +321,12 @@ def _hourly_to_daily_max(records: list[dict[str, Any]]) -> dict[date, float | No
         if temp is not None:
             temps_by_date[obs_dt.date()].append(temp)
 
-    daily_max: dict[date, float | None] = {}
+    aggregate = max if metric is TempMetric.HIGH else min
+    daily_extreme: dict[date, float | None] = {}
     for d, temps in temps_by_date.items():
-        daily_max[d] = max(temps) if temps else None
+        daily_extreme[d] = aggregate(temps) if temps else None
 
-    return daily_max
+    return daily_extreme
 
 
 def _build_station_data(
@@ -328,16 +335,26 @@ def _build_station_data(
     start: date,
     end: date,
     records: list[dict[str, Any]],
+    metric: TempMetric = TempMetric.HIGH,
 ) -> StationData:
-    """Build a :class:`StationData` from raw records, aligning missing days with ``None``."""
-    daily_max = _hourly_to_daily_max(records)
+    """Build a :class:`StationData` from raw records, aligning missing days with ``None``.
+
+    Args:
+        station_id: NOAA ISD station identifier.
+        station_name: Human-readable station name.
+        start: Start of the requested date range (inclusive).
+        end: End of the requested date range (inclusive).
+        records: Raw hourly NOAA observation records (cached or freshly fetched).
+        metric: Daily high vs low extreme to derive from hourly readings.
+    """
+    daily_extreme = _hourly_to_daily_extreme(records, metric)
 
     dates: list[date] = []
     temperatures: list[float | None] = []
     current = start
     while current <= end:
         dates.append(current)
-        temperatures.append(daily_max.get(current))
+        temperatures.append(daily_extreme.get(current))
         current += timedelta(days=1)
 
     missing_count = sum(1 for t in temperatures if t is None)
@@ -364,6 +381,7 @@ def _build_station_data(
         station_name=station_name,
         dates=dates,
         temperatures=temperatures,
+        metric=metric,
         source_url=HttpUrl(source_url),
     )
 
@@ -443,20 +461,26 @@ class NoaaClient:
         station_name: str,
         start: date,
         end: date,
+        metric: TempMetric = TempMetric.HIGH,
         *,
         client: httpx.Client | None = None,
     ) -> StationData:
-        """Fetch historical daily maximum temperatures from NOAA ISD (sync).
+        """Fetch historical daily high or low temperatures from NOAA ISD (sync).
+
+        Raw hourly observations are cached once per station and date range;
+        both ``TempMetric.HIGH`` and ``TempMetric.LOW`` can be derived from
+        the same cached fetch.
 
         Args:
             station_id: NOAA ISD station identifier (e.g. ``"037720099999"``).
             station_name: Human-readable station name (e.g. ``"London Heathrow"``).
             start: Start of the date range (inclusive).
             end: End of the date range (inclusive).
+            metric: Daily high vs low extreme to derive from hourly readings.
             client: Optional ``httpx.Client`` to reuse across calls.
 
         Returns:
-            A ``StationData`` model containing daily max temperatures for
+            A ``StationData`` model containing daily temperatures for
             every calendar date in the requested range. Missing days are
             represented by ``None`` entries so ``dates`` and
             ``temperatures`` remain aligned.
@@ -471,7 +495,7 @@ class NoaaClient:
         key = _cache_key(station_id, start, end)
         cached = self._cache.get(key)
         if cached is not None and isinstance(cached, list):
-            return _build_station_data(station_id, station_name, start, end, cached)
+            return _build_station_data(station_id, station_name, start, end, cached, metric)
 
         own_client = client is None
         http_client = client or _build_client(self.config)
@@ -482,7 +506,7 @@ class NoaaClient:
                 http_client.close()
 
         self._cache.set(key, records)
-        return _build_station_data(station_id, station_name, start, end, records)
+        return _build_station_data(station_id, station_name, start, end, records, metric)
 
     # ------------------------------------------------------------------
     # Public async API
@@ -494,17 +518,24 @@ class NoaaClient:
         station_name: str,
         start: date,
         end: date,
+        metric: TempMetric = TempMetric.HIGH,
     ) -> StationData:
-        """Fetch historical daily maximum temperatures from NOAA ISD (async).
+        """Fetch historical daily high or low temperatures from NOAA ISD (async).
+
+        Raw hourly observations are cached once per station and date range;
+        both ``TempMetric.HIGH`` and ``TempMetric.LOW`` can be derived from
+        the same cached fetch.
 
         Args:
             station_id: NOAA ISD station identifier.
             station_name: Human-readable station name.
             start: Start of the date range (inclusive).
             end: End of the date range (inclusive).
+            metric: Daily high vs low extreme to derive from hourly readings.
 
         Returns:
-            A ``StationData`` model containing daily max temperatures.
+            A ``StationData`` model containing daily temperatures for the
+            requested metric.
 
         Raises:
             NOAARequestError: If the HTTP request fails after retries.
@@ -516,13 +547,13 @@ class NoaaClient:
         key = _cache_key(station_id, start, end)
         cached = self._cache.get(key)
         if cached is not None and isinstance(cached, list):
-            return _build_station_data(station_id, station_name, start, end, cached)
+            return _build_station_data(station_id, station_name, start, end, cached, metric)
 
         async with _build_async_client(self.config) as http_client:
             records = await _fetch_noaa_async(http_client, station_id, start, end)
 
         self._cache.set(key, records)
-        return _build_station_data(station_id, station_name, start, end, records)
+        return _build_station_data(station_id, station_name, start, end, records, metric)
 
 
 __all__ = [

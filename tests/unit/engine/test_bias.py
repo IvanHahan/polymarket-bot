@@ -456,6 +456,46 @@ class TestBiasDatabase:
         delete_bias_factor("London", "ecmwf")
         assert load_bias_factor("London", "ecmwf") is None
 
+    def test_high_and_low_bias_are_independent(self, conn, monkeypatch):
+        """HIGH and LOW bias rows share city+model but do not overwrite each other."""
+        from weather_forecast.models.market import TempMetric
+
+        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
+
+        store_bias_factor(
+            BiasFactor(
+                city="London",
+                model_name="ecmwf",
+                bias=1.0,
+                sample_size=40,
+                std=0.5,
+                computed_at=datetime(2026, 5, 1, tzinfo=UTC),
+                metric=TempMetric.HIGH,
+            )
+        )
+        store_bias_factor(
+            BiasFactor(
+                city="London",
+                model_name="ecmwf",
+                bias=-0.5,
+                sample_size=40,
+                std=0.8,
+                computed_at=datetime(2026, 5, 1, tzinfo=UTC),
+                metric=TempMetric.LOW,
+            )
+        )
+
+        high = load_bias_factor("London", "ecmwf", TempMetric.HIGH)
+        low = load_bias_factor("London", "ecmwf", TempMetric.LOW)
+        assert high is not None and high.bias == pytest.approx(1.0)
+        assert low is not None and low.bias == pytest.approx(-0.5)
+        assert load_bias_factors_for_city("London", TempMetric.HIGH)["ecmwf"].bias == pytest.approx(
+            1.0
+        )
+        assert load_bias_factors_for_city("London", TempMetric.LOW)["ecmwf"].bias == pytest.approx(
+            -0.5
+        )
+
     def test_recalculate_bias_for_city(self, conn, monkeypatch):
         """recalculate_bias_for_city computes and stores all factors."""
         monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")

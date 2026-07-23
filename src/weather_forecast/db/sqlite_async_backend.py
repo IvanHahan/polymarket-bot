@@ -136,6 +136,9 @@ class AsyncSqliteConnection:
 
 def _ensure_schema(sync_conn: sqlite3.Connection) -> None:
     """Run the project schema against *sync_conn* (sync, one-shot)."""
+    from weather_forecast.db.sqlite_backend import _maybe_rebuild_bias_factors
+
+    _maybe_rebuild_bias_factors(sync_conn)
     sql = _SCHEMA_PATH.read_text(encoding="utf-8")
     sync_conn.executescript(sql)
 

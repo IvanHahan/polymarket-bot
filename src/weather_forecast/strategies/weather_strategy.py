@@ -29,6 +29,7 @@ from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
+from weather_forecast.models.market import TempMetric
 from weather_forecast.strategies.base import Strategy
 from weather_forecast.strategies.opportunity_ranker import (
     ScoredOpportunity,
@@ -55,14 +56,18 @@ DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [
 _DEFAULT_SCHEDULE = Schedule(trigger_times=DEFAULT_TRIGGER_TIMES)
 
 
-def _residual_std_for_ensemble(city_name: str, model_names: list[str]) -> float | None:
+def _residual_std_for_ensemble(
+    city_name: str,
+    model_names: list[str],
+    metric: TempMetric = TempMetric.HIGH,
+) -> float | None:
     """Return the max historical bias residual std for ensemble models.
 
     Uses stored bias-factor residual std as a lower bound on forecast
     uncertainty. Returns ``None`` when no usable factors exist so
     :func:`fit_normal` falls back to ensemble disagreement + floor.
     """
-    bias_factors = load_bias_factors_for_city(city_name)
+    bias_factors = load_bias_factors_for_city(city_name, metric=metric)
     if not bias_factors:
         return None
     residuals = [
@@ -100,7 +105,10 @@ class WeatherStrategyConfig(BaseModel):
         ensemble_max_std: Standard-deviation threshold above which the
             ensemble is flagged ``low`` confidence.
         max_signals_per_run: Maximum signals emitted per strategy run.
-        require_bias: When ``True``, skip cities with no bias factors.
+        require_bias: When ``True``, skip markets whose city has no stored
+            bias factors for that market's temperature metric (high/low).
+            Defaults to ``True`` so uncorrected grid forecasts cannot
+            trade against Wunderground settlement.
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -112,7 +120,7 @@ class WeatherStrategyConfig(BaseModel):
     ensemble_min_std: float = Field(default=1.0, gt=0.0)
     ensemble_max_std: float = Field(default=2.0, gt=0.0)
     max_signals_per_run: int = Field(default=5, gt=0)
-    require_bias: bool = False
+    require_bias: bool = True
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
 
@@ -272,7 +280,7 @@ class WeatherStrategy(Strategy):
         logger.info("[{}] Evaluating {} weather market(s)", run_id, len(markets))
 
         city_results: dict[str, CityResult] = {}
-        forecast_cache: dict[str, EnsembleForecast | None] = {}
+        forecast_cache: dict[tuple[str, TempMetric], EnsembleForecast | None] = {}
         candidates: list[ScoredOpportunity] = []
         unknown_cities_alerted: set[str] = set()
 
@@ -355,7 +363,7 @@ class WeatherStrategy(Strategy):
         clob_wrapper: ClobClientWrapper,
         allowed_keys: set[str],
         city_results: dict[str, CityResult],
-        forecast_cache: dict[str, EnsembleForecast | None],
+        forecast_cache: dict[tuple[str, TempMetric], EnsembleForecast | None],
         unknown_cities_alerted: set[str],
     ) -> ScoredOpportunity | None:
         """Score a single market when it passes registry gates."""
@@ -401,11 +409,14 @@ class WeatherStrategy(Strategy):
         if city_key not in city_results:
             city_results[city_key] = CityResult(city=city_cfg.name, run_id=run_id)
 
-        if self._config.require_bias and not load_bias_factors_for_city(city_cfg.name):
+        if self._config.require_bias and not load_bias_factors_for_city(
+            city_cfg.name, metric=market.metric
+        ):
             logger.debug(
-                "[{}] Skipping {}: no bias factors (require_bias=True)",
+                "[{}] Skipping {}: no bias factors for metric={} (require_bias=True)",
                 run_id,
                 city_cfg.name,
+                market.metric.value,
             )
             return None
 
@@ -415,6 +426,7 @@ class WeatherStrategy(Strategy):
             run_id,
             http_client,
             forecast_cache,
+            metric=market.metric,
         )
         if ensemble is None:
             city_results[city_key].success = False
@@ -436,14 +448,19 @@ class WeatherStrategy(Strategy):
         city_cfg: CityRecord,
         run_id: str,
         http_client: httpx.AsyncClient,
-        forecast_cache: dict[str, EnsembleForecast | None],
+        forecast_cache: dict[tuple[str, TempMetric], EnsembleForecast | None],
+        *,
+        metric: TempMetric,
     ) -> EnsembleForecast | None:
-        """Return a bias-corrected ensemble, fetching at most once per city per run."""
-        if city_key in forecast_cache:
-            return forecast_cache[city_key]
+        """Return a bias-corrected ensemble, fetching at most once per city+metric per run."""
+        cache_key = (city_key, metric)
+        if cache_key in forecast_cache:
+            return forecast_cache[cache_key]
 
-        ensemble = await self._fetch_and_correct(city_key, city_cfg, run_id, http_client)
-        forecast_cache[city_key] = ensemble
+        ensemble = await self._fetch_and_correct(
+            city_key, city_cfg, run_id, http_client, metric=metric
+        )
+        forecast_cache[cache_key] = ensemble
         return ensemble
 
     # ------------------------------------------------------------------
@@ -456,8 +473,15 @@ class WeatherStrategy(Strategy):
         city_cfg: CityRecord,
         run_id: str,
         http_client: httpx.AsyncClient,
+        *,
+        metric: TempMetric,
     ) -> EnsembleForecast | None:
-        logger.info("[{}] Fetching forecasts for {}", run_id, city_cfg.name)
+        logger.info(
+            "[{}] Fetching {} forecasts for {}",
+            run_id,
+            metric.value,
+            city_cfg.name,
+        )
 
         cfg = self._config
         try:
@@ -468,12 +492,13 @@ class WeatherStrategy(Strategy):
                 lon=city_cfg.lon,
                 models=list(cfg.model_weights.keys()) or ["best_match", "ecmwf", "gfs"],
                 days=2,
+                metric=metric,
             )
         except Exception as exc:  # noqa: BLE001
             logger.error("[{}] Forecast fetch failed for {}: {}", run_id, city_cfg.name, exc)
             return None
 
-        bias_factors = load_bias_factors_for_city(city_cfg.name)
+        bias_factors = load_bias_factors_for_city(city_cfg.name, metric=metric)
         if bias_factors:
             corrected: dict[str, Forecast] = {}
             for model_name, forecast in ensemble.model_forecasts.items():
@@ -481,10 +506,11 @@ class WeatherStrategy(Strategy):
                 if factor is not None:
                     corrected[model_name] = apply_bias(forecast, factor)
                     logger.debug(
-                        "[{}] Applied bias correction for {}/{}: {:.3f}°C",
+                        "[{}] Applied bias correction for {}/{}/{}: {:.3f}°C",
                         run_id,
                         city_cfg.name,
                         model_name,
+                        metric.value,
                         factor.bias,
                     )
                 else:
@@ -494,6 +520,7 @@ class WeatherStrategy(Strategy):
                 lat=ensemble.lat,
                 lon=ensemble.lon,
                 model_forecasts=corrected,
+                metric=metric,
             )
 
         return ensemble
@@ -555,7 +582,11 @@ class WeatherStrategy(Strategy):
             )
             return None
 
-        residual_std = _residual_std_for_ensemble(city_cfg.name, ensemble_result.model_names)
+        residual_std = _residual_std_for_ensemble(
+            city_cfg.name,
+            ensemble_result.model_names,
+            metric=market.metric,
+        )
         distribution = fit_normal(
             ensemble_result,
             min_std=cfg.ensemble_min_std,
@@ -596,12 +627,13 @@ class WeatherStrategy(Strategy):
         signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
         if signal is None:
             logger.debug(
-                "[{}] No edge for {}: forecast={:.4f} yes={:.4f} kind={}",
+                "[{}] No edge for {}: forecast={:.4f} yes={:.4f} kind={} metric={}",
                 run_id,
                 market.condition_id[:8],
                 forecast_prob,
                 yes_price,
                 market.bucket_kind,
+                market.metric.value,
             )
             return None
 

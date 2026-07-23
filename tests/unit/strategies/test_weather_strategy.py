@@ -19,6 +19,7 @@ import pytest
 from weather_forecast.city_registry import CityRecord, CityRegistry, StationRecord
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext
+from weather_forecast.models.market import TempMetric
 from weather_forecast.strategies.weather_strategy import (
     DEFAULT_TRIGGER_TIMES,
     CityResult,
@@ -68,6 +69,7 @@ def _default_strategy_config() -> WeatherStrategyConfig:
         model_weights={"ecmwf": 0.5, "gfs": 0.5},
         ensemble_min_std=1.0,
         ensemble_max_std=2.0,
+        require_bias=False,
         clob=ClobClientConfig(dry_run=True),
     )
 
@@ -157,7 +159,7 @@ class TestWeatherStrategyConfig:
         assert cfg.ensemble_min_std == 1.0
         assert cfg.ensemble_max_std == 2.0
         assert cfg.max_signals_per_run == 5
-        assert cfg.require_bias is False
+        assert cfg.require_bias is True
         assert cfg.clob.dry_run is True
 
     def test_clob_is_a_dedicated_config(self) -> None:
@@ -419,6 +421,59 @@ class TestMarketFirstPipeline:
             await s.run_cities()
 
         fetch_forecast.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_forecast_cache_keyed_by_metric(
+        self,
+        strategy_config: WeatherStrategyConfig,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+    ) -> None:
+        """HIGH and LOW markets for the same city must not share a forecast cache entry."""
+        from weather_forecast.models.market import Market, MarketList, TempMetric
+
+        high_market = Market(
+            condition_id="cond-high",
+            question="Will the highest temperature in London be 22°C?",
+            city="London",
+            bucket_temp=22.0,
+            metric=TempMetric.HIGH,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        low_market = Market(
+            condition_id="cond-low",
+            question="Will the lowest temperature in London be 12°C?",
+            city="London",
+            bucket_temp=12.0,
+            metric=TempMetric.LOW,
+            token_ids={"Yes": "tk-yes-2", "No": "tk-no-2"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        s = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=strategy_config,
+        )
+        fetch_forecast = AsyncMock(return_value=mock_ensemble)
+
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.GammaClient.fetch_weather_markets_async",
+                new=AsyncMock(return_value=MarketList(markets=[high_market, low_market])),
+            ),
+            patch.object(s, "_fetch_and_correct", new=fetch_forecast),
+            patch.object(s, "_build_scored_opportunity", new=AsyncMock(return_value=None)),
+        ):
+            await s.run_cities()
+
+        assert fetch_forecast.await_count == 2
+        metrics = {call.kwargs.get("metric") for call in fetch_forecast.await_args_list}
+        assert metrics == {TempMetric.HIGH, TempMetric.LOW}
 
     @pytest.mark.asyncio
     async def test_unknown_city_skipped(
@@ -711,6 +766,7 @@ class TestEvaluateMarket:
     ) -> None:
         market = SimpleNamespace(
             condition_id="c1",
+            metric=TempMetric.HIGH,
             bucket_temp=None,
             token_ids={"Yes": "tk-yes"},
         )
@@ -736,6 +792,7 @@ class TestEvaluateMarket:
 
         market = SimpleNamespace(
             condition_id="c1",
+            metric=TempMetric.HIGH,
             bucket_temp=21.0,
             bucket_kind=BucketKind.EXACT,
             token_ids={},
@@ -822,6 +879,7 @@ class TestEvaluateMarket:
 
         market = SimpleNamespace(
             condition_id="c1",
+            metric=TempMetric.HIGH,
             bucket_temp=21.0,
             bucket_kind=BucketKind.EXACT,
             token_ids={"Yes": "tk-yes"},
