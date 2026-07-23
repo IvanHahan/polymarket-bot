@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
+from weather_forecast.models.market import TempMetric
+
 
 class Forecast(BaseModel):
     """A single-model weather forecast for a city.
@@ -16,8 +18,9 @@ class Forecast(BaseModel):
         lat: Latitude of the forecast location.
         lon: Longitude of the forecast location.
         model_name: Name of the weather model (e.g. "best_match", "ecmwf", "gfs").
-        temperatures: List of daily maximum temperatures in Celsius.
+        temperatures: Daily temperatures (°C) for :attr:`metric` (high or low).
         dates: List of ISO date strings (YYYY-MM-DD) corresponding to temperatures.
+        metric: Whether ``temperatures`` are daily highs or daily lows.
         timestamp: UTC datetime when the forecast was fetched.
     """
 
@@ -27,6 +30,7 @@ class Forecast(BaseModel):
     model_name: str = Field(min_length=1)
     temperatures: list[float]
     dates: list[str]
+    metric: TempMetric = TempMetric.HIGH
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @field_validator("temperatures")
@@ -64,12 +68,14 @@ class EnsembleForecast(BaseModel):
         lat: Latitude of the forecast location.
         lon: Longitude of the forecast location.
         model_forecasts: Mapping from model name to its Forecast.
+        metric: Extreme shared by all member forecasts.
     """
 
     city: str = Field(min_length=1)
     lat: float = Field(ge=-90.0, le=90.0)
     lon: float = Field(ge=-180.0, le=180.0)
     model_forecasts: dict[str, Forecast]
+    metric: TempMetric = TempMetric.HIGH
 
     @field_validator("model_forecasts")
     @classmethod
@@ -113,8 +119,9 @@ class StationData(BaseModel):
         station_id: NOAA ISD station identifier (e.g., "037720099999").
         station_name: Human-readable station name (e.g., "London Heathrow").
         dates: List of calendar dates for which data was retrieved.
-        temperatures: Daily maximum temperatures in Celsius, aligned with ``dates``.
-            A ``None`` entry indicates missing data for that date.
+        temperatures: Daily temperatures (°C) for :attr:`metric`, aligned with
+            ``dates``. A ``None`` entry indicates missing data for that date.
+        metric: Whether ``temperatures`` are daily highs or daily lows.
         source_url: The NOAA API endpoint used to fetch the raw data.
     """
 
@@ -123,8 +130,9 @@ class StationData(BaseModel):
     dates: list[date] = Field(..., description="Calendar dates with available data")
     temperatures: list[float | None] = Field(
         ...,
-        description="Daily max temperatures (°C); None if data missing for that date",
+        description="Daily temperatures (°C) for metric; None if data missing",
     )
+    metric: TempMetric = TempMetric.HIGH
     source_url: HttpUrl = Field(..., description="NOAA API endpoint used for the fetch")
 
     model_config = {"frozen": True}

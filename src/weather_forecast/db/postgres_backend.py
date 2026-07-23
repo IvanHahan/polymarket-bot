@@ -88,11 +88,38 @@ def _ensure_schema(conn: psycopg.Connection[Any]) -> None:
 
     Safe to call repeatedly: every ``CREATE`` uses ``IF NOT EXISTS`` so
     re-running on an already-bootstrapped database is a no-op.
+
+    Rebuilds ``bias_factors`` when an older schema is missing the
+    ``metric`` column (HIGH/LOW bias split).
     """
     with conn.cursor() as cur:
+        _maybe_rebuild_bias_factors(cur)
         sql = _translate_sqlite_to_postgres(_SCHEMA_PATH.read_text(encoding="utf-8"))
         cur.execute(sql)
     conn.commit()
+
+
+def _maybe_rebuild_bias_factors(cur: Any) -> None:
+    """Drop legacy ``bias_factors`` tables that lack the ``metric`` column."""
+    cur.execute(
+        """
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'bias_factors'
+        """
+    )
+    if cur.fetchone() is None:
+        return
+    cur.execute(
+        """
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'bias_factors'
+          AND column_name = 'metric'
+        """
+    )
+    if cur.fetchone() is not None:
+        return
+    cur.execute("DROP TABLE bias_factors CASCADE")
 
 
 def ensure_schema_sql() -> str:

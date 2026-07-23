@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from weather_forecast.fetcher.cache import ForecastCache
+from weather_forecast.models.market import TempMetric
 from weather_forecast.fetcher.noaa import (
     DEFAULT_CACHE_TTL_HOURS,
     NoaaClient,
@@ -21,7 +22,7 @@ from weather_forecast.fetcher.noaa import (
     _build_client,
     _fetch_noaa_async,
     _fetch_noaa_sync,
-    _hourly_to_daily_max,
+    _hourly_to_daily_extreme,
     _parse_observation_datetime,
     _parse_temperature,
 )
@@ -309,7 +310,7 @@ class TestParseObservationDatetime:
 
 
 class TestHourlyToDailyMax:
-    """Tests for ``_hourly_to_daily_max``."""
+    """Tests for ``_hourly_to_daily_extreme``."""
 
     def test_computes_daily_max(self) -> None:
         records = [
@@ -318,33 +319,43 @@ class TestHourlyToDailyMax:
             {"DATE": "2024-06-01T23:00:00", "TMP": "59.0"},
             {"DATE": "2024-06-02T10:00:00", "TMP": "77.0"},
         ]
-        result = _hourly_to_daily_max(records)
+        result = _hourly_to_daily_extreme(records, TempMetric.HIGH)
         assert result[date(2024, 6, 1)] == pytest.approx(20.0, abs=0.01)
         assert result[date(2024, 6, 2)] == pytest.approx(25.0, abs=0.01)
+
+    def test_computes_daily_min(self) -> None:
+        """LOW metric takes the daily minimum from hourly readings."""
+        records = [
+            {"DATE": "2024-06-01T00:00:00", "TMP": "50.0"},
+            {"DATE": "2024-06-01T12:00:00", "TMP": "68.0"},
+            {"DATE": "2024-06-01T23:00:00", "TMP": "59.0"},
+        ]
+        result = _hourly_to_daily_extreme(records, TempMetric.LOW)
+        assert result[date(2024, 6, 1)] == pytest.approx(10.0, abs=0.01)
 
     def test_skips_records_without_datetime(self) -> None:
         records = [
             {"DATE": "bad-date", "TMP": "100.0"},
             {"DATE": "2024-06-01T12:00:00", "TMP": "68.0"},
         ]
-        result = _hourly_to_daily_max(records)
+        result = _hourly_to_daily_extreme(records, TempMetric.HIGH)
         assert len(result) == 1
         assert result[date(2024, 6, 1)] == pytest.approx(20.0, abs=0.01)
 
     def test_skips_records_without_temperature(self) -> None:
         records = [{"DATE": "2024-06-01T12:00:00", "other": "value"}]
-        result = _hourly_to_daily_max(records)
+        result = _hourly_to_daily_extreme(records, TempMetric.HIGH)
         assert date(2024, 6, 1) not in result
 
     def test_empty_input(self) -> None:
-        assert _hourly_to_daily_max([]) == {}
+        assert _hourly_to_daily_extreme([], TempMetric.HIGH) == {}
 
     def test_day_with_all_missing_temps(self) -> None:
         records = [
             {"DATE": "2024-06-01T00:00:00", "TMP": "N/A"},
             {"DATE": "2024-06-01T01:00:00", "TMP": "missing"},
         ]
-        result = _hourly_to_daily_max(records)
+        result = _hourly_to_daily_extreme(records, TempMetric.HIGH)
         assert date(2024, 6, 1) not in result
 
 

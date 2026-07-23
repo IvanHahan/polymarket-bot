@@ -77,7 +77,7 @@ def gfs_response() -> dict[str, Any]:
                 "2026-05-25T12:00",
                 "2026-05-25T18:00",
             ],
-            "temperature_2m_max": [14.0, 16.0, 19.0, 17.5, 15.0, 18.0, 22.0, 20.0],
+            "temperature_2m": [14.0, 16.0, 19.0, 17.5, 15.0, 18.0, 22.0, 20.0],
         },
     }
 
@@ -292,7 +292,7 @@ class TestFetchSingleModelGFS:
                     "2026-05-24T18:00",
                     "2026-05-25T00:00",
                 ],
-                "temperature_2m_max": [None, 15.0, None, 20.0, None],
+                "temperature_2m": [None, 15.0, None, 20.0, None],
             },
         }
         respx.get("https://api.open-meteo.com/v1/gfs").mock(

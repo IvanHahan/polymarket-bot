@@ -33,11 +33,13 @@
 CREATE TABLE IF NOT EXISTS bias_factors (
     city TEXT NOT NULL,
     model_name TEXT NOT NULL,
+    metric TEXT NOT NULL DEFAULT 'high'
+        CHECK (metric IN ('high', 'low')),
     bias REAL NOT NULL,
     sample_size INTEGER NOT NULL,
     std REAL NOT NULL,
     computed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (city, model_name)
+    PRIMARY KEY (city, model_name, metric)
 );
 
 -- ---------------------------------------------------------------------------
@@ -175,6 +177,13 @@ CREATE TABLE IF NOT EXISTS position_legs (
 -- underlying weather event (city, temperature bucket, date). Same
 -- additive-column pattern — fresh DB picks it up automatically;
 -- existing DB must be re-bootstrapped.
+--
+-- HIGH/LOW bias (TempMetric): ``bias_factors`` primary key is now
+-- ``(city, model_name, metric)`` with ``metric IN ('high','low')``.
+-- Existing databases must re-bootstrap
+-- (``docker compose down -v && docker compose up -d``, or delete the
+-- local SQLite file) so low-temperature markets get their own bias
+-- rows instead of reusing daily-max calibration.
 -- ---------------------------------------------------------------------------
 
 -- ---------------------------------------------------------------------------

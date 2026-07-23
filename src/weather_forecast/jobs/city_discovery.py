@@ -29,6 +29,7 @@ from weather_forecast.db.cities_crud import (
     replace_active_set,
 )
 from weather_forecast.engine.bias import recalculate_bias_for_city
+from weather_forecast.models.market import TempMetric
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.noaa import NoaaClient
@@ -222,31 +223,36 @@ class CityDiscoveryJob(Job):
         async with httpx.AsyncClient(timeout=30.0) as http_client:
             for row in city_rows:
                 try:
-                    station_data = await self._noaa.fetch_station_data_async(
-                        station_id=row.station_id,
-                        station_name=row.station_name,
-                        start=start_date,
-                        end=end_date,
-                    )
-                    archive_ensemble = await self._open_meteo.fetch_historical_ensemble(
-                        client=http_client,
-                        city=row.display_name,
-                        lat=row.lat,
-                        lon=row.lon,
-                        start_date=start_date,
-                        end_date=end_date,
-                    )
-                    forecasts = list(archive_ensemble.model_forecasts.values())
-                    factors = recalculate_bias_for_city(
-                        city=row.display_name,
-                        station_data=station_data,
-                        forecasts=forecasts,
-                    )
+                    factors_total = 0
+                    for metric in (TempMetric.HIGH, TempMetric.LOW):
+                        station_data = await self._noaa.fetch_station_data_async(
+                            station_id=row.station_id,
+                            station_name=row.station_name,
+                            start=start_date,
+                            end=end_date,
+                            metric=metric,
+                        )
+                        archive_ensemble = await self._open_meteo.fetch_historical_ensemble(
+                            client=http_client,
+                            city=row.display_name,
+                            lat=row.lat,
+                            lon=row.lon,
+                            start_date=start_date,
+                            end_date=end_date,
+                            metric=metric,
+                        )
+                        forecasts = list(archive_ensemble.model_forecasts.values())
+                        factors = recalculate_bias_for_city(
+                            city=row.display_name,
+                            station_data=station_data,
+                            forecasts=forecasts,
+                        )
+                        factors_total += len(factors)
                     bias_results.append(
                         {
                             "city": row.display_name,
                             "success": True,
-                            "factors_computed": len(factors),
+                            "factors_computed": factors_total,
                         }
                     )
                 except Exception as exc:  # noqa: BLE001
