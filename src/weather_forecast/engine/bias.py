@@ -235,6 +235,16 @@ def compute_bias_for_ensemble(
 # ---------------------------------------------------------------------------
 
 
+def count_bias_factors() -> int:
+    """Return the number of rows in ``bias_factors``."""
+    with get_connection() as conn:
+        cursor = _execute(conn, "SELECT COUNT(*) AS n FROM bias_factors")
+        row = cursor.fetchone()
+    if row is None:
+        return 0
+    return int(row["n"] if isinstance(row, dict) else row[0])
+
+
 def store_bias_factor(factor: BiasFactor) -> None:
     """Persist a bias factor to the database.
 
