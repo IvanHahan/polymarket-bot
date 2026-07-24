@@ -201,18 +201,34 @@ async def _build_services(
 
 
 async def _maybe_trigger_city_discovery(services: ServiceRegistry) -> None:
-    """Trigger ``city_discovery`` via the scheduler when the DB has no cities.
+    """Trigger ``city_discovery`` when cities or bias factors are missing.
 
     Runs after :meth:`ServiceRegistry.start_all` so the job appears in
     scheduler status like any other manual trigger. Scheduled as a background
     task from ``amain`` so the main loop stays responsive (Telegram polling).
+
+    Bias can be empty while cities still exist — e.g. after a schema rebuild
+    that drops ``bias_factors`` for the HIGH/LOW metric split. With
+    ``require_bias: true`` the strategy then evaluates cities but emits zero
+    signals; re-running discovery recomputes bias for the active set.
     """
     from weather_forecast.db.cities_crud import count_cities
+    from weather_forecast.engine.bias import count_bias_factors
 
-    if count_cities() > 0:
+    n_cities = count_cities()
+    n_bias = count_bias_factors()
+    if n_cities > 0 and n_bias > 0:
         return
 
-    logger.info("No cities in database — triggering city_discovery job")
+    if n_cities == 0:
+        logger.info("No cities in database — triggering city_discovery job")
+    else:
+        logger.info(
+            "Cities present ({}) but bias_factors empty ({}) — triggering city_discovery",
+            n_cities,
+            n_bias,
+        )
+
     scheduler = services.get("scheduler")
     if not isinstance(scheduler, GlobalScheduler):
         logger.warning("Scheduler service missing; skipping city discovery bootstrap")
@@ -220,8 +236,9 @@ async def _maybe_trigger_city_discovery(services: ServiceRegistry) -> None:
     result = await scheduler.run_job_now("city_discovery")
     if result.success:
         logger.info(
-            "City discovery bootstrap finished (cities={})",
+            "City discovery bootstrap finished (cities={}, bias={})",
             (result.data or {}).get("cities_discovered", "?"),
+            (result.data or {}).get("bias", "?"),
         )
     else:
         logger.error("City discovery bootstrap failed: {}", result.error)

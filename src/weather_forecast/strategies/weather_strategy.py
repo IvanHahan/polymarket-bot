@@ -283,10 +283,13 @@ class WeatherStrategy(Strategy):
         forecast_cache: dict[tuple[str, TempMetric], EnsembleForecast | None] = {}
         candidates: list[ScoredOpportunity] = []
         unknown_cities_alerted: set[str] = set()
+        skipped_no_city = 0
 
         async with httpx.AsyncClient(timeout=30.0) as http_client:
             for market in markets:
                 try:
+                    if market.city is None:
+                        skipped_no_city += 1
                     scored = await self._score_market(
                         market,
                         run_id,
@@ -306,6 +309,14 @@ class WeatherStrategy(Strategy):
                         market.condition_id[:8],
                         exc,
                     )
+
+        if skipped_no_city:
+            logger.info(
+                "[{}] Skipped {} market(s) with no parsed city "
+                "(non-temp or city not in discovery registry)",
+                run_id,
+                skipped_no_city,
+            )
 
         open_count = await self._count_open_positions()
         emission_cap = compute_emission_cap(
@@ -368,11 +379,6 @@ class WeatherStrategy(Strategy):
     ) -> ScoredOpportunity | None:
         """Score a single market when it passes registry gates."""
         if market.city is None:
-            logger.debug(
-                "[{}] Skipping market {}: no parsed city",
-                run_id,
-                market.condition_id[:8],
-            )
             return None
 
         resolved = self._registry.lookup_by_name(market.city)
@@ -412,12 +418,14 @@ class WeatherStrategy(Strategy):
         if self._config.require_bias and not load_bias_factors_for_city(
             city_cfg.name, metric=market.metric
         ):
-            logger.debug(
+            logger.info(
                 "[{}] Skipping {}: no bias factors for metric={} (require_bias=True)",
                 run_id,
                 city_cfg.name,
                 market.metric.value,
             )
+            if not city_results[city_key].error:
+                city_results[city_key].error = f"no bias factors ({market.metric.value})"
             return None
 
         ensemble = await self._get_forecast(

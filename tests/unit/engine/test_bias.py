@@ -456,6 +456,37 @@ class TestBiasDatabase:
         delete_bias_factor("London", "ecmwf")
         assert load_bias_factor("London", "ecmwf") is None
 
+    def test_count_bias_factors(self, conn, monkeypatch):
+        """count_bias_factors returns the number of stored rows."""
+        from weather_forecast.engine.bias import count_bias_factors
+        from weather_forecast.models.market import TempMetric
+
+        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
+        assert count_bias_factors() == 0
+        store_bias_factor(
+            BiasFactor(
+                city="London",
+                model_name="ecmwf",
+                bias=1.0,
+                sample_size=40,
+                std=0.5,
+                computed_at=datetime(2026, 5, 1, tzinfo=UTC),
+                metric=TempMetric.HIGH,
+            )
+        )
+        store_bias_factor(
+            BiasFactor(
+                city="London",
+                model_name="ecmwf",
+                bias=-0.5,
+                sample_size=40,
+                std=0.8,
+                computed_at=datetime(2026, 5, 1, tzinfo=UTC),
+                metric=TempMetric.LOW,
+            )
+        )
+        assert count_bias_factors() == 2
+
     def test_high_and_low_bias_are_independent(self, conn, monkeypatch):
         """HIGH and LOW bias rows share city+model but do not overwrite each other."""
         from weather_forecast.models.market import TempMetric
