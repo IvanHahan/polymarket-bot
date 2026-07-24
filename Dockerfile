@@ -17,12 +17,20 @@
 # dependency floor is load-bearing: scipy (scipy.stats.norm in engine/probabilities.py,
 # ~149 MB), numpy (~66 MB), and the Ethereum stack py-clob-client drags in. AC amended
 # to <650 MB with justification in docs/TRACKER.md (T-031) + ADR-005 Notes.
+#
+# Layer-cache notes (why pip used to reinstall on every rebuild):
+#   * Pin the base to a patch tag (3.12.13-slim), not the floating 3.12-slim tag.
+#     A new digest on 3.12-slim busts FROM and rebuilds apt + pip from scratch.
+#   * Install deps BEFORE copying application source, and trim the venv BEFORE
+#     COPY src/ — so code-only edits never touch the venv layer.
+#   * Use a BuildKit cache mount for pip downloads so even a rare full layer
+#     rebuild does not re-download wheels from PyPI.
 
 ######## builder ########
-FROM python:3.12-slim AS builder
+# Patch-pinned (not python:3.12-slim) so FROM stays cacheable across rebuilds.
+FROM python:3.12.13-slim AS builder
 
-ENV PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /app
@@ -44,17 +52,18 @@ ENV PATH="/opt/venv/bin:$PATH"
 # the real source from /app/src (see header).
 COPY pyproject.toml README.md ./
 RUN mkdir -p src/weather_forecast && touch src/weather_forecast/__init__.py
-RUN pip install --no-cache-dir . \
+# Cache mount keeps downloaded wheels across layer rebuilds (e.g. after a base
+# image bump). Do NOT set PIP_NO_CACHE_DIR / --no-cache-dir here or the mount
+# is useless.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install . \
  && pip uninstall -y weather-forecast \
  && rm -rf src/
 
-# Now copy the application source (does not invalidate the pip layer above).
-COPY src/        ./src/
-COPY config/     ./config/
-COPY scripts/    ./scripts/
-
-# Trim the venv IN THE BUILDER so the subsequent COPY --from=builder copies a lean venv.
-# (Doing `rm` in a later runtime layer would NOT reclaim space — Docker layers.)
+# Trim the venv IN THE BUILDER *before* copying application source so code-only
+# changes do not invalidate this layer (and do not force runtime to re-COPY the
+# ~500 MB venv). Doing `rm` in a later runtime layer would NOT reclaim space —
+# Docker layers are additive.
 # NOTE: pytest is pulled transitively by Polymarket's own poly_eip712_structs /
 # py_order_utils packages (they mis-declare it as a runtime dep) — left in place.
 RUN /opt/venv/bin/pip uninstall -y pip \
@@ -62,8 +71,13 @@ RUN /opt/venv/bin/pip uninstall -y pip \
  && find /opt/venv -depth -type d \( -name tests -o -name test \) -exec rm -rf {} + \
  && rm -rf /opt/venv/cache /root/.cache
 
+# Application source last — invalidates only these COPY layers on code edits.
+COPY src/        ./src/
+COPY config/     ./config/
+COPY scripts/    ./scripts/
+
 ######## runtime ########
-FROM python:3.12-slim AS runtime
+FROM python:3.12.13-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
