@@ -11,7 +11,6 @@ import httpx
 import pytest
 
 from weather_forecast.fetcher.cache import ForecastCache
-from weather_forecast.models.market import TempMetric
 from weather_forecast.fetcher.noaa import (
     DEFAULT_CACHE_TTL_HOURS,
     NoaaClient,
@@ -27,6 +26,7 @@ from weather_forecast.fetcher.noaa import (
     _parse_temperature,
 )
 from weather_forecast.models.forecast import StationData
+from weather_forecast.models.market import TempMetric
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -262,10 +262,15 @@ class TestParseTemperature:
         """Celsius value is returned directly."""
         assert _parse_temperature({"TMP_C": "22.5"}) == 22.5
 
-    def test_fahrenheit_key_converts(self) -> None:
-        """Fahrenheit value is converted to Celsius."""
-        # 68 F = 20 C
-        assert _parse_temperature({"TMP": "68.0"}) == pytest.approx(20.0, abs=0.01)
+    def test_isd_tmp_tenths_with_quality(self) -> None:
+        """ISD ``TMP`` values are tenths of °C with an optional quality code."""
+        assert _parse_temperature({"TMP": "+0120,1"}) == pytest.approx(12.0)
+        assert _parse_temperature({"TMP": "-0055,5"}) == pytest.approx(-5.5)
+
+    def test_isd_tmp_missing_sentinel(self) -> None:
+        """ISD missing sentinel ``±9999`` returns ``None``."""
+        assert _parse_temperature({"TMP": "+9999,9"}) is None
+        assert _parse_temperature({"TMP": "-9999,9"}) is None
 
     def test_missing_returns_none(self) -> None:
         """Missing temperature fields return ``None``."""
@@ -276,7 +281,7 @@ class TestParseTemperature:
         assert _parse_temperature({"TMP": "N/A"}) is None
 
     def test_hourly_dry_bulb_key(self) -> None:
-        """The ``HourlyDryBulbTemperature`` key is recognised."""
+        """The ``HourlyDryBulbTemperature`` key is recognised as Fahrenheit."""
         assert _parse_temperature({"HourlyDryBulbTemperature": "50.0"}) == pytest.approx(
             10.0, abs=0.01
         )
@@ -314,10 +319,10 @@ class TestHourlyToDailyMax:
 
     def test_computes_daily_max(self) -> None:
         records = [
-            {"DATE": "2024-06-01T00:00:00", "TMP": "50.0"},
-            {"DATE": "2024-06-01T12:00:00", "TMP": "68.0"},
-            {"DATE": "2024-06-01T23:00:00", "TMP": "59.0"},
-            {"DATE": "2024-06-02T10:00:00", "TMP": "77.0"},
+            {"DATE": "2024-06-01T00:00:00", "TMP": "+0100,1"},
+            {"DATE": "2024-06-01T12:00:00", "TMP": "+0200,1"},
+            {"DATE": "2024-06-01T23:00:00", "TMP": "+0150,1"},
+            {"DATE": "2024-06-02T10:00:00", "TMP": "+0250,1"},
         ]
         result = _hourly_to_daily_extreme(records, TempMetric.HIGH)
         assert result[date(2024, 6, 1)] == pytest.approx(20.0, abs=0.01)
@@ -326,17 +331,17 @@ class TestHourlyToDailyMax:
     def test_computes_daily_min(self) -> None:
         """LOW metric takes the daily minimum from hourly readings."""
         records = [
-            {"DATE": "2024-06-01T00:00:00", "TMP": "50.0"},
-            {"DATE": "2024-06-01T12:00:00", "TMP": "68.0"},
-            {"DATE": "2024-06-01T23:00:00", "TMP": "59.0"},
+            {"DATE": "2024-06-01T00:00:00", "TMP": "+0100,1"},
+            {"DATE": "2024-06-01T12:00:00", "TMP": "+0200,1"},
+            {"DATE": "2024-06-01T23:00:00", "TMP": "+0150,1"},
         ]
         result = _hourly_to_daily_extreme(records, TempMetric.LOW)
         assert result[date(2024, 6, 1)] == pytest.approx(10.0, abs=0.01)
 
     def test_skips_records_without_datetime(self) -> None:
         records = [
-            {"DATE": "bad-date", "TMP": "100.0"},
-            {"DATE": "2024-06-01T12:00:00", "TMP": "68.0"},
+            {"DATE": "bad-date", "TMP": "+0100,1"},
+            {"DATE": "2024-06-01T12:00:00", "TMP": "+0200,1"},
         ]
         result = _hourly_to_daily_extreme(records, TempMetric.HIGH)
         assert len(result) == 1
@@ -508,7 +513,7 @@ class TestFetchStationData:
         date_range: tuple[date, date],
     ) -> None:
         start, end = date_range
-        sparse_records = [{"DATE": "2024-06-01T12:00:00", "TMP": "68.0"}]
+        sparse_records = [{"DATE": "2024-06-01T12:00:00", "TMP": "+0200,1"}]
         mock_client = MagicMock(spec=httpx.Client)
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -684,4 +689,131 @@ class TestFetchStationDataAsync:
         with pytest.raises(ValueError, match="must not be before"):
             await client.fetch_station_data_async(
                 station_id, station_name, date(2024, 6, 3), date(2024, 6, 1)
+            )
+
+
+class TestResolveCalibrationWindow:
+    """Tests for ``NoaaClient.resolve_calibration_window``."""
+
+    @staticmethod
+    def _station(
+        station_id: str,
+        station_name: str,
+        dates: list[date],
+        temperatures: list[float | None],
+    ) -> StationData:
+        return StationData(
+            station_id=station_id,
+            station_name=station_name,
+            dates=dates,
+            temperatures=temperatures,
+            source_url="https://www.ncei.noaa.gov/access/services/data/v1",
+        )
+
+    @pytest.mark.asyncio
+    async def test_uses_as_of_window_when_enough_valid_days(
+        self, client: NoaaClient, station_id: str, station_name: str
+    ) -> None:
+        as_of = date(2025, 8, 24)
+        historical_days = 60
+        start = as_of - timedelta(days=historical_days)
+        days = [start + timedelta(days=i) for i in range(historical_days + 1)]
+        station = self._station(station_id, station_name, days, [20.0] * len(days))
+
+        with patch.object(
+            client, "fetch_station_data_async", new=AsyncMock(return_value=station)
+        ) as fetch:
+            resolved = await client.resolve_calibration_window(
+                station_id,
+                station_name,
+                historical_days=historical_days,
+                as_of=as_of,
+                min_valid_days=30,
+            )
+
+        assert resolved == (start, as_of)
+        assert fetch.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_lagged_window(
+        self, client: NoaaClient, station_id: str, station_name: str
+    ) -> None:
+        as_of = date(2026, 7, 25)
+        historical_days = 60
+        empty = self._station(
+            station_id,
+            station_name,
+            [as_of - timedelta(days=i) for i in range(historical_days + 1)],
+            [None] * (historical_days + 1),
+        )
+        probe_end = date(2025, 8, 24)
+        probe_start = probe_end - timedelta(days=6)
+        probe = self._station(
+            station_id,
+            station_name,
+            [probe_start + timedelta(days=i) for i in range(7)],
+            [18.0, 19.0, 20.0, 21.0, 20.5, 19.5, 18.5],
+        )
+
+        async def fake_fetch(
+            station_id: str,
+            station_name: str,
+            start: date,
+            end: date,
+            metric: TempMetric = TempMetric.HIGH,
+        ) -> StationData:
+            if end == as_of:
+                return empty
+            # Any probe that covers the seeded observation week.
+            if start <= probe_end and end >= probe_start:
+                return probe
+            return self._station(station_id, station_name, [start], [None])
+
+        with patch.object(client, "fetch_station_data_async", new=fake_fetch):
+            start, end = await client.resolve_calibration_window(
+                station_id,
+                station_name,
+                historical_days=historical_days,
+                as_of=as_of,
+                min_valid_days=30,
+                max_lag_days=400,
+                probe_days=7,
+            )
+
+        assert end == probe_end
+        assert start == probe_end - timedelta(days=historical_days)
+
+    @pytest.mark.asyncio
+    async def test_raises_when_no_observations(
+        self, client: NoaaClient, station_id: str, station_name: str
+    ) -> None:
+        as_of = date(2026, 7, 25)
+
+        async def empty_fetch(
+            station_id: str,
+            station_name: str,
+            start: date,
+            end: date,
+            metric: TempMetric = TempMetric.HIGH,
+        ) -> StationData:
+            span = (end - start).days + 1
+            return self._station(
+                station_id,
+                station_name,
+                [start + timedelta(days=i) for i in range(span)],
+                [None] * span,
+            )
+
+        with (
+            patch.object(client, "fetch_station_data_async", new=empty_fetch),
+            pytest.raises(NOAAParseError, match="No NOAA observations"),
+        ):
+            await client.resolve_calibration_window(
+                station_id,
+                station_name,
+                historical_days=60,
+                as_of=as_of,
+                min_valid_days=30,
+                max_lag_days=21,
+                probe_days=7,
             )
