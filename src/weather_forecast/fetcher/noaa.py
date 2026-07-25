@@ -38,10 +38,13 @@ DEFAULT_FORMAT = "json"
 DEFAULT_CACHE_TTL_HOURS = 24.0 * 7.0  # 7 days, same as the previous on-disk default
 
 # Temperature field names used by NOAA global-hourly JSON responses.
-# The API may report temperature in either Fahrenheit or Celsius depending
-# on the station; we handle both.
-_TEMP_F_KEYS = ("TMP", "TEMP", "HourlyDryBulbTemperature")
+# ``TMP`` is the ISD air-temperature field: signed tenths of °C plus an
+# optional quality code (e.g. ``+0120,1`` → 12.0°C). Plain Fahrenheit
+# fields still appear on some ASOS-derived products.
+_TEMP_ISD_KEYS = ("TMP",)
+_TEMP_F_KEYS = ("TEMP", "HourlyDryBulbTemperature")
 _TEMP_C_KEYS = ("TMP_C", "HourlyDryBulbTemperature_C")
+_ISD_MISSING_TENTHS = 9999
 
 
 # ---------------------------------------------------------------------------
@@ -249,12 +252,40 @@ async def _fetch_noaa_async(
 # ---------------------------------------------------------------------------
 
 
+def _parse_isd_temperature(raw: Any) -> float | None:
+    """Parse an ISD ``TMP`` value into Celsius.
+
+    ISD encodes air temperature as signed tenths of a degree Celsius, often
+    with a comma-separated quality flag (``+0120,1`` → 12.0°C). The missing
+    sentinel is ``±9999``.
+
+    Args:
+        raw: Raw ``TMP`` field from a NOAA global-hourly record.
+
+    Returns:
+        Temperature in Celsius, or ``None`` if missing/unparseable.
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text in {"N/A", "missing", "null"}:
+        return None
+    if "," in text:
+        text = text.split(",", 1)[0].strip()
+    try:
+        tenths = int(text)
+    except ValueError:
+        return None
+    if abs(tenths) >= _ISD_MISSING_TENTHS:
+        return None
+    return tenths / 10.0
+
+
 def _parse_temperature(record: dict[str, Any]) -> float | None:
     """Extract the temperature in Celsius from a single NOAA observation record.
 
-    NOAA global-hourly records may contain temperature under several keys
-    depending on the station and dataset version.  This function tries the
-    most common ones and converts Fahrenheit to Celsius when necessary.
+    Prefers ISD ``TMP`` (tenths °C), then explicit Celsius keys, then
+    Fahrenheit keys converted to Celsius.
 
     Args:
         record: A single observation dictionary from the NOAA API.
@@ -263,6 +294,13 @@ def _parse_temperature(record: dict[str, Any]) -> float | None:
         Temperature in Celsius, or ``None`` if the record has no readable
         temperature field.
     """
+    for key in _TEMP_ISD_KEYS:
+        raw = record.get(key)
+        if raw is not None:
+            parsed = _parse_isd_temperature(raw)
+            if parsed is not None:
+                return parsed
+
     for key in _TEMP_C_KEYS:
         raw = record.get(key)
         if raw is not None:
@@ -281,6 +319,11 @@ def _parse_temperature(record: dict[str, Any]) -> float | None:
                 continue
 
     return None
+
+
+def count_valid_observation_days(station_data: StationData) -> int:
+    """Count days with a non-null temperature in ``station_data``."""
+    return sum(1 for temp in station_data.temperatures if temp is not None)
 
 
 def _parse_observation_datetime(record: dict[str, Any]) -> datetime | None:
@@ -451,6 +494,110 @@ class NoaaClient:
         """Return the current number of cached entries."""
         return len(self._cache)
 
+    async def resolve_calibration_window(
+        self,
+        station_id: str,
+        station_name: str,
+        historical_days: int,
+        *,
+        as_of: date | None = None,
+        min_valid_days: int = 30,
+        max_lag_days: int = 750,
+        probe_days: int = 7,
+    ) -> tuple[date, date]:
+        """Find a ``[start, end]`` window with enough NOAA observations.
+
+        Tries ``[as_of - historical_days, as_of]`` first. When the NCEI
+        ingest lags (empty recent months), probes backward in ~monthly
+        chunks until a span with observations is found, then returns a
+        full ``historical_days`` window ending on the latest observed day
+        in that probe.
+
+        Args:
+            station_id: NOAA ISD station identifier.
+            station_name: Human-readable station name.
+            historical_days: Desired calibration window length in days.
+            as_of: Nominal end date (defaults to today UTC calendar date).
+            min_valid_days: Minimum non-null daily extremes required.
+            max_lag_days: How far before ``as_of`` to search for data.
+            probe_days: Minimum probe width; actual probes use at least
+                30 days to limit NCEI round-trips under long ingest lag.
+
+        Returns:
+            Inclusive ``(start_date, end_date)`` suitable for bias jobs.
+
+        Raises:
+            NOAAParseError: If no usable observations exist within
+                ``max_lag_days`` of ``as_of``.
+        """
+        if historical_days <= 0:
+            raise ValueError("historical_days must be positive")
+        if as_of is None:
+            as_of = date.today()
+
+        candidate_end = as_of
+        candidate_start = candidate_end - timedelta(days=historical_days)
+        station = await self.fetch_station_data_async(
+            station_id=station_id,
+            station_name=station_name,
+            start=candidate_start,
+            end=candidate_end,
+            metric=TempMetric.HIGH,
+        )
+        valid = count_valid_observation_days(station)
+        if valid >= min_valid_days:
+            return candidate_start, candidate_end
+
+        logger.warning(
+            "NOAA window {}..{} for {} has only {} valid day(s) "
+            "(need {}); searching backward up to {} day(s)",
+            candidate_start.isoformat(),
+            candidate_end.isoformat(),
+            station_id,
+            valid,
+            min_valid_days,
+            max_lag_days,
+        )
+
+        earliest = as_of - timedelta(days=max_lag_days)
+        # Coarse monthly probes — weekly stepping was too chatty against NCEI
+        # when the ingest lag is hundreds of days.
+        probe_span = max(probe_days, 30)
+        probe_end = as_of - timedelta(days=1)
+        while probe_end >= earliest:
+            probe_start = max(earliest, probe_end - timedelta(days=probe_span - 1))
+            probe = await self.fetch_station_data_async(
+                station_id=station_id,
+                station_name=station_name,
+                start=probe_start,
+                end=probe_end,
+                metric=TempMetric.HIGH,
+            )
+            observed = [
+                obs_date
+                for obs_date, temp in zip(probe.dates, probe.temperatures, strict=False)
+                if temp is not None
+            ]
+            if observed:
+                end_date = max(observed)
+                start_date = end_date - timedelta(days=historical_days)
+                logger.info(
+                    "Using lagged NOAA calibration window {}..{} for {} "
+                    "({} day(s) behind as_of={})",
+                    start_date.isoformat(),
+                    end_date.isoformat(),
+                    station_id,
+                    (as_of - end_date).days,
+                    as_of.isoformat(),
+                )
+                return start_date, end_date
+            probe_end = probe_start - timedelta(days=1)
+
+        raise NOAAParseError(
+            f"No NOAA observations for station {station_id} within "
+            f"{max_lag_days} day(s) before {as_of.isoformat()}"
+        )
+
     # ------------------------------------------------------------------
     # Public sync API
     # ------------------------------------------------------------------
@@ -566,4 +713,5 @@ __all__ = [
     "NOAAParseError",
     "NoaaClient",
     "NoaaClientConfig",
+    "count_valid_observation_days",
 ]

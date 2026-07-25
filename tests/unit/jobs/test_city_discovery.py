@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -45,6 +46,9 @@ async def test_discovery_persists_city_and_recomputes_bias(memory_db: None) -> N
     archive.model_forecasts = {"best_match": MagicMock()}
     open_meteo.fetch_historical_ensemble = AsyncMock(return_value=archive)
     noaa = MagicMock()
+    noaa.resolve_calibration_window = AsyncMock(
+        return_value=(date(2025, 8, 17), date(2025, 8, 24))
+    )
     noaa.fetch_station_data_async = AsyncMock(return_value=MagicMock())
 
     job = CityDiscoveryJob(

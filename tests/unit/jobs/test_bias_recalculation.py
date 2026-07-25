@@ -128,6 +128,14 @@ class TestBiasRecalculationJobExecute:
     ) -> JobResult:
         job = _make_job(registry, open_meteo, noaa)
 
+        async def fake_window(*args: Any, **kwargs: Any) -> tuple[date, date]:
+            val = mocks.get("window_result")
+            if isinstance(val, Exception):
+                raise val
+            if isinstance(val, tuple):
+                return val
+            return date(2025, 6, 25), date(2025, 8, 24)
+
         async def fake_station(*args: Any, **kwargs: Any) -> StationData:
             val = mocks.get("station_result")
             if isinstance(val, Exception):
@@ -140,9 +148,11 @@ class TestBiasRecalculationJobExecute:
                 raise val
             return val
 
+        window_patch = patch.object(noaa, "resolve_calibration_window", new=fake_window)
         station_patch = patch.object(noaa, "fetch_station_data_async", new=fake_station)
         archive_patch = patch.object(open_meteo, "fetch_historical_ensemble", new=fake_archive)
         with contextlib.ExitStack() as stack:
+            stack.enter_context(window_patch)
             stack.enter_context(station_patch)
             stack.enter_context(archive_patch)
             if "bias_factors" in mocks:
@@ -231,6 +241,9 @@ class TestBiasRecalculationJobExecute:
         job = _make_job(reg, open_meteo, noaa)
         call_count = 0
 
+        async def fake_window(*args: Any, **kwargs: Any) -> tuple[date, date]:
+            return date(2025, 6, 25), date(2025, 8, 24)
+
         async def fake_station(*args: Any, **kwargs: Any) -> StationData:
             nonlocal call_count
             call_count += 1
@@ -242,6 +255,7 @@ class TestBiasRecalculationJobExecute:
         async def fake_archive(*args: Any, **kwargs: Any) -> EnsembleForecast:
             return mock_ensemble
 
+        window_patch = patch.object(noaa, "resolve_calibration_window", new=fake_window)
         station_patch = patch.object(noaa, "fetch_station_data_async", new=fake_station)
         archive_patch = patch.object(open_meteo, "fetch_historical_ensemble", new=fake_archive)
         bias_patch = patch(
@@ -249,7 +263,7 @@ class TestBiasRecalculationJobExecute:
             return_value=[None],
         )
 
-        with station_patch, archive_patch, bias_patch:
+        with window_patch, station_patch, archive_patch, bias_patch:
             result = await job.execute(JobContext())
 
         assert result.success is True

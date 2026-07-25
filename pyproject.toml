@@ -99,6 +99,7 @@ indent-style = "space"
 "src/weather_forecast/services/position_resolver.py" = ["TC001", "TC002", "TC003"]
 "src/weather_forecast/operator/service.py" = ["TC001", "TC002", "TC003"]
 "src/weather_forecast/main.py" = ["TC001", "TC002", "TC003"]
+"src/weather_forecast/jobs/*.py" = ["TC001", "TC002", "TC003"]
 
 [tool.mypy]
 python_version = "3.12"

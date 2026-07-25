@@ -19,18 +19,16 @@ job module never touches the file system on its own.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
-
 import httpx
 from loguru import logger
 from pydantic import BaseModel, Field
 
 from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import recalculate_bias_for_city
-from weather_forecast.models.market import TempMetric
 from weather_forecast.fetcher.noaa import NoaaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
+from weather_forecast.models.market import TempMetric
 
 _DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [(3, 0)]
 _DEFAULT_SCHEDULE = Schedule(trigger_times=_DEFAULT_TRIGGER_TIMES)
@@ -117,20 +115,22 @@ class BiasRecalculationJob(Job):
             logger.warning("No active cities configured — skipping bias recalculation")
             return JobResult(success=True, data={"cities": [], "total": 0})
 
-        end_date = date.today()
-        start_date = end_date - timedelta(days=self._config.historical_days)
         logger.info(
-            "Starting bias recalculation for {} city(s) over {} to {}",
+            "Starting bias recalculation for {} city(s) (window ~{} day(s))",
             len(cities),
-            start_date.isoformat(),
-            end_date.isoformat(),
+            self._config.historical_days,
         )
 
         results: list[dict] = []
         async with httpx.AsyncClient(timeout=30.0) as http_client:
-            for city_key, city_cfg in cities.items():
+            for _city_key, city_cfg in cities.items():
                 city_name = city_cfg.name
                 try:
+                    start_date, end_date = await self._noaa.resolve_calibration_window(
+                        station_id=city_cfg.station.id,
+                        station_name=city_cfg.station.name,
+                        historical_days=self._config.historical_days,
+                    )
                     factors_total = 0
                     for metric in (TempMetric.HIGH, TempMetric.LOW):
                         station_data = await self._noaa.fetch_station_data_async(

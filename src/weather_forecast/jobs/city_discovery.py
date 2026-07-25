@@ -12,9 +12,7 @@ recalculation is the final step for each discovered city.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, timedelta
 from enum import StrEnum
-
 from typing import TYPE_CHECKING
 
 import httpx
@@ -29,7 +27,6 @@ from weather_forecast.db.cities_crud import (
     replace_active_set,
 )
 from weather_forecast.engine.bias import recalculate_bias_for_city
-from weather_forecast.models.market import TempMetric
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.noaa import NoaaClient
@@ -37,6 +34,7 @@ from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.fetcher.settlement import city_key_from_name
 from weather_forecast.fetcher.station_registry import lookup_icao
 from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
+from weather_forecast.models.market import TempMetric
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -217,12 +215,14 @@ class CityDiscoveryJob(Job):
         else:
             logger.warning("City discovery: no eligible cities — registry unchanged")
 
-        end_date = date.today()
-        start_date = end_date - timedelta(days=self._config.historical_days)
-
         async with httpx.AsyncClient(timeout=30.0) as http_client:
             for row in city_rows:
                 try:
+                    start_date, end_date = await self._noaa.resolve_calibration_window(
+                        station_id=row.station_id,
+                        station_name=row.station_name,
+                        historical_days=self._config.historical_days,
+                    )
                     factors_total = 0
                     for metric in (TempMetric.HIGH, TempMetric.LOW):
                         station_data = await self._noaa.fetch_station_data_async(
