@@ -14,6 +14,7 @@ import pytest
 from weather_forecast.db.connection import get_connection
 from weather_forecast.engine.bias import (
     BiasFactor,
+    _computed_at_from_row,
     apply_bias,
     compute_bias,
     compute_bias_for_ensemble,
@@ -24,6 +25,7 @@ from weather_forecast.engine.bias import (
     store_bias_factor,
 )
 from weather_forecast.models.forecast import Forecast, StationData
+from weather_forecast.models.market import TempMetric
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -334,8 +336,68 @@ class TestComputeBiasForEnsemble:
 # ---------------------------------------------------------------------------
 
 
+class TestComputedAtFromRow:
+    """Postgres returns datetime; SQLite returns ISO strings."""
+
+    def test_accepts_datetime(self) -> None:
+        value = datetime(2026, 7, 25, 6, 44, 11, tzinfo=UTC)
+        assert _computed_at_from_row(value) is value
+
+    def test_naive_datetime_gets_utc(self) -> None:
+        value = datetime(2026, 7, 25, 6, 44, 11)
+        assert _computed_at_from_row(value) == datetime(2026, 7, 25, 6, 44, 11, tzinfo=UTC)
+
+    def test_accepts_isoformat_string(self) -> None:
+        value = "2026-07-25T06:44:11+00:00"
+        assert _computed_at_from_row(value) == datetime(2026, 7, 25, 6, 44, 11, tzinfo=UTC)
+
+    def test_rejects_other_types(self) -> None:
+        with pytest.raises(TypeError, match="computed_at"):
+            _computed_at_from_row(12345)
+
+
 class TestBiasDatabase:
     """Tests for bias factor database operations."""
+
+    def test_load_for_city_accepts_postgres_datetime(self, monkeypatch) -> None:
+        """Regression: psycopg returns datetime for TIMESTAMP columns."""
+        monkeypatch.setenv("_WEATHER_BOT_SKIP_IMPORT_VALIDATION", "1")
+        computed = datetime(2026, 7, 25, 6, 44, 11, tzinfo=UTC)
+
+        class _Cursor:
+            def fetchall(self):
+                return [
+                    {
+                        "city": "Tokyo",
+                        "model_name": "best_match",
+                        "metric": "low",
+                        "bias": 1.15,
+                        "sample_size": 61,
+                        "std": 0.93,
+                        "computed_at": computed,
+                    }
+                ]
+
+        class _Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(
+            "weather_forecast.engine.bias.get_connection",
+            lambda _db=None: _Conn(),
+        )
+        monkeypatch.setattr(
+            "weather_forecast.engine.bias._execute",
+            lambda *_args, **_kwargs: _Cursor(),
+        )
+
+        loaded = load_bias_factors_for_city("Tokyo", metric=TempMetric.LOW)
+        assert "best_match" in loaded
+        assert loaded["best_match"].computed_at == computed
+        assert loaded["best_match"].bias == pytest.approx(1.15)
 
     def test_store_and_load(self, conn, monkeypatch):
         """Stored bias factor can be loaded back correctly."""

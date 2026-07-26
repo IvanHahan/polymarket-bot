@@ -68,6 +68,24 @@ def _metric_from_row(row: Any) -> TempMetric:
         return TempMetric.HIGH
 
 
+def _computed_at_from_row(value: Any) -> datetime:
+    """Normalize ``computed_at`` from SQLite (str) or Postgres (datetime).
+
+    SQLite stores ISO strings; psycopg returns ``datetime`` / ``date`` objects
+    for timestamp columns. ``datetime.fromisoformat`` only accepts ``str``.
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC)
+        return parsed
+    raise TypeError(f"computed_at must be str or datetime, got {type(value).__name__}")
+
+
 def compute_bias(
     station_data: StationData,
     forecast: Forecast,
@@ -92,8 +110,7 @@ def compute_bias(
     """
     if station_data.metric != forecast.metric:
         logger.warning(
-            "Metric mismatch for bias computation: "
-            "city={}, model={}, station={}, forecast={}",
+            "Metric mismatch for bias computation: city={}, model={}, station={}, forecast={}",
             forecast.city,
             forecast.model_name,
             station_data.metric,
@@ -184,9 +201,7 @@ def apply_bias(
             f"model mismatch: forecast={forecast.model_name}, bias={bias_factor.model_name}"
         )
     if forecast.metric != bias_factor.metric:
-        raise ValueError(
-            f"metric mismatch: forecast={forecast.metric}, bias={bias_factor.metric}"
-        )
+        raise ValueError(f"metric mismatch: forecast={forecast.metric}, bias={bias_factor.metric}")
 
     corrected_temps = [t + bias_factor.bias for t in forecast.temperatures]
 
@@ -318,7 +333,7 @@ def load_bias_factor(
         bias=row["bias"],
         sample_size=row["sample_size"],
         std=row["std"],
-        computed_at=datetime.fromisoformat(row["computed_at"]),
+        computed_at=_computed_at_from_row(row["computed_at"]),
     )
 
 
@@ -364,7 +379,7 @@ def load_bias_factors_for_city(
             bias=row["bias"],
             sample_size=row["sample_size"],
             std=row["std"],
-            computed_at=datetime.fromisoformat(row["computed_at"]),
+            computed_at=_computed_at_from_row(row["computed_at"]),
         )
     return result
 
