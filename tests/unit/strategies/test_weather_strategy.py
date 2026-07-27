@@ -157,6 +157,8 @@ class TestWeatherStrategyConfig:
         assert cfg.min_liquidity == 500.0
         assert cfg.model_weights == {}
         assert cfg.ensemble_min_std == 1.0
+        assert cfg.min_side_price == 0.05
+        assert cfg.max_yes_price_for_no == 0.90
         assert cfg.ensemble_max_std == 2.0
         assert cfg.max_signals_per_run == 5
         assert cfg.require_bias is True
@@ -1128,6 +1130,106 @@ class TestEvaluateMarket:
             )
         assert result is False
         bus.emit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_skips_buy_no_on_near_certain_yes(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        """Regression: do not fade 99¢ YES favorites with penny NO."""
+        clob = MagicMock()
+        clob.get_midpoint_price.side_effect = [0.99, 0.01]
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.10,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_NO,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        assert result is False
+        bus.publish.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_skips_penny_side_price(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        """Skip BUY_YES when the traded token mid is below min_side_price."""
+        clob = MagicMock()
+        clob.get_midpoint_price.return_value = 0.01
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.40,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_YES,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        assert result is False
+        bus.publish.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_open_ended_bucket_uses_kind(

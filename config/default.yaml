@@ -63,6 +63,12 @@ weather_strategy:
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.
   require_bias: true
+  # Do not buy tokens cheaper than this (blocks 1¢ longshot NO / phantom
+  # illiquid YES mids).
+  min_side_price: 0.05
+  # Do not BUY_NO when YES is already this expensive (stop fading
+  # near-certain exact-degree favorites).
+  max_yes_price_for_no: 0.90
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:
