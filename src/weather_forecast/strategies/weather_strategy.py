@@ -109,6 +109,11 @@ class WeatherStrategyConfig(BaseModel):
             bias factors for that market's temperature metric (high/low).
             Defaults to ``True`` so uncorrected grid forecasts cannot
             trade against Wunderground settlement.
+        min_side_price: Minimum midpoint of the token we would buy.
+            Skips penny longshots (e.g. 1¢ NO on a 99¢ YES favorite).
+        max_yes_price_for_no: When considering ``BUY_NO``, skip if the
+            YES midpoint is at or above this level — do not fade
+            near-certain favorites.
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -121,6 +126,8 @@ class WeatherStrategyConfig(BaseModel):
     ensemble_max_std: float = Field(default=2.0, gt=0.0)
     max_signals_per_run: int = Field(default=5, gt=0)
     require_bias: bool = True
+    min_side_price: float = Field(default=0.05, ge=0.0, le=1.0)
+    max_yes_price_for_no: float = Field(default=0.90, ge=0.0, le=1.0)
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
 
@@ -652,6 +659,16 @@ class WeatherStrategy(Strategy):
             target_price = min(yes_price + 0.01, 0.99)
             token_id = yes_token_id
         else:
+            if yes_price >= cfg.max_yes_price_for_no:
+                logger.info(
+                    "[{}] Skipping {}: BUY_NO blocked — YES mid {:.4f} >= "
+                    "max_yes_price_for_no {:.4f} (favorite fade)",
+                    run_id,
+                    market.condition_id[:8],
+                    yes_price,
+                    cfg.max_yes_price_for_no,
+                )
+                return None
             if not no_token_id:
                 logger.debug("[{}] No NO token for market {}", run_id, market.condition_id[:8])
                 return None
@@ -677,6 +694,17 @@ class WeatherStrategy(Strategy):
             side_prob = 1.0 - forecast_prob
             target_price = min(no_price + 0.01, 0.99)
             token_id = no_token_id
+
+        if side_price < cfg.min_side_price:
+            logger.info(
+                "[{}] Skipping {}: {} side price {:.4f} < min_side_price {:.4f}",
+                run_id,
+                market.condition_id[:8],
+                side,
+                side_price,
+                cfg.min_side_price,
+            )
+            return None
 
         f_kelly = compute_kelly_fraction(
             side_prob,
