@@ -502,7 +502,7 @@ class TestServiceLifecycle:
     async def test_start_marks_running_and_loads_watch_list(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -516,7 +516,7 @@ class TestServiceLifecycle:
 
     async def test_start_with_no_positions_stays_running_waiting(self) -> None:
         with _patched_db([]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -529,7 +529,7 @@ class TestServiceLifecycle:
 
     async def test_db_error_during_start_stays_running_waiting(self) -> None:
         with _patched_db_raising(), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 assert svc.status == ServiceStatus.RUNNING
@@ -541,7 +541,7 @@ class TestServiceLifecycle:
     async def test_refresh_starts_ws_when_positions_appear(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             assert svc.status == ServiceStatus.RUNNING
             assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
@@ -560,7 +560,7 @@ class TestServiceLifecycle:
     async def test_refresh_stops_ws_when_positions_vanish(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             assert svc.status == ServiceStatus.RUNNING
             assert svc.operational_state == PositionMonitorState.MONITORING_POSITIONS
@@ -577,7 +577,7 @@ class TestServiceLifecycle:
 
     async def test_start_subscribes_to_bus_and_stop_unsubscribes(self) -> None:
         with _patched_db([]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 assert len(svc._bus.subscribers("position_opened")) == 1
@@ -590,7 +590,7 @@ class TestServiceLifecycle:
     async def test_bus_position_opened_triggers_refresh(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             assert svc.operational_state == PositionMonitorState.WAITING_FOR_POSITIONS
         with _patched_db([pos]), _ws_cm([[]]):
@@ -616,7 +616,7 @@ class TestMessageHandling:
         )
         pos = _position(legs=[leg], target_delta=0.20)
         with _patched_db([pos]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 # Tick at 0.45 (above target 0.40) — last_trade_price event
@@ -644,7 +644,7 @@ class TestMessageHandling:
         )
         pos = _position(legs=[leg], target_delta=0.20)
         received: list[Any] = []
-        svc = PositionMonitorService(PriceMonitorConfig())
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
         svc._bus.on("position_close", lambda p: received.append(p))
         with _patched_db([pos]), _ws_cm([[]]):
             await svc.start()
@@ -660,6 +660,62 @@ class TestMessageHandling:
         assert received[0]["reason"] == "take_profit"
         assert received[0]["signal_price"] == 0.45
 
+    async def test_hold_to_resolution_skips_take_profit(self) -> None:
+        """With hold_to_resolution, price targets do not close the position."""
+        leg = _leg(
+            token_id="tk-1",
+            direction="YES",
+            entry_price=0.20,
+            current_price=0.50,
+            fee_rate=0.05,
+            fees_paid=0.0,
+        )
+        pos = _position(legs=[leg], target_delta=0.20)
+        received: list[Any] = []
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=True))
+        svc._bus.on("position_close", lambda p: received.append(p))
+        with _patched_db([pos]), _ws_cm([[]]):
+            await svc.start()
+            try:
+                msg = json.dumps(
+                    {"event_type": "last_trade_price", "asset_id": "tk-1", "price": "0.45"}
+                )
+                await svc._handle_message(msg)
+                assert svc.has_positions is True
+                watched = svc._positions[pos.id]
+                assert watched.legs[0].current_price == 0.45
+            finally:
+                await svc.stop()
+        assert received == []
+
+    async def test_hold_to_resolution_skips_stop_loss(self) -> None:
+        """With hold_to_resolution, adverse moves do not close the position."""
+        leg = _leg(
+            token_id="tk-1",
+            direction="NO",
+            entry_price=0.60,
+            current_price=0.60,
+            fee_rate=0.05,
+            fees_paid=0.0,
+        )
+        pos = _position(legs=[leg], stop_loss_delta=0.20)
+        received: list[Any] = []
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=True))
+        svc._bus.on("position_close", lambda p: received.append(p))
+        with _patched_db([pos]), _ws_cm([[]]):
+            await svc.start()
+            try:
+                msg = json.dumps(
+                    {"event_type": "last_trade_price", "asset_id": "tk-1", "price": "0.35"}
+                )
+                await svc._handle_message(msg)
+                assert svc.has_positions is True
+                watched = svc._positions[pos.id]
+                assert watched.legs[0].current_price == 0.35
+            finally:
+                await svc.stop()
+        assert received == []
+
     async def test_degenerate_best_bid_ask_does_not_trigger_take_profit(self) -> None:
         """Penny NO leg must not exit on bid=0 / ask=1 placeholder tick."""
         leg = _leg(
@@ -673,7 +729,7 @@ class TestMessageHandling:
         )
         pos = _position(legs=[leg], target_delta=0.20)
         received: list[Any] = []
-        svc = PositionMonitorService(PriceMonitorConfig())
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
         svc._bus.on("position_close", lambda p: received.append(p))
         with _patched_db([pos]), _ws_cm([[]]):
             await svc.start()
@@ -697,7 +753,7 @@ class TestMessageHandling:
     async def test_unknown_token_id_ignored(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 msg = json.dumps(
@@ -712,7 +768,7 @@ class TestMessageHandling:
     async def test_malformed_message_ignored(self) -> None:
         pos = _position(legs=[_leg(token_id="tk-1")])
         with _patched_db([pos]), _ws_cm([[]]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 await svc._handle_message("not json")
@@ -758,7 +814,7 @@ class TestLoadAndRebuild:
         self,
         old_positions: list[Position],
     ) -> tuple[PositionMonitorService, FakeWS]:
-        svc = PositionMonitorService(PriceMonitorConfig())
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
         svc._positions = {p.id: p for p in old_positions}
         fake_ws = FakeWS()
         svc._ws = fake_ws
@@ -797,7 +853,7 @@ class TestLoadAndRebuild:
         new_pos = _position(position_id=1, legs=[new_leg])
 
         with _patched_db([new_pos]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             assert svc._ws is None
             await svc._load_and_rebuild()
             assert 1 in svc._positions
@@ -820,7 +876,7 @@ class TestLoadAndRebuild:
         new_pos = _position(position_id=1, legs=[new_leg])
 
         with _patched_db([new_pos]):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             assert svc._ws is None
             # No exception when there's no active WS
             await svc._load_and_rebuild()
@@ -1051,7 +1107,7 @@ class TestMessageHandlingNewProtocol:
 
     async def _start_with_leg(self, leg: PositionLeg) -> PositionMonitorService:
         pos = _position(legs=[leg])
-        svc = PositionMonitorService(PriceMonitorConfig())
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
         svc._positions = {pos.id: pos}
         return svc
 
@@ -1116,7 +1172,7 @@ class TestMessageHandlingNewProtocol:
         leg1 = _leg(leg_id=1, token_id="tk-1", entry_price=0.50, current_price=None)
         leg2 = _leg(leg_id=2, token_id="tk-2", entry_price=0.50, current_price=None)
         pos = _position(legs=[leg1, leg2])
-        svc = PositionMonitorService(PriceMonitorConfig())
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
         svc._positions = {pos.id: pos}
         msg = json.dumps(
             [
@@ -1161,7 +1217,7 @@ class TestWsLoopSendsCorrectProtocol:
             _patched_db([pos]),
             patch("weather_forecast.services.position_monitor.websockets.connect", spy_connect),
         ):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 await asyncio.sleep(0.05)
@@ -1197,7 +1253,7 @@ class TestWsLoopSendsCorrectProtocol:
                 capturing_factory,
             ),
         ):
-            svc = PositionMonitorService(PriceMonitorConfig())
+            svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
             await svc.start()
             try:
                 await asyncio.sleep(0.05)
@@ -1266,7 +1322,9 @@ class TestPersistLegPriceWritesRedis:
 
         fake_redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
         pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
-        svc = PositionMonitorService(PriceMonitorConfig(), pnl_cache=pnl_cache)
+        svc = PositionMonitorService(
+            PriceMonitorConfig(hold_to_resolution=False), pnl_cache=pnl_cache
+        )
 
         await svc._persist_leg_price(leg_id=42, price=0.55)
 
@@ -1285,6 +1343,6 @@ class TestPersistLegPriceWritesRedis:
         no longer touched by the monitor; the trading service
         writes ``exit_price`` on close.
         """
-        svc = PositionMonitorService(PriceMonitorConfig())  # no pnl_cache
+        svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))  # no pnl_cache
         # Must not raise even though there's no cache to write to.
         await svc._persist_leg_price(leg_id=42, price=0.55)

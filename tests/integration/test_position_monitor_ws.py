@@ -265,7 +265,7 @@ async def test_initial_subscribe_uses_modern_protocol(
     ``assets_ids`` listing every open leg's token_id.
     """
     await _insert_position(token_id="tk-int-1")
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         msgs = await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -287,7 +287,7 @@ async def test_initial_subscribe_batches_multiple_tokens(
     """
     pos_id_a, _ = await _insert_position(token_id="tk-A", condition_id="c1")
     pos_id_b, _ = await _insert_position(token_id="tk-B", condition_id="c2")
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         msgs = await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=3.0)
@@ -310,7 +310,7 @@ async def test_book_event_updates_leg_to_midpoint(
     ``current_price`` to the midpoint of top-of-book.
     """
     pos_id, _ = await _insert_position(token_id="tk-int-1", entry_price=0.50)
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)  # wait for subscribe
@@ -337,7 +337,7 @@ async def test_price_change_event_updates_leg_to_midpoint(
     ws_server: MockWSServer, db_file: str, patch_clob_url: None
 ) -> None:
     pos_id, _ = await _insert_position(token_id="tk-int-1", entry_price=0.50)
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -360,7 +360,7 @@ async def test_last_trade_price_event_updates_leg(
     ws_server: MockWSServer, db_file: str, patch_clob_url: None
 ) -> None:
     pos_id, _ = await _insert_position(token_id="tk-int-1", entry_price=0.50)
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -385,7 +385,7 @@ async def test_event_for_unknown_token_is_ignored(
     must not update any leg's current_price.
     """
     pos_id, _ = await _insert_position(token_id="tk-int-1")
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -412,7 +412,7 @@ async def test_unknown_event_type_does_not_crash(
 ) -> None:
     """A junk event type must be silently ignored; the service stays up."""
     await _insert_position(token_id="tk-int-1")
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -464,7 +464,7 @@ async def test_persists_price_to_redis(
     pnl_cache = PnlCache(fake_redis, ttl_seconds=60)
 
     _, leg_id = await _insert_position(token_id="tk-int-1", entry_price=0.50)
-    svc = PositionMonitorService(PriceMonitorConfig(), pnl_cache=pnl_cache)
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False), pnl_cache=pnl_cache)
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)
@@ -510,7 +510,7 @@ async def test_take_profit_emits_position_close(
         target_delta=0.20,
         cost_usdc=100.0,
     )
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     close_events: list[dict] = []
     get_bus().on(EventType.POSITION_CLOSE, lambda e: close_events.append(e))
     try:
@@ -546,7 +546,7 @@ async def test_stop_loss_emits_position_close(
         entry_price=0.50,
         stop_loss_delta=0.20,
     )
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     close_events: list[dict] = []
     get_bus().on(EventType.POSITION_CLOSE, lambda e: close_events.append(e))
     try:
@@ -585,7 +585,7 @@ async def test_reconnects_after_server_force_close(
     re-subscribe with the fresh watch list.
     """
     await _insert_position(token_id="tk-int-1")
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)  # initial subscribe
@@ -611,7 +611,7 @@ async def test_load_and_rebuild_triggers_reconnect(
     watch list. Documents the "drop and rebuild" design choice.
     """
     await _insert_position(token_id="tk-int-1")
-    svc = PositionMonitorService(PriceMonitorConfig())
+    svc = PositionMonitorService(PriceMonitorConfig(hold_to_resolution=False))
     try:
         await svc.start()
         await asyncio.to_thread(ws_server.wait_for_messages, 1, timeout=2.0)  # initial subscribe

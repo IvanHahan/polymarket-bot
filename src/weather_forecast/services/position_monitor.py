@@ -95,16 +95,22 @@ class PriceMonitorConfig(BaseSettings):
 
     Attributes:
         price_target_delta: The price improvement required to trigger
-            a take-profit exit signal (default 0.20, matching
-            ``Settings.exit_.price_target_delta``).
+            a take-profit exit signal (default 0.20). Ignored when
+            ``hold_to_resolution`` is ``True``.
         stop_loss_delta: The adverse price move that triggers
-            a stop-loss exit signal (default 0.20).
+            a stop-loss exit signal (default 0.20). Ignored when
+            ``hold_to_resolution`` is ``True``.
+        hold_to_resolution: When ``True``, never emit take-profit or
+            stop-loss closes — positions stay open until Polymarket
+            resolution (or a manual operator close). Mark prices are
+            still updated for live P&L display.
     """
 
     model_config = SettingsConfigDict(extra="ignore", env_prefix="PRICE_MONITOR__")
 
     price_target_delta: float = Field(default=0.20, ge=0.0, le=1.0)
     stop_loss_delta: float = Field(default=0.20, ge=0.0, le=1.0)
+    hold_to_resolution: bool = True
 
 
 # Polymarket CLOB WebSocket endpoint
@@ -348,9 +354,10 @@ class PositionMonitorService(Service):
         await self.refresh()
         self._mark_running()
         logger.info(
-            "PositionMonitor: started ({} position(s), state={})",
+            "PositionMonitor: started ({} position(s), state={}, hold_to_resolution={})",
             len(self._positions),
             self.operational_state,
+            self._config.hold_to_resolution,
         )
 
     async def stop(self) -> None:
@@ -590,6 +597,9 @@ class PositionMonitorService(Service):
                 self._pending_price_persists.pop(leg_id, None)
 
             task.add_done_callback(_on_persist_done)
+
+        if self._config.hold_to_resolution:
+            return
 
         if _should_take_profit(position):
             logger.info(
