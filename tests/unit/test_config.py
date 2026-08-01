@@ -95,6 +95,7 @@ class TestLoadYaml:
 # renamed to ``weather_forecast.city_registry`` and the registry became
 # a standalone service entity.
 
+
 class TestScheduleConfig:
     """Tests for ScheduleConfig validation."""
 
@@ -225,6 +226,7 @@ class TestDefaultYamlIntegration:
         assert settings.clob.default_type == "FOK"
         assert settings.clob.types_allowed == []  # env / class default; YAML has no `clob:` section
         assert settings.position_monitor.price_target_delta == 0.20
+        assert settings.position_monitor.hold_to_resolution is True
 
 
 # ---------------------------------------------------------------------------
