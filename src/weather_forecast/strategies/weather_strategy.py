@@ -11,6 +11,7 @@ with the :class:`GlobalScheduler` and run on a cron schedule.
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -23,13 +24,17 @@ from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
 from weather_forecast.engine.edge import detect_edge
 from weather_forecast.engine.ensemble import compute_ensemble
-from weather_forecast.engine.probabilities import fit_normal, probability_for_bucket
+from weather_forecast.engine.probabilities import (
+    FrozenDistribution,
+    fit_normal,
+    probability_for_bucket,
+)
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
-from weather_forecast.models.market import TempMetric
+from weather_forecast.models.market import BucketKind, TempMetric
 from weather_forecast.strategies.base import Strategy
 from weather_forecast.strategies.opportunity_ranker import (
     ScoredOpportunity,
@@ -80,6 +85,42 @@ def _residual_std_for_ensemble(
     return max(residuals)
 
 
+def _top_degrees(
+    distribution: FrozenDistribution,
+    top_k: int,
+    span: float = 4.0,
+) -> list[int]:
+    """Rank integer degrees by exact-bucket probability.
+
+    EXACT markets are point-mass buckets: ``P(degree)`` under the fitted
+    distribution. Fading the degree the model believes is most likely is
+    exactly where a small bias residual does the most damage, so the
+    strategy must never do it. This returns the ``top_k`` integer degrees
+    (descending by exact-bucket probability) within
+    ``mean ± span * sigma`` of the distribution.
+
+    Args:
+        distribution: The fitted temperature distribution.
+        top_k: Number of peak degrees to return.
+        span: Distribution width (in sigma) over which degrees are
+            considered. Defaults to 4.0.
+
+    Returns:
+        The ``top_k`` most likely integer degrees, most likely first.
+    """
+    lo = math.floor(distribution.mean() - span * distribution.std())
+    hi = math.ceil(distribution.mean() + span * distribution.std())
+    ranked = sorted(
+        (
+            (degree, probability_for_bucket(distribution, degree, BucketKind.EXACT))
+            for degree in range(lo, hi + 1)
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    return [degree for degree, _ in ranked[:top_k]]
+
+
 class WeatherStrategyConfig(BaseModel):
     """Self-contained configuration for the weather strategy.
 
@@ -114,6 +155,11 @@ class WeatherStrategyConfig(BaseModel):
         max_yes_price_for_no: When considering ``BUY_NO``, skip if the
             YES midpoint is at or above this level — do not fade
             near-certain favorites.
+        exact_no_fade_top_k: When considering ``BUY_NO`` on an EXACT
+            market, skip if the market's degree ranks in the top ``k``
+            by exact-bucket probability under the fitted distribution —
+            never fade the model's peak degree(s). Set to ``0`` to
+            disable.
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -128,6 +174,7 @@ class WeatherStrategyConfig(BaseModel):
     require_bias: bool = True
     min_side_price: float = Field(default=0.05, ge=0.0, le=1.0)
     max_yes_price_for_no: float = Field(default=0.90, ge=0.0, le=1.0)
+    exact_no_fade_top_k: int = Field(default=2, ge=0)
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
 
@@ -659,6 +706,21 @@ class WeatherStrategy(Strategy):
             target_price = min(yes_price + 0.01, 0.99)
             token_id = yes_token_id
         else:
+            if (
+                cfg.exact_no_fade_top_k > 0
+                and market.bucket_kind is BucketKind.EXACT
+                and market.bucket_temp is not None
+                and market.bucket_temp in _top_degrees(distribution, cfg.exact_no_fade_top_k)
+            ):
+                logger.info(
+                    "[{}] Skipping {}: BUY_NO blocked — {}°C is a top-{} "
+                    "exact peak degree (never fade the model's peak)",
+                    run_id,
+                    market.condition_id[:8],
+                    market.bucket_temp,
+                    cfg.exact_no_fade_top_k,
+                )
+                return None
             if yes_price >= cfg.max_yes_price_for_no:
                 logger.info(
                     "[{}] Skipping {}: BUY_NO blocked — YES mid {:.4f} >= "

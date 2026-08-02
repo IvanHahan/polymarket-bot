@@ -20,13 +20,17 @@ class FrozenDistribution(Protocol):
     Calling a scipy distribution generator with fixed parameters (e.g.
     ``stats.norm(loc=mu, scale=sigma)``) returns an ``rv_continuous_frozen``
     instance, not the generator's own ``rv_continuous`` type — scipy
-    doesn't export that frozen type publicly. This Protocol captures
-    just the one method this module actually calls (``cdf``), so
+    doesn't export that frozen type publicly. This Protocol captures the
+    methods this module (and the weather strategy) actually calls, so
     :func:`fit_normal` / :func:`map_to_buckets` type-check correctly
     without reaching into scipy's private internals.
     """
 
     def cdf(self, x: float) -> float: ...
+
+    def mean(self) -> float: ...
+
+    def std(self) -> float: ...
 
 
 class BucketProbabilities:
