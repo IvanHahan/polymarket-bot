@@ -69,6 +69,9 @@ weather_strategy:
   # Do not BUY_NO when YES is already this expensive (stop fading
   # near-certain exact-degree favorites).
   max_yes_price_for_no: 0.90
+  # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
+  # whose degree ranks in the top N by exact-bucket probability. 0 disables.
+  exact_no_fade_top_k: 2
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:

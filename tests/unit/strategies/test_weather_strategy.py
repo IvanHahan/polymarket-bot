@@ -159,6 +159,7 @@ class TestWeatherStrategyConfig:
         assert cfg.ensemble_min_std == 1.0
         assert cfg.min_side_price == 0.05
         assert cfg.max_yes_price_for_no == 0.90
+        assert cfg.exact_no_fade_top_k == 2
         assert cfg.ensemble_max_std == 2.0
         assert cfg.max_signals_per_run == 5
         assert cfg.require_bias is True
@@ -1080,6 +1081,125 @@ class TestEvaluateMarket:
         assert leg["ratio"] == 0.15
 
     @pytest.mark.asyncio
+    async def test_buy_no_skipped_on_exact_peak_degree(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        """BUY_NO is blocked when the degree is the model's peak degree."""
+        from scipy import stats
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        clob = MagicMock()
+        clob.get_midpoint_price.return_value = 0.50
+        ensemble_result = EnsembleResult(
+            mean=22.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+        distribution = stats.norm(loc=22.0, scale=1.0)
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.fit_normal",
+                return_value=distribution,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_NO,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        assert result is False
+        bus.publish.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_buy_no_allowed_on_non_peak_degree(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+    ) -> None:
+        """BUY_NO still emits when the degree is not a model peak degree."""
+        from scipy import stats
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+        from weather_forecast.models.market import Market
+
+        market = Market(
+            condition_id="cond-124",
+            question="Will London temperature be 25°C?",
+            city="London",
+            bucket_temp=25.0,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.80, "No": 0.20},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        clob = MagicMock()
+        clob.get_midpoint_price.return_value = 0.80
+        ensemble_result = EnsembleResult(
+            mean=22.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+        distribution = stats.norm(loc=22.0, scale=1.0)
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.fit_normal",
+                return_value=distribution,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_NO,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_kelly_fraction",
+                return_value=0.15,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        assert result is True
+        payload = bus.publish.call_args[0][1]
+        legs = payload["legs"]
+        assert len(legs) == 1
+        assert legs[0]["side"] == "BUY_NO"
+
+    @pytest.mark.asyncio
     async def test_zero_kelly_does_not_emit(
         self,
         strategy: WeatherStrategy,
@@ -1305,3 +1425,29 @@ class TestEvaluateMarket:
         assert fit_mock.call_args.kwargs.get("residual_std") == 2.0
         assert prob_mock.call_args.args[1] == 22.0
         assert prob_mock.call_args.args[2] == BucketKind.AT_MOST
+
+
+class TestTopDegrees:
+    def test_returns_most_likely_degrees_first(self) -> None:
+        from scipy import stats
+
+        from weather_forecast.strategies.weather_strategy import _top_degrees
+
+        distribution = stats.norm(loc=22.7, scale=1.0)
+        assert _top_degrees(distribution, top_k=2) == [22, 23]
+
+    def test_top_k_respected(self) -> None:
+        from scipy import stats
+
+        from weather_forecast.strategies.weather_strategy import _top_degrees
+
+        distribution = stats.norm(loc=22.7, scale=1.0)
+        assert _top_degrees(distribution, top_k=1) == [22]
+
+    def test_zero_span_returns_single_degree(self) -> None:
+        from scipy import stats
+
+        from weather_forecast.strategies.weather_strategy import _top_degrees
+
+        distribution = stats.norm(loc=22.7, scale=1.0)
+        assert _top_degrees(distribution, top_k=1, span=0.0) == [22]
