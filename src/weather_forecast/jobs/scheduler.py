@@ -396,7 +396,7 @@ def start_scheduler() -> GlobalScheduler:
     from weather_forecast.config import get_settings
     from weather_forecast.fetcher.open_meteo import OpenMeteoClient
     from weather_forecast.jobs.city_discovery import build_city_discovery_job
-    from weather_forecast.strategies import WeatherStrategy, WeatherStrategyConfig
+    from weather_forecast.strategies import WeatherStrategy
 
     settings = get_settings()
     registry = get_city_registry()
@@ -405,13 +405,10 @@ def start_scheduler() -> GlobalScheduler:
         (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
     ]
     open_meteo = OpenMeteoClient(settings.open_meteo)
-    weather_config = WeatherStrategyConfig(
-        min_edge=settings.trading.min_edge,
-        kelly_fraction=settings.trading.kelly_fraction,
-        min_liquidity=settings.trading.min_liquidity,
-        max_signals_per_run=settings.trading.max_open_positions,
-        clob=settings.clob,
-    )
+    # Strategy knobs live on ``settings.weather_strategy`` (YAML section).
+    # Always inject the process-wide CLOB config so dry-run / keys stay
+    # consistent with TradingService.
+    weather_config = settings.weather_strategy.model_copy(update={"clob": settings.clob})
     weather_job = WeatherStrategy(
         registry=registry,
         open_meteo=open_meteo,

@@ -4,7 +4,7 @@
 # Trading service configuration (T-060+). Owned by TradingService;
 # Settings only exposes the typed wrapper.
 trading:
-  min_edge: 0.08
+  min_edge: 0.12
   kelly_fraction: 1.0
   position_budget: 50.0
   max_open_positions: 5
@@ -38,11 +38,11 @@ schedule:
   frequency_hours: 1
   pipeline_delay_minutes: 15
 
-# Weather strategy configuration (T-060+). The strategy owns this
-# config; ``Settings`` does not duplicate its fields. The scheduler
-# reads this section from ``default.yaml`` at startup.
+# Weather strategy configuration (T-060+). Loaded via
+# ``settings.weather_strategy`` and injected into WeatherStrategy at
+# scheduler start (CLOB credentials still come from ``settings.clob``).
 weather_strategy:
-  min_edge: 0.08
+  min_edge: 0.12
   kelly_fraction: 1.0
   min_liquidity: 500.0
   # Forecast model weights for ensemble. Higher weight = more trust.
@@ -72,6 +72,13 @@ weather_strategy:
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 2
+  # Live book analysis (Aug 2026): BUY_YES longshots and Munich/Ankara
+  # exact fades destroyed net edge after fees — NO-only + denylist.
+  allowed_sides:
+    - BUY_NO
+  city_denylist:
+    - munich
+    - ankara
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:

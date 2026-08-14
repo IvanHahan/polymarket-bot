@@ -203,6 +203,10 @@ class TestStartScheduler:
         assert "city_discovery" in scheduler._jobs
         discovery_job = scheduler._jobs["city_discovery"]
         assert discovery_job.schedule.trigger_times == [(3, 0)]
+        weather_job = scheduler._jobs["weather_strategy"]
+        assert weather_job._config.allowed_sides == ["BUY_NO"]
+        assert weather_job._config.city_denylist == ["munich", "ankara"]
+        assert weather_job._config.min_edge == 0.12
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 
