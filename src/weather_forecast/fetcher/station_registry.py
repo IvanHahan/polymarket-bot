@@ -16,8 +16,10 @@ class _SeedStation:
     lon: float
 
 
-# Verified against Gamma resolutionSource URLs (Jul 2026) and NOAA ISD probes.
+# Verified against Gamma resolutionSource URLs / Wunderground ICAOs and
+# NOAA ISD history (isd-history.csv) + live global-hourly CSV probes.
 _SEED_STATIONS: tuple[_SeedStation, ...] = (
+    # Existing seeds (kept as previously verified in production).
     _SeedStation("EGLC", "London City Airport", "03776099999", 51.5048, 0.0495),
     _SeedStation("EGLL", "London Heathrow", "037720099999", 51.479, -0.449),
     _SeedStation("RJTT", "Tokyo Haneda Airport", "47671099999", 35.5494, 139.7798),
@@ -27,7 +29,29 @@ _SEED_STATIONS: tuple[_SeedStation, ...] = (
     _SeedStation("RKSI", "Incheon Intl Airport", "47108099999", 37.4602, 126.4407),
     _SeedStation("LTAC", "Esenboga Intl Airport", "17165099999", 40.1281, 32.9951),
     _SeedStation("ZSJN", "Jinan Yaoqiang International Airport", "54826099999", 36.8512, 117.216),
-    _SeedStation("ZHCC", "Zhengzhou Xinzheng International Airport", "57083099999", 34.5197, 113.8408),
+    _SeedStation("ZHCC", "Zhengzhou Xinzheng Intl Airport", "57083099999", 34.5197, 113.8408),
+    # Expanded from live Gamma unmapped cities (Aug 2026).
+    _SeedStation("LIMC", "Milan Malpensa Airport", "16066099999", 45.631, 8.728),
+    _SeedStation("EPWA", "Warsaw Chopin Airport", "12375099999", 52.166, 20.967),
+    _SeedStation("OEJN", "Jeddah King Abdulaziz Intl", "41024099999", 21.68, 39.157),
+    _SeedStation("EHAM", "Amsterdam Schiphol", "06240099999", 52.309, 4.764),
+    _SeedStation("SBGR", "Sao Paulo Guarulhos", "83075099999", -23.432, -46.47),
+    _SeedStation("CYYZ", "Toronto Pearson Intl", "71624099999", 43.677, -79.631),
+    _SeedStation("LEMD", "Madrid Barajas", "08221099999", 40.494, -3.567),
+    _SeedStation("SAEZ", "Buenos Aires Ezeiza", "87576099999", -34.822, -58.536),
+    _SeedStation("FACT", "Cape Town Intl", "68816099999", -33.965, 18.602),
+    _SeedStation("KATL", "Atlanta Hartsfield-Jackson", "72219013874", 33.63, -84.442),
+    _SeedStation("KLGA", "New York LaGuardia", "72503014732", 40.779, -73.88),
+    _SeedStation("EFHK", "Helsinki Vantaa", "02974099999", 60.317, 24.963),
+    _SeedStation("ZHHH", "Wuhan Tianhe Intl", "57494099999", 30.784, 114.208),
+    _SeedStation("WSSS", "Singapore Changi", "48698099999", 1.35, 103.994),
+    _SeedStation("ZUUU", "Chengdu Shuangliu Intl", "56294099999", 30.579, 103.947),
+    _SeedStation("ZGSZ", "Shenzhen Baoan Intl", "59493099999", 22.639, 113.811),
+    _SeedStation("RPLL", "Manila Ninoy Aquino Intl", "98429099999", 14.509, 121.02),
+    _SeedStation("ZSPD", "Shanghai Pudong Intl", "58321199999", 31.143, 121.805),
+    _SeedStation("KDAL", "Dallas Love Field", "72258013960", 32.838, -96.836),
+    _SeedStation("WMKK", "Kuala Lumpur Intl", "48650099999", 2.746, 101.71),
+    _SeedStation("KSEA", "Seattle-Tacoma Intl", "72793024233", 47.445, -122.314),
 )
 
 _BY_ICAO: dict[str, _SeedStation] = {s.icao: s for s in _SEED_STATIONS}
