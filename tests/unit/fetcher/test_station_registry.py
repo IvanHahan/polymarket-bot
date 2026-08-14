@@ -21,9 +21,29 @@ class TestLookupIcao:
         assert station.icao == "RJTT"
         assert station.id == "47671099999"
 
+    def test_warsaw_chopin(self) -> None:
+        mapped = lookup_icao("EPWA")
+        assert mapped is not None
+        station, lat, lon = mapped
+        assert station.icao == "EPWA"
+        assert station.id == "12375099999"
+        assert station.name == "Warsaw Chopin Airport"
+        assert lat == 52.166
+        assert lon == 20.967
+
+    def test_milan_malpensa(self) -> None:
+        mapped = lookup_icao("limc")
+        assert mapped is not None
+        station, _, _ = mapped
+        assert station.icao == "LIMC"
+        assert station.id == "16066099999"
+
     def test_unknown_returns_none(self) -> None:
         assert lookup_icao("ZZZZ") is None
 
     def test_known_icaos_nonempty(self) -> None:
         assert "EGLC" in known_icaos()
         assert "RJTT" in known_icaos()
+        assert "EPWA" in known_icaos()
+        assert "LIMC" in known_icaos()
+        assert "KATL" in known_icaos()
