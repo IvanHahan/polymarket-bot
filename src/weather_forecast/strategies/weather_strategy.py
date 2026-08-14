@@ -15,10 +15,10 @@ import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
@@ -160,6 +160,10 @@ class WeatherStrategyConfig(BaseModel):
             by exact-bucket probability under the fitted distribution —
             never fade the model's peak degree(s). Set to ``0`` to
             disable.
+        allowed_sides: Which edge directions may emit signals. Use
+            ``["BUY_NO"]`` to disable cheap YES longshots.
+        city_denylist: Registry keys or display names (case-insensitive)
+            that are never traded (e.g. poorly calibrated cities).
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -175,7 +179,28 @@ class WeatherStrategyConfig(BaseModel):
     min_side_price: float = Field(default=0.05, ge=0.0, le=1.0)
     max_yes_price_for_no: float = Field(default=0.90, ge=0.0, le=1.0)
     exact_no_fade_top_k: int = Field(default=2, ge=0)
+    allowed_sides: list[Literal["BUY_YES", "BUY_NO"]] = Field(
+        default_factory=lambda: ["BUY_YES", "BUY_NO"]
+    )
+    city_denylist: list[str] = Field(default_factory=list)
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
+
+    @field_validator("allowed_sides")
+    @classmethod
+    def _nonempty_allowed_sides(
+        cls, value: list[Literal["BUY_YES", "BUY_NO"]]
+    ) -> list[Literal["BUY_YES", "BUY_NO"]]:
+        """Reject an empty side allow-list (would silently skip all trades)."""
+        if not value:
+            raise ValueError("allowed_sides must contain at least one side")
+        # Preserve order, drop duplicates.
+        return list(dict.fromkeys(value))
+
+    @field_validator("city_denylist")
+    @classmethod
+    def _normalize_city_denylist(cls, value: list[str]) -> list[str]:
+        """Lowercase / strip denylist entries for case-insensitive matching."""
+        return [entry.strip().lower() for entry in value if entry.strip()]
 
 
 async def default_count_open_positions() -> int:
@@ -602,6 +627,16 @@ class WeatherStrategy(Strategy):
     ) -> ScoredOpportunity | None:
         cfg = self._config
 
+        denylist = set(cfg.city_denylist)
+        if city_key.lower() in denylist or city_cfg.name.lower() in denylist:
+            logger.info(
+                "[{}] Skipping market {}: city '{}' is on city_denylist",
+                run_id,
+                market.condition_id[:8],
+                city_cfg.name,
+            )
+            return None
+
         if market.bucket_temp is None:
             logger.debug(
                 "[{}] Skipping market {}: no bucket temperature",
@@ -700,6 +735,16 @@ class WeatherStrategy(Strategy):
             return None
 
         side = signal.value
+        if side not in cfg.allowed_sides:
+            logger.info(
+                "[{}] Skipping {}: side {} not in allowed_sides {}",
+                run_id,
+                market.condition_id[:8],
+                side,
+                cfg.allowed_sides,
+            )
+            return None
+
         if side == "BUY_YES":
             side_price = yes_price
             side_prob = forecast_prob

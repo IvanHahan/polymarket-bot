@@ -160,10 +160,22 @@ class TestWeatherStrategyConfig:
         assert cfg.min_side_price == 0.05
         assert cfg.max_yes_price_for_no == 0.90
         assert cfg.exact_no_fade_top_k == 2
+        assert cfg.allowed_sides == ["BUY_YES", "BUY_NO"]
+        assert cfg.city_denylist == []
         assert cfg.ensemble_max_std == 2.0
         assert cfg.max_signals_per_run == 5
         assert cfg.require_bias is True
         assert cfg.clob.dry_run is True
+
+    def test_allowed_sides_must_be_nonempty(self) -> None:
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            WeatherStrategyConfig(allowed_sides=[])
+
+    def test_city_denylist_normalized(self) -> None:
+        cfg = WeatherStrategyConfig(city_denylist=[" Munich ", "ANKARA", ""])
+        assert cfg.city_denylist == ["munich", "ankara"]
 
     def test_clob_is_a_dedicated_config(self) -> None:
         cfg = WeatherStrategyConfig(clob=ClobClientConfig(dry_run=False))
@@ -1345,6 +1357,143 @@ class TestEvaluateMarket:
                 mock_market,
                 mock_ensemble,
                 SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        assert result is False
+        bus.publish.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_skips_disallowed_buy_yes(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        """allowed_sides=[BUY_NO] blocks BUY_YES edges even with strong edge."""
+        config = WeatherStrategyConfig(
+            min_edge=0.08,
+            kelly_fraction=0.25,
+            min_liquidity=500.0,
+            model_weights={"ecmwf": 0.5, "gfs": 0.5},
+            require_bias=False,
+            allowed_sides=["BUY_NO"],
+            clob=ClobClientConfig(dry_run=True),
+        )
+        strategy = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=config,
+        )
+        clob = MagicMock()
+        clob.get_midpoint_price.return_value = 0.20
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.70,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_YES,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        assert result is False
+        bus.publish.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_skips_city_on_denylist(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+    ) -> None:
+        """city_denylist blocks scoring even when the city is in the registry."""
+        munich = CityRecord(
+            name="Munich",
+            lat=48.35,
+            lon=11.79,
+            station=StationRecord(icao="EDDM", name="Munich", id="10866099999"),
+            active=True,
+        )
+        config = WeatherStrategyConfig(
+            min_edge=0.08,
+            kelly_fraction=0.25,
+            min_liquidity=500.0,
+            model_weights={"ecmwf": 0.5, "gfs": 0.5},
+            require_bias=False,
+            city_denylist=["munich"],
+            clob=ClobClientConfig(dry_run=True),
+        )
+        strategy = WeatherStrategy(
+            registry=CityRegistry({"munich": munich}),
+            open_meteo=open_meteo_client,
+            config=config,
+        )
+        market = mock_market.model_copy(update={"city": "Munich", "question": "Munich 30C?"})
+        clob = MagicMock()
+        clob.get_midpoint_price.return_value = 0.55
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=28.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+        munich_ensemble = mock_ensemble.model_copy(update={"city": "Munich"})
+
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.20,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_NO,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                market,
+                munich_ensemble,
+                munich,
                 "r1",
                 clob,
             )

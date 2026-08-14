@@ -16,6 +16,7 @@ from weather_forecast.services.operator_bot_config import OperatorBotConfig
 from weather_forecast.services.position_monitor import PriceMonitorConfig
 from weather_forecast.services.position_resolver import ResolverConfig
 from weather_forecast.services.trading_service import TradingServiceConfig
+from weather_forecast.strategies.weather_strategy import WeatherStrategyConfig
 from weather_forecast.trader.clob import ClobClientConfig
 
 # Load .env file if present (lowest priority among env sources)
@@ -151,6 +152,7 @@ class Settings(BaseSettings):
     # Operator interface (Telegram bot, T-043; see ADR-006)
     operator_bot: OperatorBotConfig = Field(default_factory=OperatorBotConfig)
     trading: TradingServiceConfig = Field(default_factory=TradingServiceConfig)
+    weather_strategy: WeatherStrategyConfig = Field(default_factory=WeatherStrategyConfig)
     position_monitor: PriceMonitorConfig = Field(default_factory=PriceMonitorConfig)
     position_resolver: ResolverConfig = Field(default_factory=ResolverConfig)
     city_discovery: CityDiscoveryConfig = Field(default_factory=CityDiscoveryConfig)
