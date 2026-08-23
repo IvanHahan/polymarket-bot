@@ -359,6 +359,14 @@ _TEMP_PATTERNS: list[re.Pattern[str]] = [
 
 # Fahrenheit patterns — tried only after Celsius patterns fail.
 # Extracted values are converted to Celsius (°C = (°F - 32) × 5/9).
+_FAHRENHEIT_RANGE = re.compile(r"between\s+\d+\s*-\s*\d+\s*°?\s*f", re.IGNORECASE)
+
+
+def is_fahrenheit_range_market(question: str) -> bool:
+    """Return ``True`` for US-style ``between X-Y°F`` range bucket questions."""
+    return bool(_FAHRENHEIT_RANGE.search(question))
+
+
 _FAHRENHEIT_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s*°\s*[Ff]\b", re.IGNORECASE),
     re.compile(r"\bbe\s+(-?\d+(?:\.\d+)?)\s+degrees?\s+fahrenheit\b", re.IGNORECASE),

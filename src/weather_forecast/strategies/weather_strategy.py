@@ -34,7 +34,7 @@ from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext, JobResult, Schedule
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
-from weather_forecast.models.market import BucketKind, TempMetric
+from weather_forecast.models.market import BucketKind, TempMetric, is_fahrenheit_range_market
 from weather_forecast.strategies.base import Strategy
 from weather_forecast.strategies.opportunity_ranker import (
     ScoredOpportunity,
@@ -121,6 +121,35 @@ def _top_degrees(
     return [degree for degree, _ in ranked[:top_k]]
 
 
+def _city_on_denylist(city_key: str, city_name: str, denylist: set[str]) -> bool:
+    """Return ``True`` when *city_key* or *city_name* matches a denylist entry."""
+    from weather_forecast.fetcher.settlement import fold_ascii
+
+    key = city_key.lower()
+    name = fold_ascii(city_name).lower()
+    for entry in denylist:
+        needle = entry.lower()
+        if needle == key or needle == name or needle in key or needle in name:
+            return True
+    return False
+
+
+def _market_blocked_by_config(
+    market: Market,
+    cfg: WeatherStrategyConfig,
+    city_key: str,
+    city_name: str,
+) -> str | None:
+    """Return a short skip reason when *market* fails config gates, else ``None``."""
+    if _city_on_denylist(city_key, city_name, set(cfg.city_denylist)):
+        return "city_denylist"
+    if cfg.trade_high_temp_only and market.metric != TempMetric.HIGH:
+        return "low_temp_disabled"
+    if cfg.skip_fahrenheit_range and is_fahrenheit_range_market(market.question):
+        return "fahrenheit_range_disabled"
+    return None
+
+
 class WeatherStrategyConfig(BaseModel):
     """Self-contained configuration for the weather strategy.
 
@@ -164,6 +193,11 @@ class WeatherStrategyConfig(BaseModel):
             ``["BUY_NO"]`` to disable cheap YES longshots.
         city_denylist: Registry keys or display names (case-insensitive)
             that are never traded (e.g. poorly calibrated cities).
+            Substring match: ``seoul`` blocks ``seoul_incheon``.
+        trade_high_temp_only: When ``True``, skip ``lowest temperature``
+            markets (high-only until low-metric bias is validated).
+        skip_fahrenheit_range: When ``True``, skip ``between X-Y°F`` US
+            range buckets (poor calibration vs exact °C markets).
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -183,6 +217,8 @@ class WeatherStrategyConfig(BaseModel):
         default_factory=lambda: ["BUY_YES", "BUY_NO"]
     )
     city_denylist: list[str] = Field(default_factory=list)
+    trade_high_temp_only: bool = False
+    skip_fahrenheit_range: bool = False
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
     @field_validator("allowed_sides")
@@ -491,6 +527,30 @@ class WeatherStrategy(Strategy):
             )
             return None
 
+        blocked = _market_blocked_by_config(market, self._config, city_key, city_cfg.name)
+        if blocked == "city_denylist":
+            logger.info(
+                "[{}] Skipping market {}: city '{}' is on city_denylist",
+                run_id,
+                market.condition_id[:8],
+                city_cfg.name,
+            )
+            return None
+        if blocked == "low_temp_disabled":
+            logger.info(
+                "[{}] Skipping market {}: lowest-temperature markets disabled",
+                run_id,
+                market.condition_id[:8],
+            )
+            return None
+        if blocked == "fahrenheit_range_disabled":
+            logger.info(
+                "[{}] Skipping market {}: Fahrenheit range bucket disabled",
+                run_id,
+                market.condition_id[:8],
+            )
+            return None
+
         if city_key not in city_results:
             city_results[city_key] = CityResult(city=city_cfg.name, run_id=run_id)
 
@@ -627,13 +687,27 @@ class WeatherStrategy(Strategy):
     ) -> ScoredOpportunity | None:
         cfg = self._config
 
-        denylist = set(cfg.city_denylist)
-        if city_key.lower() in denylist or city_cfg.name.lower() in denylist:
+        blocked = _market_blocked_by_config(market, cfg, city_key, city_cfg.name)
+        if blocked == "city_denylist":
             logger.info(
                 "[{}] Skipping market {}: city '{}' is on city_denylist",
                 run_id,
                 market.condition_id[:8],
                 city_cfg.name,
+            )
+            return None
+        if blocked == "low_temp_disabled":
+            logger.info(
+                "[{}] Skipping market {}: lowest-temperature markets disabled",
+                run_id,
+                market.condition_id[:8],
+            )
+            return None
+        if blocked == "fahrenheit_range_disabled":
+            logger.info(
+                "[{}] Skipping market {}: Fahrenheit range bucket disabled",
+                run_id,
+                market.condition_id[:8],
             )
             return None
 
