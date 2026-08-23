@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import unquote
 
@@ -17,6 +18,12 @@ _CITY_FROM_TITLE = re.compile(
     r"(?:highest|lowest) temperature in (.+?) on ",
     re.IGNORECASE,
 )
+
+
+def fold_ascii(text: str) -> str:
+    """Strip accents so ``São Paulo`` and ``Sao Paulo`` compare equal."""
+    decomposed = unicodedata.normalize("NFD", text)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
 
 
 def parse_resolution_source(url: str) -> str | None:
@@ -120,14 +127,16 @@ def city_key_from_name(name: str) -> str:
 
     Returns:
         Lowercase slug with non-alphanumeric runs replaced by ``_``.
+        Accents are folded first (``São Paulo`` → ``sao_paulo``).
     """
-    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    slug = re.sub(r"[^a-z0-9]+", "_", fold_ascii(name).lower()).strip("_")
     return slug or name.lower()
 
 
 __all__ = [
     "city_key_from_name",
     "extract_settlement",
+    "fold_ascii",
     "parse_city_from_title",
     "parse_resolution_source",
     "parse_station_name",

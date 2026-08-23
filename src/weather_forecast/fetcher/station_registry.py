@@ -52,6 +52,7 @@ _SEED_STATIONS: tuple[_SeedStation, ...] = (
     _SeedStation("KDAL", "Dallas Love Field", "72258013960", 32.838, -96.836),
     _SeedStation("WMKK", "Kuala Lumpur Intl", "48650099999", 2.746, 101.71),
     _SeedStation("KSEA", "Seattle-Tacoma Intl", "72793024233", 47.445, -122.314),
+    _SeedStation("MMMX", "Mexico City Benito Juarez Intl", "76679399999", 19.436, -99.072),
 )
 
 _BY_ICAO: dict[str, _SeedStation] = {s.icao: s for s in _SEED_STATIONS}

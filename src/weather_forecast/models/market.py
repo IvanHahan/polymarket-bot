@@ -447,7 +447,7 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
     if city and city.lower() == "mexico city":
         city = "Mexico City"
     if city and city.lower() == "sao paulo":
-        city = "São Paulo"
+        city = "Sao Paulo"
     if city and city.lower() == "buenos aires":
         city = "Buenos Aires"
 

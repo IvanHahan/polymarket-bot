@@ -78,10 +78,17 @@ class CityRegistry:
         return self._records.get(key)
 
     def lookup_by_name(self, name: str) -> tuple[str, CityRecord] | None:
-        """Resolve a display name to ``(city_key, CityRecord)``."""
-        name_lower = name.lower()
+        """Resolve a display name to ``(city_key, CityRecord)``.
+
+        Matching is case-insensitive and accent-insensitive so market
+        parsers that emit ``São Paulo`` still hit a DB row named
+        ``Sao Paulo``.
+        """
+        from weather_forecast.fetcher.settlement import fold_ascii
+
+        name_folded = fold_ascii(name).lower()
         for key, record in self._records.items():
-            if record.name.lower() == name_lower:
+            if fold_ascii(record.name).lower() == name_folded:
                 return key, record
         return None
 
