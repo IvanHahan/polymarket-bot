@@ -1501,6 +1501,128 @@ class TestEvaluateMarket:
         bus.publish.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_denylist_matches_city_key_substring(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+    ) -> None:
+        """``seoul`` on denylist blocks ``seoul_incheon`` registry key."""
+        from weather_forecast.models.market import Market
+
+        seoul = CityRecord(
+            name="Seoul (Incheon)",
+            lat=37.46,
+            lon=126.44,
+            station=StationRecord(icao="RKSI", name="Incheon", id="47108099999"),
+            active=True,
+        )
+        config = WeatherStrategyConfig(
+            min_edge=0.08,
+            require_bias=False,
+            city_denylist=["seoul"],
+            clob=ClobClientConfig(dry_run=True),
+        )
+        strategy = WeatherStrategy(
+            registry=CityRegistry({"seoul_incheon": seoul}),
+            open_meteo=open_meteo_client,
+            config=config,
+        )
+        market = Market(
+            condition_id="cond-seoul",
+            question="Will the highest temperature in Seoul (Incheon) be 28°C?",
+            city="Seoul (Incheon)",
+            bucket_temp=28.0,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        clob = MagicMock()
+        result = await strategy._evaluate_market(market, mock_ensemble, seoul, "r1", clob)
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_skips_low_temp_when_high_only(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.models.market import Market, TempMetric
+
+        config = WeatherStrategyConfig(
+            min_edge=0.08,
+            require_bias=False,
+            trade_high_temp_only=True,
+            clob=ClobClientConfig(dry_run=True),
+        )
+        strategy = WeatherStrategy(
+            registry=_london_only_registry(),
+            open_meteo=open_meteo_client,
+            config=config,
+        )
+        market = Market(
+            condition_id="cond-low",
+            question="Will the lowest temperature in London be 12°C?",
+            city="London",
+            bucket_temp=12.0,
+            metric=TempMetric.LOW,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        clob = MagicMock()
+        result = await strategy._evaluate_market(
+            market, mock_ensemble, _london_record(), "r1", clob
+        )
+        assert result is False
+
+    @pytest.mark.asyncio
+    async def test_skips_fahrenheit_range_when_disabled(
+        self,
+        open_meteo_client: OpenMeteoClient,
+        mock_ensemble: SimpleNamespace,
+    ) -> None:
+        from weather_forecast.models.market import Market
+
+        config = WeatherStrategyConfig(
+            min_edge=0.08,
+            require_bias=False,
+            skip_fahrenheit_range=True,
+            clob=ClobClientConfig(dry_run=True),
+        )
+        strategy = WeatherStrategy(
+            registry=CityRegistry(
+                {
+                    "dallas": CityRecord(
+                        name="Dallas",
+                        lat=32.838,
+                        lon=-96.836,
+                        station=StationRecord(icao="KDAL", name="Dallas", id="72258013960"),
+                        active=True,
+                    )
+                }
+            ),
+            open_meteo=open_meteo_client,
+            config=config,
+        )
+        market = Market(
+            condition_id="cond-dal",
+            question="Will the highest temperature in Dallas be between 104-105°F on August 20?",
+            city="Dallas",
+            bucket_temp=40.0,
+            token_ids={"Yes": "tk-yes", "No": "tk-no"},
+            outcome_prices={"Yes": 0.30, "No": 0.70},
+            liquidity=1000.0,
+            expiration_date=datetime(2026, 6, 15, tzinfo=UTC),
+        )
+        dallas = strategy._registry.get("dallas")
+        assert dallas is not None
+        clob = MagicMock()
+        result = await strategy._evaluate_market(market, mock_ensemble, dallas, "r1", clob)
+        assert result is False
+
+    @pytest.mark.asyncio
     async def test_open_ended_bucket_uses_kind(
         self,
         strategy: WeatherStrategy,

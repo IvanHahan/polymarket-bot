@@ -4,7 +4,7 @@
 # Trading service configuration (T-060+). Owned by TradingService;
 # Settings only exposes the typed wrapper.
 trading:
-  min_edge: 0.12
+  min_edge: 0.15
   kelly_fraction: 1.0
   position_budget: 50.0
   max_open_positions: 5
@@ -42,7 +42,7 @@ schedule:
 # ``settings.weather_strategy`` and injected into WeatherStrategy at
 # scheduler start (CLOB credentials still come from ``settings.clob``).
 weather_strategy:
-  min_edge: 0.12
+  min_edge: 0.15
   kelly_fraction: 1.0
   min_liquidity: 500.0
   # Forecast model weights for ensemble. Higher weight = more trust.
@@ -59,26 +59,31 @@ weather_strategy:
   # Minimum sigma floor for the fitted distribution (avoids degenerate
   # spikes on single-model / near-perfect-agreement ensembles).
   ensemble_min_std: 1.0
-  max_signals_per_run: 5
+  max_signals_per_run: 3
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.
   require_bias: true
-  # Do not buy tokens cheaper than this (blocks 1¢ longshot NO / phantom
-  # illiquid YES mids).
-  min_side_price: 0.05
+  # Block cheap NO longshots (live book: entry <0.45 lost ~$136 gross).
+  min_side_price: 0.45
   # Do not BUY_NO when YES is already this expensive (stop fading
   # near-certain exact-degree favorites).
   max_yes_price_for_no: 0.90
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 2
-  # Live book analysis (Aug 2026): BUY_YES longshots and Munich/Ankara
-  # exact fades destroyed net edge after fees — NO-only + denylist.
+  # Live book analysis (Aug 2026): NO-only, deny poorly calibrated cities,
+  # high-temp exact °C only, no US Fahrenheit range buckets.
   allowed_sides:
     - BUY_NO
   city_denylist:
     - munich
     - ankara
+    - seoul
+    - london
+    - dallas
+    - atlanta
+  trade_high_temp_only: true
+  skip_fahrenheit_range: true
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:

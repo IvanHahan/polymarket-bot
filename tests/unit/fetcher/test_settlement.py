@@ -92,3 +92,7 @@ class TestCityKeyFromName:
 
     def test_spaces(self) -> None:
         assert city_key_from_name("New York") == "new_york"
+
+    def test_accents_folded(self) -> None:
+        assert city_key_from_name("São Paulo") == "sao_paulo"
+        assert city_key_from_name("Sao Paulo") == "sao_paulo"

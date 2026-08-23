@@ -38,6 +38,15 @@ class TestLookupIcao:
         assert station.icao == "LIMC"
         assert station.id == "16066099999"
 
+    def test_mexico_city(self) -> None:
+        mapped = lookup_icao("mmmx")
+        assert mapped is not None
+        station, lat, lon = mapped
+        assert station.icao == "MMMX"
+        assert station.id == "76679399999"
+        assert lat == 19.436
+        assert lon == -99.072
+
     def test_unknown_returns_none(self) -> None:
         assert lookup_icao("ZZZZ") is None
 
@@ -47,3 +56,4 @@ class TestLookupIcao:
         assert "EPWA" in known_icaos()
         assert "LIMC" in known_icaos()
         assert "KATL" in known_icaos()
+        assert "MMMX" in known_icaos()

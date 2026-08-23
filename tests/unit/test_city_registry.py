@@ -102,6 +102,14 @@ class TestCityRegistry:
         assert key == "london"
         assert record.name == "London"
 
+    def test_lookup_by_name_accent_insensitive(self) -> None:
+        reg = CityRegistry({"sao_paulo": _record("Sao Paulo")})
+        resolved = reg.lookup_by_name("São Paulo")
+        assert resolved is not None
+        key, record = resolved
+        assert key == "sao_paulo"
+        assert record.name == "Sao Paulo"
+
 
 # ---------------------------------------------------------------------------
 # load_city_registry / DB

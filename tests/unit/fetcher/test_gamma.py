@@ -258,6 +258,20 @@ class TestParseQuestion:
         assert result.city == "London"
 
 
+class TestIsFahrenheitRangeMarket:
+    def test_detects_between_fahrenheit(self) -> None:
+        from weather_forecast.models.market import is_fahrenheit_range_market
+
+        q = "Will the highest temperature in Dallas be between 104-105°F on August 20?"
+        assert is_fahrenheit_range_market(q) is True
+
+    def test_exact_celsius_not_range(self) -> None:
+        from weather_forecast.models.market import is_fahrenheit_range_market
+
+        q = "Will the highest temperature in London be 22°C on August 20?"
+        assert is_fahrenheit_range_market(q) is False
+
+
 # ---------------------------------------------------------------------------
 # Market model tests
 # ---------------------------------------------------------------------------
