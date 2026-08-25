@@ -72,17 +72,17 @@ weather_strategy:
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 2
   # Live book analysis (Aug 2026): NO-only, deny poorly calibrated cities,
-  # high-temp exact °C only, no US Fahrenheit range buckets.
+  # no US Fahrenheit range buckets. London + low-temp re-enabled Aug 2026
+  # so EU markets can trade when high-temp °C books are thin.
   allowed_sides:
     - BUY_NO
   city_denylist:
     - munich
     - ankara
     - seoul
-    - london
     - dallas
     - atlanta
-  trade_high_temp_only: true
+  trade_high_temp_only: false
   skip_fahrenheit_range: true
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
