@@ -21,6 +21,14 @@ class TestParseResolutionSource:
         url = "https://www.wunderground.com/history/daily/gb/london/EGLC"
         assert parse_resolution_source(url) == "EGLC"
 
+    def test_extracts_icao_from_weather_gov_site_query(self) -> None:
+        url = "https://www.weather.gov/wrh/timeseries?site=eglc"
+        assert parse_resolution_source(url) == "EGLC"
+
+    def test_extracts_icao_from_weather_gov_uppercase(self) -> None:
+        url = "https://www.weather.gov/wrh/timeseries?site=LFPB"
+        assert parse_resolution_source(url) == "LFPB"
+
     def test_returns_none_for_empty(self) -> None:
         assert parse_resolution_source("") is None
 
@@ -34,6 +42,13 @@ class TestParseStationName:
             "This market will resolve to the temperature range that contains "
             "the highest temperature recorded at the London City Airport Station "
             "in degrees Celsius on 9 Jul '26."
+        )
+        assert parse_station_name(desc) == "London City Airport"
+
+    def test_extracts_station_with_noaa_phrase(self) -> None:
+        desc = (
+            "highest temperature recorded by NOAA at the London City Airport "
+            "Station in degrees Celsius on 26 Aug '26."
         )
         assert parse_station_name(desc) == "London City Airport"
 
@@ -63,6 +78,21 @@ class TestExtractSettlement:
         assert info.icao == "EGLC"
         assert info.station_name == "London City Airport"
         assert "EGLC" in info.resolution_source
+
+    def test_weather_gov_resolution_source(self) -> None:
+        raw = {
+            "description": (
+                "This market will resolve to the temperature range that contains "
+                "the highest temperature recorded by NOAA at the London City "
+                "Airport Station in degrees Celsius on 26 Aug '26.\n\n"
+                "available here: https://www.weather.gov/wrh/timeseries?site=eglc"
+            ),
+            "resolutionSource": "https://www.weather.gov/wrh/timeseries?site=eglc",
+        }
+        info = extract_settlement(raw)
+        assert info is not None
+        assert info.icao == "EGLC"
+        assert info.station_name == "London City Airport"
 
     def test_missing_resolution_source(self) -> None:
         assert extract_settlement({"description": "at the X Station in degrees"}) is None
