@@ -5,13 +5,16 @@ from __future__ import annotations
 import re
 import unicodedata
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 from weather_forecast.models.settlement import SettlementInfo
 
-_ICAO_FROM_URL = re.compile(r"/([A-Z0-9]{4})(?:\?|$|/)")
+# Wunderground path: …/history/daily/gb/london/EGLC
+_ICAO_FROM_PATH = re.compile(r"/([A-Z0-9]{4})(?:\?|$|/|\.)")
+# NOAA WRH timeseries: …/timeseries?site=eglc
+_ICAO_FROM_SITE_QUERY = re.compile(r"[?&]site=([A-Za-z0-9]{4})\b")
 _STATION_NAME = re.compile(
-    r"recorded at the (.+?) Station in degrees",
+    r"recorded(?:\s+by\s+NOAA)?\s+at\s+the\s+(.+?)\s+Station\s+in\s+degrees",
     re.IGNORECASE,
 )
 _CITY_FROM_TITLE = re.compile(
@@ -27,7 +30,13 @@ def fold_ascii(text: str) -> str:
 
 
 def parse_resolution_source(url: str) -> str | None:
-    """Extract the ICAO code from a Wunderground ``resolutionSource`` URL.
+    """Extract the ICAO code from a settlement ``resolutionSource`` URL.
+
+    Supports:
+
+    * Wunderground history paths ending in ``/EGLC``
+    * NOAA WRH timeseries URLs with ``?site=eglc`` (Polymarket's
+      current default as of Aug 2026)
 
     Args:
         url: Full resolution source URL from Gamma.
@@ -37,11 +46,21 @@ def parse_resolution_source(url: str) -> str | None:
     """
     if not url:
         return None
-    decoded = unquote(url)
-    match = _ICAO_FROM_URL.search(decoded.upper())
-    if match is None:
+    decoded = unquote(url.strip().rstrip("."))
+    site_match = _ICAO_FROM_SITE_QUERY.search(decoded)
+    if site_match is not None:
+        return site_match.group(1).upper()
+
+    # Also accept ``site`` via urlparse for odd encodings.
+    parsed = urlparse(decoded)
+    site_vals = parse_qs(parsed.query).get("site") or []
+    if site_vals and re.fullmatch(r"[A-Za-z0-9]{4}", site_vals[0]):
+        return site_vals[0].upper()
+
+    path_match = _ICAO_FROM_PATH.search(decoded.upper())
+    if path_match is None:
         return None
-    return match.group(1)
+    return path_match.group(1)
 
 
 def parse_station_name(description: str) -> str | None:
@@ -85,7 +104,9 @@ def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
     """Build :class:`SettlementInfo` from a raw Gamma event dict.
 
     Prefers ``event.resolutionSource`` and ``event.description``; falls
-    back to the first sub-market carrying those fields.
+    back to the first sub-market carrying those fields. When the
+    description has no station phrase but the URL yields an ICAO that
+    is in the local station seed map, the seed station name is used.
 
     Args:
         event: Raw event JSON from the Gamma ``/events`` endpoint.
@@ -107,8 +128,25 @@ def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
             if resolution_source and description:
                 break
 
+    # Prefer the dedicated field; also scan description for a URL when
+    # resolutionSource is blank (older Wunderground-only markets).
     icao = parse_resolution_source(resolution_source)
+    if icao is None and description:
+        for match in re.finditer(r"https?://[^\s)]+", description):
+            icao = parse_resolution_source(match.group(0))
+            if icao is not None:
+                if not resolution_source:
+                    resolution_source = match.group(0).rstrip(".")
+                break
+
     station_name = parse_station_name(description)
+    if station_name is None and icao is not None:
+        from weather_forecast.fetcher.station_registry import lookup_icao
+
+        mapped = lookup_icao(icao)
+        if mapped is not None:
+            station_name = mapped[0].name
+
     if icao is None or station_name is None or not resolution_source:
         return None
 
