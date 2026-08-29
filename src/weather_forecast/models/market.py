@@ -196,6 +196,7 @@ class ParsedQuestion(BaseModel):
 _KNOWN_CITIES: set[str] = {
     "london",
     "new york",
+    "nyc",
     "tokyo",
     "paris",
     "berlin",
@@ -217,6 +218,13 @@ _KNOWN_CITIES: set[str] = {
     "mexico city",
     "sao paulo",
     "buenos aires",
+    "seattle",
+    "atlanta",
+    "dallas",
+    "denver",
+    "houston",
+    "austin",
+    "san francisco",
     "rome",
     "madrid",
     "amsterdam",
@@ -445,8 +453,8 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
                 matched_city = city_name
                 city = city_name.title()
 
-    # Special case: "New York" should retain space
-    if city and city.lower() == "new york":
+    # Special cases that title() mangles (NYC → Nyc) or that need spaces.
+    if city and city.lower() in {"new york", "nyc"}:
         city = "New York"
     if city and city.lower() == "hong kong":
         city = "Hong Kong"
@@ -458,6 +466,8 @@ def parse_question(question: str, known_cities: set[str] | None = None) -> Parse
         city = "Sao Paulo"
     if city and city.lower() == "buenos aires":
         city = "Buenos Aires"
+    if city and city.lower() == "san francisco":
+        city = "San Francisco"
 
     # Extract temperature: try Celsius patterns first, then Fahrenheit (converted)
     bucket_temp: float | None = None

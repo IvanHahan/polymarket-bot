@@ -122,14 +122,20 @@ class CityDiscoveryJob(Job):
         for event in events:
             if event.liquidity < self._config.min_event_liquidity:
                 continue
-            if event.city is None:
+            city_name = event.city
+            if city_name is None:
+                for market in event.markets:
+                    if market.city:
+                        city_name = market.city
+                        break
+            if city_name is None:
                 continue
 
-            city_key = city_key_from_name(event.city)
+            city_key = city_key_from_name(city_name)
             sample_id = event.markets[0].condition_id if event.markets else None
             candidate = state.candidates.setdefault(
                 city_key,
-                _CityCandidate(display_name=event.city, city_key=city_key),
+                _CityCandidate(display_name=city_name, city_key=city_key),
             )
             candidate.liquidity += event.liquidity
             if sample_id and candidate.sample_condition_id is None:

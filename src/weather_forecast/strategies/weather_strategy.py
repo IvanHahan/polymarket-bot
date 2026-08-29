@@ -381,9 +381,11 @@ class WeatherStrategy(Strategy):
 
         clob_wrapper = ClobClientWrapper(cfg.clob)
         gamma_client = GammaClient(min_liquidity=cfg.min_liquidity)
-        gamma_client.set_known_cities(
-            {record.name.lower() for record in self._registry.all().values()}
-        )
+        known: set[str] = set()
+        for key, record in self._registry.all().items():
+            known.add(record.name.lower())
+            known.add(key.replace("_", " "))
+        gamma_client.set_known_cities(known)
 
         try:
             market_list = await gamma_client.fetch_weather_markets_async()

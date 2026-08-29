@@ -47,6 +47,22 @@ class TestLookupIcao:
         assert lat == 19.436
         assert lon == -99.072
 
+    def test_chicago_ohare(self) -> None:
+        mapped = lookup_icao("KORD")
+        assert mapped is not None
+        station, lat, lon = mapped
+        assert station.icao == "KORD"
+        assert station.id == "72530094846"
+        assert lat == 41.9742
+        assert lon == -87.9073
+
+    def test_los_angeles(self) -> None:
+        mapped = lookup_icao("klax")
+        assert mapped is not None
+        station, _, _ = mapped
+        assert station.icao == "KLAX"
+        assert station.id == "72295023174"
+
     def test_unknown_returns_none(self) -> None:
         assert lookup_icao("ZZZZ") is None
 
@@ -57,3 +73,6 @@ class TestLookupIcao:
         assert "LIMC" in known_icaos()
         assert "KATL" in known_icaos()
         assert "MMMX" in known_icaos()
+        assert "KORD" in known_icaos()
+        assert "KLAX" in known_icaos()
+        assert "KSFO" in known_icaos()

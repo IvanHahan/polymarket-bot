@@ -83,7 +83,9 @@ weather_strategy:
     - dallas
     - atlanta
   trade_high_temp_only: false
-  skip_fahrenheit_range: true
+  # US °F mid-buckets dominate live Gamma liquidity; keeping this true
+  # yields zero signals when EU °C books are thin (Aug 2026).
+  skip_fahrenheit_range: false
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:

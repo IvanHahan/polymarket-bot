@@ -466,14 +466,21 @@ class GammaClient:
         self._events_cache_timestamp = 0.0
 
     def set_known_cities(self, cities: set[str]) -> None:
-        """Set the set of known city names for question parsing.
+        """Set known city names for question parsing.
 
-        City names should be provided in lowercase for case-insensitive matching.
+        Merges *cities* with the built-in catalogue so registry-only
+        names (e.g. ``seattle``) work without dropping defaults like
+        ``chicago``. ``nyc`` / ``new york`` are always paired.
 
         Args:
             cities: Set of lowercase city names.
         """
-        self._known_cities = cities
+        from weather_forecast.models.market import _KNOWN_CITIES
+
+        merged = {c.lower() for c in cities} | set(_KNOWN_CITIES)
+        if merged & {"nyc", "new york"}:
+            merged.update({"nyc", "new york"})
+        self._known_cities = merged
 
     # ---------------------------------------------------------------------------
     # Single-market resolution lookup (T-061: PositionResolverService)

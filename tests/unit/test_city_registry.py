@@ -110,6 +110,19 @@ class TestCityRegistry:
         assert key == "sao_paulo"
         assert record.name == "Sao Paulo"
 
+    def test_lookup_by_name_nyc_aliases(self) -> None:
+        reg = CityRegistry({"nyc": _record("nyc", name="Nyc")})
+        for label in ("New York", "NYC", "nyc", "Nyc"):
+            resolved = reg.lookup_by_name(label)
+            assert resolved is not None, label
+            assert resolved[0] == "nyc"
+
+    def test_lookup_by_name_new_york_key(self) -> None:
+        reg = CityRegistry({"new_york": _record("new_york", name="New York")})
+        resolved = reg.lookup_by_name("NYC")
+        assert resolved is not None
+        assert resolved[0] == "new_york"
+
 
 # ---------------------------------------------------------------------------
 # load_city_registry / DB

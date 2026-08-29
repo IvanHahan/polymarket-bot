@@ -53,6 +53,13 @@ _SEED_STATIONS: tuple[_SeedStation, ...] = (
     _SeedStation("WMKK", "Kuala Lumpur Intl", "48650099999", 2.746, 101.71),
     _SeedStation("KSEA", "Seattle-Tacoma Intl", "72793024233", 47.445, -122.314),
     _SeedStation("MMMX", "Mexico City Benito Juarez Intl", "76679399999", 19.436, -99.072),
+    # High-liquidity US books (Aug 2026 Gamma) previously skipped as unmapped.
+    _SeedStation("KORD", "Chicago O'Hare Intl", "72530094846", 41.9742, -87.9073),
+    _SeedStation("KLAX", "Los Angeles Intl", "72295023174", 33.9425, -118.4081),
+    _SeedStation("KSFO", "San Francisco Intl", "72494023234", 37.6213, -122.379),
+    _SeedStation("KBKF", "Buckley Space Force Base", "72469593067", 39.7017, -104.7517),
+    _SeedStation("KHOU", "Houston Hobby", "72244012918", 29.6454, -95.2789),
+    _SeedStation("KAUS", "Austin-Bergstrom Intl", "72254013958", 30.1945, -97.6699),
 )
 
 _BY_ICAO: dict[str, _SeedStation] = {s.icao: s for s in _SEED_STATIONS}

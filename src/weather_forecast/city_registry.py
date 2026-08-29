@@ -82,13 +82,19 @@ class CityRegistry:
 
         Matching is case-insensitive and accent-insensitive so market
         parsers that emit ``São Paulo`` still hit a DB row named
-        ``Sao Paulo``.
+        ``Sao Paulo``. ``NYC`` / ``Nyc`` / ``New York`` all resolve to
+        the same registry row when present under either slug.
         """
-        from weather_forecast.fetcher.settlement import fold_ascii
+        from weather_forecast.fetcher.settlement import city_key_from_name, fold_ascii
 
         name_folded = fold_ascii(name).lower()
+        target_key = city_key_from_name(name)
         for key, record in self._records.items():
             if fold_ascii(record.name).lower() == name_folded:
+                return key, record
+            if city_key_from_name(record.name) == target_key:
+                return key, record
+            if city_key_from_name(key) == target_key:
                 return key, record
         return None
 

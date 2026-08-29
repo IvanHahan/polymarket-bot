@@ -234,7 +234,7 @@ class TestDefaultYamlIntegration:
             "atlanta",
         ]
         assert settings.weather_strategy.trade_high_temp_only is False
-        assert settings.weather_strategy.skip_fahrenheit_range is True
+        assert settings.weather_strategy.skip_fahrenheit_range is False
         assert settings.schedule.frequency_hours == 1
         assert settings.schedule.pipeline_delay_minutes == 15
         assert settings.clob.default_type == "FOK"

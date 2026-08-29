@@ -245,7 +245,15 @@ class TestParseQuestion:
         assert result.city == "London"
         assert result.bucket_temp is None
 
-    def test_custom_known_cities(self) -> None:
+    def test_seattle_known_city(self) -> None:
+        q = "Will the highest temperature in Seattle be between 64-65°F on August 28?"
+        result = parse_question(q)
+        assert result.city == "Seattle"
+
+    def test_nyc_abbreviation(self) -> None:
+        q = "Will the highest temperature in NYC be 80°F on August 28?"
+        result = parse_question(q)
+        assert result.city == "New York"
         """Custom city set overrides the default list."""
         q = "Temperature in CustomCity — will it be 20°C?"
         result = parse_question(q, known_cities={"customcity"})
@@ -754,10 +762,14 @@ class TestGammaClientConfig:
         assert client.cache_ttl == 3600.0
 
     def test_set_known_cities(self) -> None:
-        """Custom city set is used during parsing."""
+        """Custom city set is merged with the built-in catalogue."""
         client = GammaClient()
         client.set_known_cities({"mycity", "yourcity"})
-        assert client._known_cities == {"mycity", "yourcity"}
+        assert client._known_cities is not None
+        assert "mycity" in client._known_cities
+        assert "yourcity" in client._known_cities
+        assert "london" in client._known_cities
+        assert "chicago" in client._known_cities
 
     def test_base_url_trailing_slash_stripped(self) -> None:
         """Trailing slash on base_url is stripped."""

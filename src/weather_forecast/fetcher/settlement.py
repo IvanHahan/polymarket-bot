@@ -95,8 +95,20 @@ def parse_city_from_title(title: str) -> str | None:
     if match is None:
         return None
     raw = match.group(1).strip()
-    if raw.lower() == "new york":
+    folded = fold_ascii(raw).lower()
+    # Polymarket titles alternate between "New York" and "NYC".
+    if folded in {"new york", "nyc"}:
         return "New York"
+    if folded == "hong kong":
+        return "Hong Kong"
+    if folded == "los angeles":
+        return "Los Angeles"
+    if folded == "mexico city":
+        return "Mexico City"
+    if folded in {"sao paulo", "são paulo"}:
+        return "Sao Paulo"
+    if folded == "buenos aires":
+        return "Buenos Aires"
     return raw.title()
 
 
@@ -157,6 +169,14 @@ def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
     )
 
 
+# Display-name / slug aliases that must resolve to one registry key.
+_CITY_KEY_ALIASES: dict[str, str] = {
+    "nyc": "new_york",
+    "new_york": "new_york",
+    "new york": "new_york",
+}
+
+
 def city_key_from_name(name: str) -> str:
     """Normalise a display name to a registry key slug.
 
@@ -166,9 +186,13 @@ def city_key_from_name(name: str) -> str:
     Returns:
         Lowercase slug with non-alphanumeric runs replaced by ``_``.
         Accents are folded first (``São Paulo`` → ``sao_paulo``).
+        ``NYC`` / ``New York`` both map to ``new_york``.
     """
-    slug = re.sub(r"[^a-z0-9]+", "_", fold_ascii(name).lower()).strip("_")
-    return slug or name.lower()
+    folded = fold_ascii(name).lower().strip()
+    if folded in _CITY_KEY_ALIASES:
+        return _CITY_KEY_ALIASES[folded]
+    slug = re.sub(r"[^a-z0-9]+", "_", folded).strip("_")
+    return _CITY_KEY_ALIASES.get(slug, slug or name.lower())
 
 
 __all__ = [

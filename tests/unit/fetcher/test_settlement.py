@@ -69,6 +69,11 @@ class TestParseCityFromTitle:
             == "New York"
         )
 
+    def test_nyc_title_normalised(self) -> None:
+        assert (
+            parse_city_from_title("Highest temperature in NYC on July 9?") == "New York"
+        )
+
 
 class TestExtractSettlement:
     def test_london_fixture(self) -> None:
@@ -122,6 +127,10 @@ class TestCityKeyFromName:
 
     def test_spaces(self) -> None:
         assert city_key_from_name("New York") == "new_york"
+
+    def test_nyc_alias(self) -> None:
+        assert city_key_from_name("NYC") == "new_york"
+        assert city_key_from_name("Nyc") == "new_york"
 
     def test_accents_folded(self) -> None:
         assert city_key_from_name("São Paulo") == "sao_paulo"

@@ -215,7 +215,7 @@ class TestStartScheduler:
         assert weather_job._config.min_edge == 0.15
         assert weather_job._config.min_side_price == 0.45
         assert weather_job._config.trade_high_temp_only is False
-        assert weather_job._config.skip_fahrenheit_range is True
+        assert weather_job._config.skip_fahrenheit_range is False
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 
