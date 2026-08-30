@@ -798,6 +798,52 @@ class TestGammaClientRateLimit:
         assert elapsed >= 0.15  # Allow small timing tolerance
 
 
+class TestMarketsInheritEventCity:
+    """Bucket questions often omit the city; inherit it from the event title."""
+
+    def test_bare_bucket_question_gets_event_city(self, gamma_client: GammaClient) -> None:
+        raw = [
+            {
+                "title": "Highest temperature in Helsinki on August 30?",
+                "markets": [
+                    {
+                        "conditionId": "cond-hel",
+                        "question": "Will it be 18°C?",
+                        "outcomes": ["Yes", "No"],
+                        "outcomePrices": ["0.20", "0.80"],
+                        "clobTokenIds": '["yes", "no"]',
+                        "liquidity": 1000.0,
+                        "endDate": "2026-08-30T23:59:59Z",
+                    }
+                ],
+            }
+        ]
+        markets = gamma_client._markets_from_response(raw)
+        assert len(markets) == 1
+        assert markets[0].city == "Helsinki"
+        assert markets[0].bucket_temp == 18.0
+
+    def test_question_city_not_overwritten(self, gamma_client: GammaClient) -> None:
+        raw = [
+            {
+                "title": "Highest temperature in Helsinki on August 30?",
+                "markets": [
+                    {
+                        "conditionId": "cond-lon",
+                        "question": "Will the highest temperature in London be 18°C on August 30?",
+                        "outcomes": ["Yes", "No"],
+                        "outcomePrices": ["0.20", "0.80"],
+                        "clobTokenIds": '["yes", "no"]',
+                        "liquidity": 1000.0,
+                        "endDate": "2026-08-30T23:59:59Z",
+                    }
+                ],
+            }
+        ]
+        markets = gamma_client._markets_from_response(raw)
+        assert markets[0].city == "London"
+
+
 # ---------------------------------------------------------------------------
 # T-061: GammaClient.get_market (single-market resolution lookup)
 # ---------------------------------------------------------------------------

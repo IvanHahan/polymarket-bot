@@ -394,7 +394,7 @@ class TestMarketFirstPipeline:
         ):
             await s.run_cities()
 
-        fetch_mock.assert_awaited_once()
+        fetch_mock.assert_awaited_once_with(limit=200)
         set_cities_mock.assert_called_once_with({"london"})
         score_mock.assert_awaited_once()
 

@@ -88,6 +88,8 @@ weather_strategy:
   # US °F mid-buckets dominate live Gamma liquidity; keeping this true
   # yields zero signals when EU °C books are thin (Aug 2026).
   skip_fahrenheit_range: false
+  # Must reach past ultra-liquid HK/NY events or EU books never score.
+  gamma_fetch_limit: 200
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:
