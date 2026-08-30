@@ -16,7 +16,8 @@ from weather_forecast.models.weather_event import WeatherEvent, WeatherEventList
 
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 WEATHER_MARKETS_ENDPOINT = "/events"
-DEFAULT_LIMIT = 100
+# Discovery and strategy must see past the few ultra-liquid HK/NY events.
+DEFAULT_LIMIT = 200
 REQUEST_DELAY_SECONDS = 0.5  # Polite delay between requests
 CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 
@@ -198,6 +199,7 @@ class GammaClient:
                 continue
             market = self._parse_market(raw_market)
             if market is not None:
+                market = self._with_event_city(market, city)
                 markets.append(market)
                 total_liquidity += market.liquidity
 
@@ -245,13 +247,26 @@ class GammaClient:
         for event in raw_json:
             if not isinstance(event, dict):
                 continue
+            event_city = parse_city_from_title(str(event.get("title") or ""))
             for raw_market in event.get("markets") or []:
                 if not isinstance(raw_market, dict):
                     continue
                 market = self._parse_market(raw_market)
                 if market is not None:
-                    markets.append(market)
+                    markets.append(self._with_event_city(market, event_city))
         return markets
+
+    @staticmethod
+    def _with_event_city(market: Market, event_city: str | None) -> Market:
+        """Fill ``market.city`` from the parent event title when the question omits it.
+
+        Many Polymarket bucket questions are ``Will it be 22°C?`` with the
+        city only on the event title. Without this, those markets never
+        match the discovery registry.
+        """
+        if market.city or not event_city:
+            return market
+        return market.model_copy(update={"city": event_city})
 
     def _is_events_cache_valid(self) -> bool:
         """Check if the cached event list is still fresh."""

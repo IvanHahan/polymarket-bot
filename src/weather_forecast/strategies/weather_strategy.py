@@ -219,6 +219,7 @@ class WeatherStrategyConfig(BaseModel):
     city_denylist: list[str] = Field(default_factory=list)
     trade_high_temp_only: bool = False
     skip_fahrenheit_range: bool = False
+    gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
     @field_validator("allowed_sides")
@@ -388,7 +389,9 @@ class WeatherStrategy(Strategy):
         gamma_client.set_known_cities(known)
 
         try:
-            market_list = await gamma_client.fetch_weather_markets_async()
+            market_list = await gamma_client.fetch_weather_markets_async(
+                limit=cfg.gamma_fetch_limit,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.error("[{}] Market discovery failed: {}", run_id, exc)
             return []
@@ -500,21 +503,14 @@ class WeatherStrategy(Strategy):
 
         resolved = self._registry.lookup_by_name(market.city)
         if resolved is None:
-            logger.warning(
-                "[{}] Skipping market {}: unknown city '{}' (not in discovery registry)",
-                run_id,
-                market.condition_id[:8],
-                market.city,
-            )
+            # Expected for liquid cities discovery could not settle (HK, NY)
+            # or that lost the daily top-N. Do not Telegram-spam the operator.
             if market.city not in unknown_cities_alerted:
                 unknown_cities_alerted.add(market.city)
-                get_bus().emit(
-                    EventType.CITY_UNKNOWN,
-                    {
-                        "city": market.city,
-                        "reason": "city_unknown",
-                        "condition_id": market.condition_id,
-                    },
+                logger.info(
+                    "[{}] Skipping city '{}': not in active discovery set",
+                    run_id,
+                    market.city,
                 )
             return None
 
