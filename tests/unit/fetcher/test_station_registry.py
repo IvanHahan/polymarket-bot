@@ -63,6 +63,26 @@ class TestLookupIcao:
         assert station.icao == "KLAX"
         assert station.id == "72295023174"
 
+    def test_denver_buckley(self) -> None:
+        """Regression: wrong WBAN 93067 returned zero NOAA rows; ISD uses 23036."""
+        mapped = lookup_icao("KBKF")
+        assert mapped is not None
+        station, lat, lon = mapped
+        assert station.icao == "KBKF"
+        assert station.id == "72469523036"
+        assert lat == 39.717
+        assert lon == -104.750
+
+    def test_austin_bergstrom(self) -> None:
+        """Regression: 13958 is Mueller (KATT); Bergstrom Intl is WBAN 13904."""
+        mapped = lookup_icao("KAUS")
+        assert mapped is not None
+        station, lat, lon = mapped
+        assert station.icao == "KAUS"
+        assert station.id == "72254013904"
+        assert lat == 30.183
+        assert lon == -97.680
+
     def test_unknown_returns_none(self) -> None:
         assert lookup_icao("ZZZZ") is None
 
@@ -76,3 +96,5 @@ class TestLookupIcao:
         assert "KORD" in known_icaos()
         assert "KLAX" in known_icaos()
         assert "KSFO" in known_icaos()
+        assert "KBKF" in known_icaos()
+        assert "KAUS" in known_icaos()
