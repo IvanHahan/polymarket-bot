@@ -66,6 +66,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+DEPLOY_SCRIPT="${SCRIPT_DIR}/deploy.sh"
+SCRIPT_HASH_BEFORE=""
+if [[ -f "${DEPLOY_SCRIPT}" ]]; then
+  SCRIPT_HASH_BEFORE=$(sha256sum "${DEPLOY_SCRIPT}" | awk '{print $1}')
+fi
+
 echo "==> repo ${REPO_ROOT}"
 echo "==> branch ${BRANCH}  wipe=${WIPE}  pull=${DO_PULL}"
 
@@ -75,6 +81,16 @@ if [[ "${DO_PULL}" -eq 1 ]]; then
   git checkout "${BRANCH}"
   git pull --ff-only origin "${BRANCH}"
 fi
+
+if [[ -n "${SCRIPT_HASH_BEFORE}" && "${DEPLOY_SELF_REEXEC:-}" != 1 ]]; then
+  SCRIPT_HASH_AFTER=$(sha256sum "${DEPLOY_SCRIPT}" | awk '{print $1}')
+  if [[ "${SCRIPT_HASH_BEFORE}" != "${SCRIPT_HASH_AFTER}" ]]; then
+    echo "==> deploy.sh updated by pull; re-running with new script"
+    export DEPLOY_SELF_REEXEC=1
+    exec "${DEPLOY_SCRIPT}" "$@"
+  fi
+fi
+
 echo "    HEAD=$(git rev-parse --short HEAD) $(git log -1 --pretty=%s)"
 
 if [[ "${WIPE}" -eq 1 ]]; then
