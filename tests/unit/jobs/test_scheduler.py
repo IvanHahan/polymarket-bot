@@ -206,7 +206,6 @@ class TestStartScheduler:
         weather_job = scheduler._jobs["weather_strategy"]
         assert weather_job._config.allowed_sides == ["BUY_NO"]
         assert weather_job._config.city_denylist == [
-            "munich",
             "ankara",
             "seoul",
             "dallas",

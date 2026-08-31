@@ -35,6 +35,7 @@ from weather_forecast.fetcher.settlement import city_key_from_name
 from weather_forecast.fetcher.station_registry import lookup_icao
 from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
 from weather_forecast.models.market import TempMetric
+from weather_forecast.strategies.weather_strategy import _city_on_denylist
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
@@ -59,6 +60,7 @@ class CityDiscoveryJobConfig(BaseModel):
     min_event_liquidity: float = Field(default=0.0, ge=0.0)
     historical_days: int = Field(default=60, gt=0, le=365)
     gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
+    city_denylist: list[str] = Field(default_factory=list)
 
 
 @dataclass
@@ -166,6 +168,16 @@ class CityDiscoveryJob(Job):
         )
 
         for candidate in ranked:
+            if self._config.city_denylist and _city_on_denylist(
+                candidate.city_key,
+                candidate.display_name,
+                set(self._config.city_denylist),
+            ):
+                logger.debug(
+                    "City discovery skip: city_key={} reason=city_denylist",
+                    candidate.city_key,
+                )
+                continue
             if candidate.skip_reason == SkipReason.SETTLEMENT_UNAVAILABLE:
                 self._emit_skip(
                     state,
@@ -329,6 +341,7 @@ def build_city_discovery_job(
         min_event_liquidity=settings.city_discovery.min_event_liquidity,
         historical_days=settings.city_discovery.historical_days,
         gamma_fetch_limit=settings.city_discovery.gamma_fetch_limit,
+        city_denylist=settings.weather_strategy.city_denylist,
     )
     return CityDiscoveryJob(
         registry=registry,

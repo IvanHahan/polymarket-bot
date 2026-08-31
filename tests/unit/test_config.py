@@ -227,7 +227,6 @@ class TestDefaultYamlIntegration:
         assert settings.weather_strategy.max_signals_per_run == 3
         assert settings.weather_strategy.allowed_sides == ["BUY_NO"]
         assert settings.weather_strategy.city_denylist == [
-            "munich",
             "ankara",
             "seoul",
             "dallas",
@@ -236,6 +235,7 @@ class TestDefaultYamlIntegration:
         assert settings.weather_strategy.trade_high_temp_only is False
         assert settings.weather_strategy.skip_fahrenheit_range is False
         assert settings.weather_strategy.gamma_fetch_limit == 200
+        assert settings.city_discovery.gamma_fetch_limit == 500
         assert settings.schedule.frequency_hours == 1
         assert settings.schedule.pipeline_delay_minutes == 15
         assert settings.clob.default_type == "FOK"

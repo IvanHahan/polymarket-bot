@@ -85,6 +85,9 @@ else
   docker compose down
 fi
 
+echo "==> docker system prune -f (dangling images, stopped containers, build cache)"
+docker system prune -f
+
 echo "==> docker compose up --build -d"
 docker compose up --build -d
 

@@ -79,7 +79,6 @@ weather_strategy:
   allowed_sides:
     - BUY_NO
   city_denylist:
-    - munich
     - ankara
     - seoul
     - dallas
@@ -96,7 +95,9 @@ city_discovery:
   max_cities: 20
   min_event_liquidity: 0
   historical_days: 60
-  gamma_fetch_limit: 200
+  # Fetch deep into Gamma so US/EU temp books beyond HK/NY headline liquidity
+  # are eligible after settlement + station mapping.
+  gamma_fetch_limit: 500
 
 # Position monitor (T-049) — exit delta and stop-loss defaults. The
 # runtime value is read from settings.position_monitor.
