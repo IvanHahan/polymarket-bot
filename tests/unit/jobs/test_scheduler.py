@@ -204,7 +204,7 @@ class TestStartScheduler:
         discovery_job = scheduler._jobs["city_discovery"]
         assert discovery_job.schedule.trigger_times == [(3, 0)]
         weather_job = scheduler._jobs["weather_strategy"]
-        assert weather_job._config.allowed_sides == ["BUY_NO"]
+        assert weather_job._config.allowed_sides == ["BUY_YES", "BUY_NO"]
         assert weather_job._config.city_denylist == [
             "ankara",
             "seoul",

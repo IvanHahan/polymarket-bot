@@ -43,7 +43,7 @@ schedule:
 # scheduler start (CLOB credentials still come from ``settings.clob``).
 weather_strategy:
   # 0.15 left live book with zero BUY_NO signals (near-miss ~0.12);
-  # keep NO-only and admit the observed near-misses.
+  # min_edge lowered to 0.10; both sides enabled Aug 2026.
   min_edge: 0.10
   kelly_fraction: 1.0
   min_liquidity: 500.0
@@ -73,10 +73,11 @@ weather_strategy:
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 2
-  # Live book analysis (Aug 2026): NO-only, deny poorly calibrated cities,
-  # no US Fahrenheit range buckets. London + low-temp re-enabled Aug 2026
-  # so EU markets can trade when high-temp °C books are thin.
+  # Live book analysis (Aug 2026): deny poorly calibrated cities.
+  # London + low-temp re-enabled so EU markets can trade when high-temp
+  # °C books are thin.
   allowed_sides:
+    - BUY_YES
     - BUY_NO
   city_denylist:
     - ankara

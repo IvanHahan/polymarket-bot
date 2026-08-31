@@ -225,7 +225,7 @@ class TestDefaultYamlIntegration:
         assert settings.weather_strategy.min_edge == 0.10
         assert settings.weather_strategy.min_side_price == 0.45
         assert settings.weather_strategy.max_signals_per_run == 3
-        assert settings.weather_strategy.allowed_sides == ["BUY_NO"]
+        assert settings.weather_strategy.allowed_sides == ["BUY_YES", "BUY_NO"]
         assert settings.weather_strategy.city_denylist == [
             "ankara",
             "seoul",
