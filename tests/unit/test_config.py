@@ -10,11 +10,11 @@ from pydantic import ValidationError
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
 from weather_forecast.config import (
-    ScheduleConfig,
     Settings,
     _load_yaml,
     get_settings,
 )
+from weather_forecast.jobs.job import JobScheduleConfig
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -96,26 +96,35 @@ class TestLoadYaml:
 # a standalone service entity.
 
 
-class TestScheduleConfig:
-    """Tests for ScheduleConfig validation."""
+class TestJobScheduleConfig:
+    """Tests for JobScheduleConfig validation."""
 
     def test_defaults(self) -> None:
         """Default schedule values are correct."""
-        cfg = ScheduleConfig()
+        cfg = JobScheduleConfig()
         assert cfg.frequency_hours == 1
-        assert cfg.pipeline_delay_minutes == 15
+        assert cfg.delay_minutes == 0
+        assert cfg.start_hour == 0
+
+    def test_to_schedule_hourly(self) -> None:
+        cfg = JobScheduleConfig(frequency_hours=1, delay_minutes=15)
+        assert cfg.to_schedule().trigger_times == [(h, 15) for h in range(24)]
+
+    def test_to_schedule_daily_at_three(self) -> None:
+        cfg = JobScheduleConfig(frequency_hours=24, delay_minutes=0, start_hour=3)
+        assert cfg.to_schedule().trigger_times == [(3, 0)]
 
     def test_frequency_out_of_range(self) -> None:
         """Frequency outside 1-24 is rejected."""
         with pytest.raises(ValidationError):
-            ScheduleConfig(frequency_hours=0)
+            JobScheduleConfig(frequency_hours=0)
         with pytest.raises(ValidationError):
-            ScheduleConfig(frequency_hours=25)
+            JobScheduleConfig(frequency_hours=25)
 
     def test_negative_delay(self) -> None:
-        """Negative pipeline_delay_minutes is rejected."""
+        """Negative delay_minutes is rejected."""
         with pytest.raises(ValidationError):
-            ScheduleConfig(pipeline_delay_minutes=-5)
+            JobScheduleConfig(delay_minutes=-5)
 
 
 class TestMicroBetsConfig:
@@ -236,8 +245,10 @@ class TestDefaultYamlIntegration:
         assert settings.weather_strategy.skip_fahrenheit_range is False
         assert settings.weather_strategy.gamma_fetch_limit == 200
         assert settings.city_discovery.gamma_fetch_limit == 500
-        assert settings.schedule.frequency_hours == 1
-        assert settings.schedule.pipeline_delay_minutes == 15
+        assert settings.weather_strategy.schedule.frequency_hours == 1
+        assert settings.weather_strategy.schedule.delay_minutes == 15
+        assert settings.city_discovery.schedule.frequency_hours == 1
+        assert settings.city_discovery.schedule.delay_minutes == 0
         assert settings.clob.default_type == "FOK"
         assert settings.clob.types_allowed == []  # env / class default; YAML has no `clob:` section
         assert settings.position_monitor.price_target_delta == 0.20

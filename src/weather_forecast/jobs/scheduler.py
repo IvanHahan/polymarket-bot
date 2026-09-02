@@ -20,7 +20,7 @@ from apscheduler.triggers.cron import CronTrigger
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
+from weather_forecast.jobs.job import Job, JobContext, JobResult
 from weather_forecast.services.service import Service
 
 if TYPE_CHECKING:
@@ -377,8 +377,8 @@ def start_scheduler() -> GlobalScheduler:
     """Create, configure, and register domain jobs.
 
     Registers:
-      - :class:`WeatherStrategy` (4× daily at 00:15/06:15/12:15/18:15 UTC)
-      - :class:`CityDiscoveryJob` (1× daily at 03:00 UTC)
+      - :class:`WeatherStrategy` (schedule from ``weather_strategy.schedule``)
+      - :class:`CityDiscoveryJob` (schedule from ``city_discovery.schedule``)
 
     Sets the module-level singleton. The scheduler is **not started**
     here — the Service lifecycle (via :meth:`ServiceRegistry.start_all`)
@@ -400,10 +400,6 @@ def start_scheduler() -> GlobalScheduler:
 
     settings = get_settings()
     registry = get_city_registry()
-    schedule_cfg = settings.schedule
-    trigger_times = [
-        (h, schedule_cfg.pipeline_delay_minutes) for h in range(0, 24, schedule_cfg.frequency_hours)
-    ]
     open_meteo = OpenMeteoClient(settings.open_meteo)
     # Strategy knobs live on ``settings.weather_strategy`` (YAML section).
     # Always inject the process-wide CLOB config so dry-run / keys stay
@@ -414,7 +410,6 @@ def start_scheduler() -> GlobalScheduler:
         open_meteo=open_meteo,
         config=weather_config,
         portfolio_cap=settings.trading.max_open_positions,
-        schedule=Schedule(trigger_times=trigger_times),
     )
     discovery_job = build_city_discovery_job(registry, settings)
     config = SchedulerConfig(timezone="UTC")

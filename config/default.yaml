@@ -33,15 +33,17 @@ trading:
     conservative_taker: true
     apply_to_realized_pnl: true
 
-# Model update schedule (UTC)
-schedule:
-  frequency_hours: 1
-  pipeline_delay_minutes: 15
+# Model update schedule lives on each job's config section (UTC).
+# Weather strategy runs at ``delay_minutes`` past each ``frequency_hours``
+# step; city discovery defaults to the top of the hour.
 
 # Weather strategy configuration (T-060+). Loaded via
 # ``settings.weather_strategy`` and injected into WeatherStrategy at
 # scheduler start (CLOB credentials still come from ``settings.clob``).
 weather_strategy:
+  schedule:
+    frequency_hours: 1
+    delay_minutes: 15
   # 0.15 left live book with zero BUY_NO signals (near-miss ~0.12);
   # min_edge lowered to 0.10; both sides enabled Aug 2026.
   min_edge: 0.10
@@ -93,6 +95,9 @@ weather_strategy:
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:
+  schedule:
+    frequency_hours: 1
+    delay_minutes: 0
   max_cities: 20
   min_event_liquidity: 0
   historical_days: 60

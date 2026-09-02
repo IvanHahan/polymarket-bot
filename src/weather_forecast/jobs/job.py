@@ -13,6 +13,7 @@ from enum import StrEnum
 from typing import Any
 
 from loguru import logger
+from pydantic import BaseModel, Field
 
 
 class JobStatus(StrEnum):
@@ -47,6 +48,26 @@ class Schedule:
     """Cron-like schedule for a job."""
 
     trigger_times: list[tuple[int, int]]
+
+
+class JobScheduleConfig(BaseModel):
+    """Recurring UTC schedule for a :class:`Job`.
+
+    Trigger times are ``(hour, delay_minutes)`` pairs generated from
+    ``start_hour`` stepping by ``frequency_hours`` until midnight.
+    """
+
+    frequency_hours: int = Field(ge=1, le=24, default=1)
+    delay_minutes: int = Field(ge=0, le=59, default=0)
+    start_hour: int = Field(ge=0, le=23, default=0)
+
+    def to_schedule(self) -> Schedule:
+        """Materialize APScheduler cron trigger times."""
+        trigger_times = [
+            (hour, self.delay_minutes)
+            for hour in range(self.start_hour, 24, self.frequency_hours)
+        ]
+        return Schedule(trigger_times=trigger_times)
 
 
 class Job(ABC):

@@ -6,7 +6,7 @@ Re-exports the public API: the :class:`GlobalScheduler`, the base
 
 from __future__ import annotations
 
-from weather_forecast.jobs.job import Job, JobContext, JobResult, JobStatus, Schedule
+from weather_forecast.jobs.job import Job, JobContext, JobResult, JobStatus, JobScheduleConfig, Schedule
 from weather_forecast.jobs.scheduler import (
     GlobalScheduler,
     JobSnapshot,
@@ -22,6 +22,7 @@ __all__ = [
     "Job",
     "JobContext",
     "JobResult",
+    "JobScheduleConfig",
     "JobSnapshot",
     "JobStatus",
     "Schedule",

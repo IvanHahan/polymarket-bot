@@ -18,10 +18,9 @@ import pytest
 
 from weather_forecast.city_registry import CityRecord, CityRegistry, StationRecord
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
-from weather_forecast.jobs.job import JobContext
+from weather_forecast.jobs.job import JobContext, JobScheduleConfig
 from weather_forecast.models.market import TempMetric
 from weather_forecast.strategies.weather_strategy import (
-    DEFAULT_TRIGGER_TIMES,
     CityResult,
     WeatherStrategy,
     WeatherStrategyConfig,
@@ -222,23 +221,29 @@ class TestConstruction:
         )
         assert s.job_id == "weather_strategy"
         assert s.name == "Weather Strategy"
-        assert s.schedule.trigger_times == DEFAULT_TRIGGER_TIMES
+        expected = JobScheduleConfig(frequency_hours=1, delay_minutes=15).to_schedule()
+        assert s.schedule.trigger_times == expected.trigger_times
 
     def test_custom_schedule(
         self,
         strategy_config: WeatherStrategyConfig,
         open_meteo_client: OpenMeteoClient,
     ) -> None:
-        from weather_forecast.jobs.job import Schedule
-
-        sched = Schedule(trigger_times=[(3, 0), (9, 0)])
+        config = strategy_config.model_copy(
+            update={
+                "schedule": JobScheduleConfig(
+                    frequency_hours=6,
+                    delay_minutes=0,
+                    start_hour=3,
+                )
+            }
+        )
         s = WeatherStrategy(
             registry=_london_only_registry(),
             open_meteo=open_meteo_client,
-            schedule=sched,
-            config=strategy_config,
+            config=config,
         )
-        assert s.schedule.trigger_times == [(3, 0), (9, 0)]
+        assert s.schedule.trigger_times == [(3, 0), (9, 0), (15, 0), (21, 0)]
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from weather_forecast.jobs.job import JobScheduleConfig
 from weather_forecast.fetcher.noaa import NoaaClientConfig
 from weather_forecast.fetcher.open_meteo import OpenMeteoClientConfig
 from weather_forecast.services.operator_bot_config import OperatorBotConfig
@@ -59,13 +60,6 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-class ScheduleConfig(BaseModel):
-    """Schedule parameter sub-config."""
-
-    frequency_hours: int = Field(ge=1, le=24, default=1)
-    pipeline_delay_minutes: int = Field(ge=0, default=15)
-
-
 class CityDiscoveryConfig(BaseModel):
     """City discovery job tuning (ADR-015)."""
 
@@ -73,6 +67,9 @@ class CityDiscoveryConfig(BaseModel):
     min_event_liquidity: float = Field(default=0.0, ge=0.0)
     historical_days: int = Field(default=60, gt=0, le=365)
     gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
+    schedule: JobScheduleConfig = Field(
+        default_factory=lambda: JobScheduleConfig(frequency_hours=1, delay_minutes=0)
+    )
 
 
 class OperatorConfig(BaseModel):
@@ -145,9 +142,6 @@ class Settings(BaseSettings):
     # Logging
     log_level: Literal["DEBUG", "INFO", "WARN", "ERROR"] = "INFO"
     log_format: Literal["json", "text"] = "json"
-
-    # Schedule
-    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
 
     # Operator interface (Telegram bot, T-043; see ADR-006)
     operator_bot: OperatorBotConfig = Field(default_factory=OperatorBotConfig)

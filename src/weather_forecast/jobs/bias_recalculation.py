@@ -27,11 +27,8 @@ from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import recalculate_bias_for_city
 from weather_forecast.fetcher.noaa import NoaaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
-from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
+from weather_forecast.jobs.job import Job, JobContext, JobResult, JobScheduleConfig
 from weather_forecast.models.market import TempMetric
-
-_DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [(3, 0)]
-_DEFAULT_SCHEDULE = Schedule(trigger_times=_DEFAULT_TRIGGER_TIMES)
 
 
 class BiasRecalculationJobConfig(BaseModel):
@@ -47,9 +44,13 @@ class BiasRecalculationJobConfig(BaseModel):
             buffer after accounting for archive data latency and
             station data gaps. The default matches the value the job
             used before the config split (see ADR-013).
+        schedule: UTC cron parameters for the bias job.
     """
 
     historical_days: int = Field(default=60, gt=0, le=365)
+    schedule: JobScheduleConfig = Field(
+        default_factory=lambda: JobScheduleConfig(frequency_hours=24, delay_minutes=0, start_hour=3)
+    )
 
 
 class BiasRecalculationJob(Job):
@@ -70,7 +71,6 @@ class BiasRecalculationJob(Job):
         open_meteo: OpenMeteoClient,
         noaa: NoaaClient,
         config: BiasRecalculationJobConfig | None = None,
-        schedule: Schedule | None = None,
     ) -> None:
         """Initialize the bias recalculation job.
 
@@ -83,17 +83,17 @@ class BiasRecalculationJob(Job):
             config: Job tuning configuration. Defaults to
                 :class:`BiasRecalculationJobConfig` with the 60-day
                 historical window.
-            schedule: Custom schedule. Defaults to daily at 03:00 UTC.
         """
+        job_config = config or BiasRecalculationJobConfig()
         super().__init__(
             job_id="bias_recalculation",
             name="Bias Recalculation",
-            schedule=schedule or _DEFAULT_SCHEDULE,
+            schedule=job_config.schedule.to_schedule(),
         )
         self._registry = registry
         self._open_meteo = open_meteo
         self._noaa = noaa
-        self._config = config or BiasRecalculationJobConfig()
+        self._config = job_config
 
     async def execute(self, context: JobContext) -> JobResult:
         """Run bias recalculation for all active cities.

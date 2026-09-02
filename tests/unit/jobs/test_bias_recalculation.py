@@ -16,7 +16,7 @@ from weather_forecast.jobs.bias_recalculation import (
     BiasRecalculationJob,
     BiasRecalculationJobConfig,
 )
-from weather_forecast.jobs.job import JobContext, JobResult, JobStatus, Schedule
+from weather_forecast.jobs.job import JobContext, JobResult, JobStatus, JobScheduleConfig
 from weather_forecast.models.forecast import EnsembleForecast, Forecast, StationData
 
 
@@ -84,8 +84,14 @@ def _make_job(
     registry: CityRegistry,
     open_meteo: OpenMeteoClient,
     noaa: NoaaClient,
+    config: BiasRecalculationJobConfig | None = None,
 ) -> BiasRecalculationJob:
-    return BiasRecalculationJob(registry=registry, open_meteo=open_meteo, noaa=noaa)
+    return BiasRecalculationJob(
+        registry=registry,
+        open_meteo=open_meteo,
+        noaa=noaa,
+        config=config,
+    )
 
 
 class TestBiasRecalculationJobConstruction:
@@ -101,9 +107,10 @@ class TestBiasRecalculationJobConstruction:
         assert job.schedule.trigger_times == [(3, 0)]
 
     def test_custom_schedule(self, open_meteo: OpenMeteoClient, noaa: NoaaClient) -> None:
-        schedule = Schedule(trigger_times=[(5, 30)])
-        job = _make_job(CityRegistry({}), open_meteo, noaa)
-        job.schedule = schedule
+        config = BiasRecalculationJobConfig(
+            schedule=JobScheduleConfig(frequency_hours=24, delay_minutes=30, start_hour=5)
+        )
+        job = _make_job(CityRegistry({}), open_meteo, noaa, config=config)
         assert job.schedule.trigger_times == [(5, 30)]
 
     def test_initial_status(self, open_meteo: OpenMeteoClient, noaa: NoaaClient) -> None:

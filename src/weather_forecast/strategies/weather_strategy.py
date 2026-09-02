@@ -32,7 +32,7 @@ from weather_forecast.engine.probabilities import (
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
-from weather_forecast.jobs.job import JobContext, JobResult, Schedule
+from weather_forecast.jobs.job import JobContext, JobResult, JobScheduleConfig
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.models.market import BucketKind, TempMetric, is_fahrenheit_range_market
 from weather_forecast.strategies.base import Strategy
@@ -50,15 +50,6 @@ if TYPE_CHECKING:
     from weather_forecast.models.market import Market
 
 from loguru import logger
-
-DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [
-    (0, 15),
-    (6, 15),
-    (12, 15),
-    (18, 15),
-]
-
-_DEFAULT_SCHEDULE = Schedule(trigger_times=DEFAULT_TRIGGER_TIMES)
 
 
 def _residual_std_for_ensemble(
@@ -198,6 +189,8 @@ class WeatherStrategyConfig(BaseModel):
             markets (high-only until low-metric bias is validated).
         skip_fahrenheit_range: When ``True``, skip ``between X-Y°F`` US
             range buckets (poor calibration vs exact °C markets).
+        gamma_fetch_limit: Max Gamma events to fetch per discovery run.
+        schedule: UTC cron parameters for the strategy job.
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
     """
@@ -220,6 +213,9 @@ class WeatherStrategyConfig(BaseModel):
     trade_high_temp_only: bool = False
     skip_fahrenheit_range: bool = False
     gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
+    schedule: JobScheduleConfig = Field(
+        default_factory=lambda: JobScheduleConfig(frequency_hours=1, delay_minutes=15)
+    )
     clob: ClobClientConfig = Field(default_factory=ClobClientConfig)
 
     @field_validator("allowed_sides")
@@ -297,20 +293,20 @@ class WeatherStrategy(Strategy):
         self,
         registry: CityRegistry,
         open_meteo: OpenMeteoClient,
-        schedule: Schedule | None = None,
         config: WeatherStrategyConfig | None = None,
         *,
         portfolio_cap: int = 5,
         count_open_positions: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
+        cfg = config or WeatherStrategyConfig()
         super().__init__(
             job_id="weather_strategy",
             name="Weather Strategy",
-            schedule=schedule or _DEFAULT_SCHEDULE,
+            schedule=cfg.schedule.to_schedule(),
         )
         self._registry = registry
         self._open_meteo = open_meteo
-        self._config = config or WeatherStrategyConfig()
+        self._config = cfg
         if portfolio_cap <= 0:
             msg = f"portfolio_cap must be positive, got {portfolio_cap}"
             raise ValueError(msg)

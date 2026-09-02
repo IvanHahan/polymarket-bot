@@ -33,15 +33,12 @@ from weather_forecast.fetcher.noaa import NoaaClient
 from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.fetcher.settlement import city_key_from_name
 from weather_forecast.fetcher.station_registry import lookup_icao
-from weather_forecast.jobs.job import Job, JobContext, JobResult, Schedule
+from weather_forecast.jobs.job import Job, JobContext, JobResult, JobScheduleConfig
 from weather_forecast.models.market import TempMetric
 from weather_forecast.strategies.weather_strategy import _city_on_denylist
 
 if TYPE_CHECKING:
     from weather_forecast.config import Settings
-
-_DEFAULT_TRIGGER_TIMES: list[tuple[int, int]] = [(3, 0)]
-_DEFAULT_SCHEDULE = Schedule(trigger_times=_DEFAULT_TRIGGER_TIMES)
 
 
 class SkipReason(StrEnum):
@@ -61,6 +58,9 @@ class CityDiscoveryJobConfig(BaseModel):
     historical_days: int = Field(default=60, gt=0, le=365)
     gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
     city_denylist: list[str] = Field(default_factory=list)
+    schedule: JobScheduleConfig = Field(
+        default_factory=lambda: JobScheduleConfig(frequency_hours=1, delay_minutes=0)
+    )
 
 
 @dataclass
@@ -91,18 +91,18 @@ class CityDiscoveryJob(Job):
         open_meteo: OpenMeteoClient,
         noaa: NoaaClient,
         config: CityDiscoveryJobConfig | None = None,
-        schedule: Schedule | None = None,
     ) -> None:
+        job_config = config or CityDiscoveryJobConfig()
         super().__init__(
             job_id="city_discovery",
             name="City Discovery",
-            schedule=schedule or _DEFAULT_SCHEDULE,
+            schedule=job_config.schedule.to_schedule(),
         )
         self._registry = registry
         self._gamma = gamma
         self._open_meteo = open_meteo
         self._noaa = noaa
-        self._config = config or CityDiscoveryJobConfig()
+        self._config = job_config
         self._bus = get_bus()
 
     async def execute(self, context: JobContext) -> JobResult:
@@ -342,6 +342,7 @@ def build_city_discovery_job(
         historical_days=settings.city_discovery.historical_days,
         gamma_fetch_limit=settings.city_discovery.gamma_fetch_limit,
         city_denylist=settings.weather_strategy.city_denylist,
+        schedule=settings.city_discovery.schedule,
     )
     return CityDiscoveryJob(
         registry=registry,
