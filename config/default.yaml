@@ -67,8 +67,9 @@ weather_strategy:
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.
   require_bias: true
-  # Block cheap NO longshots (live book: entry <0.45 lost ~$136 gross).
-  min_side_price: 0.45
+  # Floor on the token we buy. 0.45 blocked almost all edges (penny
+  # longshots); 0.20 is a middle ground so mid-priced sides can paper-trade.
+  min_side_price: 0.20
   # Do not BUY_NO when YES is already this expensive (stop fading
   # near-certain exact-degree favorites).
   max_yes_price_for_no: 0.90
