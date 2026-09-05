@@ -75,7 +75,8 @@ weather_strategy:
   max_yes_price_for_no: 0.90
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
-  exact_no_fade_top_k: 2
+  # 2 was too strict for mid-priced BUY_NO; 1 still protects the #1 peak.
+  exact_no_fade_top_k: 1
   # Live book analysis (Aug 2026): deny poorly calibrated cities.
   # London + low-temp re-enabled so EU markets can trade when high-temp
   # °C books are thin.
