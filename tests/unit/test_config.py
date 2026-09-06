@@ -232,7 +232,7 @@ class TestDefaultYamlIntegration:
         assert settings.trading.fees.default == 0.05
         assert settings.trading.fees.by_category["weather"] == 0.05
         assert settings.weather_strategy.min_edge == 0.10
-        assert settings.weather_strategy.min_side_price == 0.20
+        assert settings.weather_strategy.min_side_price == 0.10
         assert settings.weather_strategy.max_signals_per_run == 3
         assert settings.weather_strategy.allowed_sides == ["BUY_YES", "BUY_NO"]
         assert settings.weather_strategy.city_denylist == [
