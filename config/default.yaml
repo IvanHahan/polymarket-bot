@@ -94,6 +94,9 @@ weather_strategy:
   skip_fahrenheit_range: false
   # Must reach past ultra-liquid HK/NY events or EU books never score.
   gamma_fetch_limit: 200
+  # Horizon must cover Gamma multi-day weather books (was hardcoded 2 →
+  # thousands of "no matching forecast date" skips per day).
+  forecast_days: 7
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:

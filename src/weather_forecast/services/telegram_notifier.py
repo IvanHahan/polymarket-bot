@@ -98,26 +98,6 @@ class TelegramNotifier(Service):
                 EventType.POSITION_REDEEM_FAILED,
                 self._on_redeem_failed,
             ),
-            self._bus.add_listener(
-                "Telegram Notifier",
-                EventType.SETTLEMENT_UNAVAILABLE,
-                self._on_city_skip,
-            ),
-            self._bus.add_listener(
-                "Telegram Notifier",
-                EventType.STATION_UNMAPPED,
-                self._on_city_skip,
-            ),
-            self._bus.add_listener(
-                "Telegram Notifier",
-                EventType.STATION_CONFLICT,
-                self._on_city_skip,
-            ),
-            self._bus.add_listener(
-                "Telegram Notifier",
-                EventType.CITY_UNKNOWN,
-                self._on_city_skip,
-            ),
         ]
 
         self._mark_running()
@@ -264,21 +244,6 @@ class TelegramNotifier(Service):
             await self._bot.send_message(text)
         except Exception:  # noqa: BLE001
             logger.exception("TelegramNotifier: failed to send redeem_failed")
-
-    async def _on_city_skip(self, payload: Any) -> None:
-        """Send a settlement-gating skip notification."""
-        if not isinstance(payload, dict):
-            logger.warning("TelegramNotifier: invalid city_skip payload {!r}", payload)
-            return
-        try:
-            text = _format_city_skip(payload)
-        except Exception:  # noqa: BLE001
-            logger.exception("TelegramNotifier: failed to format city_skip payload")
-            return
-        try:
-            await self._bot.send_message(text)
-        except Exception:  # noqa: BLE001
-            logger.exception("TelegramNotifier: failed to send city_skip notification")
 
 
 # ------------------------------------------------------------------
@@ -503,27 +468,6 @@ def _format_redeem_failed(payload: dict[str, Any]) -> str:
         lines.append(f"Last error: `{escape_md2(str(last_error)[:120])}`")
     lines.append("Position is marked `won` in DB but the USDC transfer is pending\\.")
     lines.append("Retry manually or check wallet \\/ RPC health\\.")
-    return "\n".join(lines)
-
-
-def _format_city_skip(payload: dict[str, Any]) -> str:
-    """Render a settlement-gating skip notification."""
-    reason = str(payload.get("reason", "unknown"))
-    city = str(payload.get("city") or payload.get("city_key") or "?")
-    condition_id = str(payload.get("condition_id") or "")
-    reason_labels = {
-        "settlement_unavailable": "no settlement station in Polymarket rules",
-        "station_unmapped": "ICAO not in NOAA station registry",
-        "station_conflict": "conflicting settlement ICAO across events",
-        "city_unknown": "city not in discovered active set",
-    }
-    label = reason_labels.get(reason, reason.replace("_", " "))
-    lines = [
-        f"⚠️ *City skipped: {escape_md2(city)}*",
-        f"Reason: {escape_md2(label)}",
-    ]
-    if condition_id:
-        lines.append(f"Sample market: `{escape_md2(condition_id[:12])}`")
     return "\n".join(lines)
 
 

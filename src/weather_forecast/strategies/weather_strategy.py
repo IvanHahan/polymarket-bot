@@ -189,7 +189,10 @@ class WeatherStrategyConfig(BaseModel):
             markets (high-only until low-metric bias is validated).
         skip_fahrenheit_range: When ``True``, skip ``between X-Y°F`` US
             range buckets (poor calibration vs exact °C markets).
-        gamma_fetch_limit: Max Gamma events to fetch per discovery run.
+        gamma_fetch_limit: Max Gamma events fetched per strategy run.
+        forecast_days: Open-Meteo forecast horizon in days. Must cover
+            Gamma weather event dates or markets are skipped as
+            ``no matching forecast date``.
         schedule: UTC cron parameters for the strategy job.
         clob: CLOB wrapper configuration (mode, credentials, order
             policy). Owned by :class:`ClobClientWrapper`.
@@ -213,6 +216,7 @@ class WeatherStrategyConfig(BaseModel):
     trade_high_temp_only: bool = False
     skip_fahrenheit_range: bool = False
     gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
+    forecast_days: int = Field(default=7, ge=1, le=16)
     schedule: JobScheduleConfig = Field(
         default_factory=lambda: JobScheduleConfig(frequency_hours=1, delay_minutes=15)
     )
@@ -632,7 +636,7 @@ class WeatherStrategy(Strategy):
                 lat=city_cfg.lat,
                 lon=city_cfg.lon,
                 models=list(cfg.model_weights.keys()) or ["best_match", "ecmwf", "gfs"],
-                days=2,
+                days=cfg.forecast_days,
                 metric=metric,
             )
         except Exception as exc:  # noqa: BLE001

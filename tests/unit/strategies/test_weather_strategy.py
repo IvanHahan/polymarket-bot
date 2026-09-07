@@ -159,6 +159,7 @@ class TestWeatherStrategyConfig:
         assert cfg.min_side_price == 0.05
         assert cfg.max_yes_price_for_no == 0.90
         assert cfg.exact_no_fade_top_k == 2
+        assert cfg.forecast_days == 7
         assert cfg.allowed_sides == ["BUY_YES", "BUY_NO"]
         assert cfg.city_denylist == []
         assert cfg.ensemble_max_std == 2.0

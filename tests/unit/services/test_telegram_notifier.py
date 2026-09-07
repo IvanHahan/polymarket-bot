@@ -628,8 +628,8 @@ class TestSubscriptionCount:
         notifier = TelegramNotifier(_make_bot())
         await _start_and_wait(notifier)
         try:
-            # Position lifecycle (5) + city-discovery skip alerts (4).
-            assert len(notifier._listeners) == 9
+            # Position lifecycle events only (city-discovery skips stay in logs).
+            assert len(notifier._listeners) == 5
         finally:
             await notifier.stop()
 
@@ -644,9 +644,5 @@ class TestSubscriptionCount:
             EventType.POSITION_RESOLVED,
             EventType.POSITION_RESOLUTION_UNKNOWN,
             EventType.POSITION_REDEEM_FAILED,
-            EventType.SETTLEMENT_UNAVAILABLE,
-            EventType.STATION_UNMAPPED,
-            EventType.STATION_CONFLICT,
-            EventType.CITY_UNKNOWN,
         ]:
             assert len(notifier._bus.subscribers(event_type)) == 0
