@@ -23,7 +23,7 @@ import asyncio
 import hashlib
 import json
 from datetime import date, timedelta
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 from loguru import logger
@@ -33,6 +33,9 @@ from weather_forecast.fetcher.cache import ForecastCache
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.models.market import TempMetric
 
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -41,6 +44,12 @@ BASE_URL_FORECAST = "https://api.open-meteo.com/v1/forecast"
 BASE_URL_ECMWF = "https://api.open-meteo.com/v1/ecmwf"
 BASE_URL_GFS = "https://api.open-meteo.com/v1/gfs"
 BASE_URL_ARCHIVE = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+# Previous model runs: serves each past day's forecast *as it was issued*
+# N days earlier, via ``temperature_2m_previous_dayN`` hourly variables.
+# The archive endpoint above cannot do this — it returns the best/most
+# recent run for a past date, which is near-analysis data and therefore
+# understates true forecast error at the horizons the bot trades.
+BASE_URL_PREVIOUS_RUNS = "https://previous-runs-api.open-meteo.com/v1/forecast"
 
 DEFAULT_FORECAST_DAYS = 2
 DEFAULT_TEMPERATURE_UNIT = "celsius"
@@ -131,6 +140,17 @@ def _archive_cache_key(
 def _daily_temp_field(metric: TempMetric) -> str:
     """Open-Meteo daily variable name for the requested extreme."""
     return "temperature_2m_max" if metric is TempMetric.HIGH else "temperature_2m_min"
+
+
+def _lead_time_hourly_field(lead_days: int) -> str:
+    """Hourly variable name for a forecast issued ``lead_days`` days early.
+
+    ``lead_days=0`` is the run for the day itself (near-analysis);
+    ``lead_days=3`` is what the model predicted three days out.
+    """
+    if lead_days <= 0:
+        return "temperature_2m"
+    return f"temperature_2m_previous_day{lead_days}"
 
 
 # ---------------------------------------------------------------------------
@@ -638,6 +658,105 @@ class OpenMeteoClient:
         )
 
     # ------------------------------------------------------------------
+    # Previous model runs (lead-time-resolved history)
+    # ------------------------------------------------------------------
+
+    async def fetch_lead_time_hourly(
+        self,
+        client: httpx.AsyncClient,
+        lat: float,
+        lon: float,
+        lead_days: Sequence[int],
+        past_days: int,
+        *,
+        timezone: str = "auto",
+    ) -> dict[int, tuple[list[str], list[float | None]]]:
+        """Fetch past hourly temperatures as forecast at several lead times.
+
+        Used by the calibration report to measure how forecast error
+        grows with horizon. Each requested lead time comes back as its
+        own hourly series covering the same window, so the caller can
+        reduce them to daily extremes and difference them against
+        station observations.
+
+        The default ``timezone="auto"`` makes the API return local
+        timestamps, so reducing to daily extremes yields the station's
+        **local** calendar day — the window these markets settle on.
+
+        Args:
+            client: Async httpx client to use for the request.
+            lat: Latitude of the location.
+            lon: Longitude of the location.
+            lead_days: Lead times in days. ``0`` means the run for the
+                day itself; ``1..7`` mean forecasts issued that many
+                days ahead.
+            past_days: How many past days to cover.
+            timezone: Open-Meteo timezone parameter. ``"auto"`` resolves
+                to the location's local zone.
+
+        Returns:
+            Mapping from lead time to ``(timestamps, temperatures)``.
+            Lead times the API omitted are absent from the mapping.
+
+        Raises:
+            ValueError: If ``lead_days`` is empty or ``past_days`` is
+                not positive.
+            OpenMeteoError: On network, HTTP, or retry exhaustion.
+        """
+        if not lead_days:
+            msg = "lead_days must not be empty"
+            raise ValueError(msg)
+        if past_days <= 0:
+            msg = f"past_days must be positive, got {past_days}"
+            raise ValueError(msg)
+
+        fields = {lead: _lead_time_hourly_field(lead) for lead in lead_days}
+        params: dict[str, Any] = {
+            "latitude": lat,
+            "longitude": lon,
+            "hourly": ",".join(dict.fromkeys(fields.values())),
+            "past_days": past_days,
+            "forecast_days": 1,
+            "temperature_unit": DEFAULT_TEMPERATURE_UNIT,
+            "timezone": timezone,
+        }
+
+        raw: dict[str, Any] = await _http_get_with_retry(
+            client,
+            BASE_URL_PREVIOUS_RUNS,
+            params,
+            self.config.retry_delays,
+            self.config.request_timeout_seconds,
+        )
+
+        hourly = raw.get("hourly")
+        if not isinstance(hourly, dict):
+            raise OpenMeteoParseError("Missing or invalid 'hourly' field in previous-runs response")
+        times = hourly.get("time")
+        if not isinstance(times, list):
+            raise OpenMeteoParseError("Missing or invalid 'time' in previous-runs hourly data")
+
+        series: dict[int, tuple[list[str], list[float | None]]] = {}
+        for lead, field in fields.items():
+            values = hourly.get(field)
+            if not isinstance(values, list):
+                logger.warning("No hourly data for lead time {}d (field {})", lead, field)
+                continue
+            if len(values) != len(times):
+                logger.warning(
+                    "Mismatched lengths for lead {}d: times={}, values={}",
+                    lead,
+                    len(times),
+                    len(values),
+                )
+                continue
+            series[lead] = (
+                [str(t) for t in times],
+                [None if v is None else float(v) for v in values],
+            )
+        return series
+
+    # ------------------------------------------------------------------
     # Historical (archive) fetch
     # ------------------------------------------------------------------
 
@@ -744,6 +863,7 @@ __all__ = [
     "BASE_URL_ECMWF",
     "BASE_URL_GFS",
     "BASE_URL_ARCHIVE",
+    "BASE_URL_PREVIOUS_RUNS",
     "DEFAULT_FORECAST_DAYS",
     "DEFAULT_RETRY_DELAYS",
     "OpenMeteoError",

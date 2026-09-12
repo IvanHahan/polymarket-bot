@@ -835,3 +835,168 @@ class TestFetchHistoricalEnsemble:
                     start_date=date(2024, 6, 1),
                     end_date=date(2024, 6, 1),
                 )
+
+
+# ---------------------------------------------------------------------------
+# Previous model runs (lead-time-resolved history)
+# ---------------------------------------------------------------------------
+
+
+class TestFetchLeadTimeHourly:
+    """``fetch_lead_time_hourly`` pulls forecasts as issued N days early."""
+
+    URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+
+    @respx.mock
+    async def test_returns_one_series_per_lead_time(self, client: OpenMeteoClient) -> None:
+        route = respx.get(self.URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "hourly": {
+                        "time": ["2026-08-12T00:00", "2026-08-12T01:00"],
+                        "temperature_2m_previous_day1": [18.0, 19.0],
+                        "temperature_2m_previous_day3": [17.0, 17.5],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            series = await client.fetch_lead_time_hourly(
+                http, lat=51.5, lon=-0.13, lead_days=[1, 3], past_days=7
+            )
+
+        assert set(series) == {1, 3}
+        assert series[1] == (["2026-08-12T00:00", "2026-08-12T01:00"], [18.0, 19.0])
+        assert series[3][1] == [17.0, 17.5]
+        request = route.calls[0].request
+        assert "previous_day1" in str(request.url)
+        assert "past_days=7" in str(request.url)
+
+    @respx.mock
+    async def test_lead_zero_uses_unsuffixed_variable(self, client: OpenMeteoClient) -> None:
+        """Lead 0 is the run for the day itself, i.e. plain temperature_2m."""
+        route = respx.get(self.URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "hourly": {
+                        "time": ["2026-08-12T00:00"],
+                        "temperature_2m": [20.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            series = await client.fetch_lead_time_hourly(
+                http, lat=51.5, lon=-0.13, lead_days=[0], past_days=3
+            )
+
+        assert series[0][1] == [20.0]
+        assert "previous_day" not in str(route.calls[0].request.url)
+
+    @respx.mock
+    async def test_requests_local_timezone_by_default(self, client: OpenMeteoClient) -> None:
+        """Local days are what these markets settle on, so timezone=auto."""
+        route = respx.get(self.URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"hourly": {"time": [], "temperature_2m_previous_day1": []}},
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            await client.fetch_lead_time_hourly(
+                http, lat=51.5, lon=-0.13, lead_days=[1], past_days=3
+            )
+
+        assert "timezone=auto" in str(route.calls[0].request.url)
+
+    @respx.mock
+    async def test_missing_lead_is_omitted_not_fatal(self, client: OpenMeteoClient) -> None:
+        respx.get(self.URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "hourly": {
+                        "time": ["2026-08-12T00:00"],
+                        "temperature_2m_previous_day1": [18.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            series = await client.fetch_lead_time_hourly(
+                http, lat=51.5, lon=-0.13, lead_days=[1, 5], past_days=3
+            )
+
+        assert set(series) == {1}
+
+    @respx.mock
+    async def test_mismatched_length_series_is_skipped(self, client: OpenMeteoClient) -> None:
+        respx.get(self.URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "hourly": {
+                        "time": ["2026-08-12T00:00", "2026-08-12T01:00"],
+                        "temperature_2m_previous_day1": [18.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            series = await client.fetch_lead_time_hourly(
+                http, lat=51.5, lon=-0.13, lead_days=[1], past_days=3
+            )
+
+        assert series == {}
+
+    @respx.mock
+    async def test_null_temperatures_preserved(self, client: OpenMeteoClient) -> None:
+        respx.get(self.URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "hourly": {
+                        "time": ["2026-08-12T00:00", "2026-08-12T01:00"],
+                        "temperature_2m_previous_day1": [None, 19.0],
+                    }
+                },
+            )
+        )
+
+        async with httpx.AsyncClient() as http:
+            series = await client.fetch_lead_time_hourly(
+                http, lat=51.5, lon=-0.13, lead_days=[1], past_days=3
+            )
+
+        assert series[1][1] == [None, 19.0]
+
+    @respx.mock
+    async def test_missing_hourly_block_raises(self, client: OpenMeteoClient) -> None:
+        respx.get(self.URL).mock(return_value=httpx.Response(200, json={"latitude": 51.5}))
+
+        async with httpx.AsyncClient() as http:
+            with pytest.raises(OpenMeteoParseError, match="hourly"):
+                await client.fetch_lead_time_hourly(
+                    http, lat=51.5, lon=-0.13, lead_days=[1], past_days=3
+                )
+
+    async def test_empty_lead_days_rejected(self, client: OpenMeteoClient) -> None:
+        async with httpx.AsyncClient() as http:
+            with pytest.raises(ValueError, match="lead_days must not be empty"):
+                await client.fetch_lead_time_hourly(
+                    http, lat=51.5, lon=-0.13, lead_days=[], past_days=3
+                )
+
+    async def test_non_positive_past_days_rejected(self, client: OpenMeteoClient) -> None:
+        async with httpx.AsyncClient() as http:
+            with pytest.raises(ValueError, match="past_days must be positive"):
+                await client.fetch_lead_time_hourly(
+                    http, lat=51.5, lon=-0.13, lead_days=[1], past_days=0
+                )
