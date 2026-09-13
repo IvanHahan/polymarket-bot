@@ -15,6 +15,7 @@ import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
+from datetime import date
 from typing import TYPE_CHECKING, Literal
 
 import httpx
@@ -74,6 +75,20 @@ def _residual_std_for_ensemble(
     if not residuals:
         return None
     return max(residuals)
+
+
+def _lead_days(target_date: str) -> int:
+    """Days from today to an ISO target date, floored at zero.
+
+    Drives the lead-time sigma floor: a market settling a week out
+    carries far more forecast uncertainty than one settling tomorrow.
+    An unparseable date falls back to ``0`` (tightest sigma), which is
+    the pre-existing behaviour.
+    """
+    try:
+        return max((date.fromisoformat(target_date) - date.today()).days, 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _top_degrees(
@@ -161,8 +176,15 @@ class WeatherStrategyConfig(BaseModel):
             market to be considered.
         model_weights: Per-model weight for the ensemble. Missing
             models default to weight 1.0.
-        ensemble_min_std: Minimum sigma floor applied when fitting the
-            probability distribution (prevents a degenerate spike).
+        ensemble_min_std: Sigma floor at zero lead time, applied when
+            fitting the probability distribution (prevents a degenerate
+            spike). Covers the irreducible grid-versus-station error.
+        sigma_growth_per_day: How fast the sigma floor widens per day of
+            forecast lead time (°C/day), combined with
+            ``ensemble_min_std`` in quadrature. Zero keeps the floor
+            flat at every horizon, which prices a week-out market with
+            tomorrow's uncertainty. Measure the real value with
+            ``scripts/calibration.py``.
         ensemble_max_std: Standard-deviation threshold above which the
             ensemble is flagged ``low`` confidence.
         max_signals_per_run: Maximum signals emitted per strategy run.
@@ -204,6 +226,7 @@ class WeatherStrategyConfig(BaseModel):
     model_weights: dict[str, float] = Field(default_factory=dict)
     ensemble_min_std: float = Field(default=1.0, gt=0.0)
     ensemble_max_std: float = Field(default=2.0, gt=0.0)
+    sigma_growth_per_day: float = Field(default=0.0, ge=0.0)
     max_signals_per_run: int = Field(default=5, gt=0)
     require_bias: bool = True
     min_side_price: float = Field(default=0.05, ge=0.0, le=1.0)
@@ -760,6 +783,8 @@ class WeatherStrategy(Strategy):
             ensemble_result,
             min_std=cfg.ensemble_min_std,
             residual_std=residual_std,
+            lead_days=_lead_days(target_date),
+            growth_per_day=cfg.sigma_growth_per_day,
         )
         forecast_prob = probability_for_bucket(
             distribution,

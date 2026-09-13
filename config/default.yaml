@@ -60,9 +60,21 @@ weather_strategy:
     gfs: 0.25
   # Disagreement filter: skip if ensemble std > this value (Celsius).
   ensemble_max_std: 2.0
-  # Minimum sigma floor for the fitted distribution (avoids degenerate
-  # spikes on single-model / near-perfect-agreement ensembles).
-  ensemble_min_std: 1.0
+  # Sigma floor at zero lead time (°C) — the irreducible error between
+  # the forecast grid cell and the airport sensor the market settles on.
+  # `scripts/calibration.py` measured 0.84–1.23 °C of station offset and
+  # 1.5–1.8 °C of total day-1 error across London / NYC / Tokyo (Sep
+  # 2026), so 1.0 was too tight even for tomorrow.
+  ensemble_min_std: 1.5
+  # How fast the sigma floor widens per day of lead time (°C/day),
+  # combined with ensemble_min_std in quadrature:
+  #   floor = sqrt(ensemble_min_std² + (sigma_growth_per_day * days)²)
+  # A flat floor priced a 7-day market with tomorrow's uncertainty; the
+  # calibration report found real error 2.6–3.5x the 1.0 floor at 7 days
+  # and ~1.6-1.9x at 1–3 days. 0.45 reproduces the measured curve for
+  # all three cities. Re-measure with scripts/calibration.py before
+  # changing. Set to 0.0 to restore the old flat-floor behaviour.
+  sigma_growth_per_day: 0.45
   max_signals_per_run: 3
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.

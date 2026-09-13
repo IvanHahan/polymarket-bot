@@ -6,6 +6,7 @@ onto discrete temperature buckets defined by market outcomes.
 
 from __future__ import annotations
 
+import math
 from typing import Protocol
 
 from scipy import stats
@@ -71,10 +72,46 @@ class BucketProbabilities:
         )
 
 
+def lead_time_floor(min_std: float, lead_days: int, growth_per_day: float) -> float:
+    """Minimum sigma for a forecast ``lead_days`` days ahead.
+
+    Forecast error grows with horizon, but the two sources grow
+    differently: the irreducible part (grid-cell versus station siting,
+    settlement rounding) is roughly constant, while model error widens
+    with lead time. They are independent, so they combine in
+    quadrature::
+
+        floor = sqrt(min_std^2 + (growth_per_day * lead_days)^2)
+
+    A flat floor applied at every horizon is what makes a forecast
+    model overconfident on multi-day markets: it prices a seven-day
+    outlook with tomorrow's uncertainty. ``scripts/calibration.py``
+    measures the real numbers per city and lead time; the defaults in
+    ``config/default.yaml`` come from that report.
+
+    Args:
+        min_std: Sigma floor at zero lead time (°C) — the irreducible
+            station/settlement error.
+        lead_days: Days between the forecast run and the target date.
+            Negative values are treated as zero.
+        growth_per_day: How fast model error widens per day of lead
+            time (°C/day). Zero disables horizon scaling.
+
+    Returns:
+        The sigma floor in °C.
+    """
+    horizon = max(lead_days, 0)
+    if growth_per_day <= 0.0 or horizon == 0:
+        return min_std
+    return math.sqrt(min_std**2 + (growth_per_day * horizon) ** 2)
+
+
 def fit_normal(
     ensemble_result: EnsembleResult,
     min_std: float = 1.0,
     residual_std: float | None = None,
+    lead_days: int = 0,
+    growth_per_day: float = 0.0,
 ) -> FrozenDistribution:
     """Fit a normal distribution to ensemble statistics.
 
@@ -83,21 +120,26 @@ def fit_normal(
 
     * ensemble model-disagreement standard deviation
     * historical bias residual std (when provided)
-    * ``min_std`` floor
+    * the lead-time-aware floor from :func:`lead_time_floor`
 
     A zero or tiny model-disagreement std (single surviving model, or
     near-perfect agreement) must not collapse into a degenerate spike,
     which would assign extreme probabilities to a single 1°C bucket and
-    manufacture phantom edges. The residual std from bias correction
-    captures true forecast error when models agree but are wrong together.
-    The default floor of 1.0 °C reflects typical next-day forecast error.
+    manufacture phantom edges. Neither model disagreement nor the bias
+    residual is a substitute for the floor: the three forecast models
+    share observations and physics, so they are wrong together far more
+    often than they disagree, and the bias residual is measured against
+    a historical window that can sit a year behind the traded one.
 
     Args:
         ensemble_result: The computed ensemble result.
-        min_std: Minimum sigma floor (°C). Defaults to 1.0.
+        min_std: Sigma floor at zero lead time (°C). Defaults to 1.0.
         residual_std: Optional historical residual std from bias
             correction (°C). When set, used as a lower bound on sigma
-            alongside ``min_std``.
+            alongside the floor.
+        lead_days: Days between now and the forecast target date.
+        growth_per_day: Sigma growth per day of lead time (°C/day).
+            Defaults to 0.0, which reproduces the flat-floor behaviour.
 
     Returns:
         A frozen scipy.stats.norm distribution.
@@ -106,8 +148,9 @@ def fit_normal(
     sigma = ensemble_result.std
     if residual_std is not None and residual_std > sigma:
         sigma = residual_std
-    if sigma < min_std:
-        sigma = min_std
+    floor = lead_time_floor(min_std, lead_days, growth_per_day)
+    if sigma < floor:
+        sigma = floor
     return stats.norm(loc=mu, scale=sigma)
 
 

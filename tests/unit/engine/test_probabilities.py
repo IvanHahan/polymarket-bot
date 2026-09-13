@@ -11,6 +11,7 @@ from weather_forecast.engine.ensemble import EnsembleResult
 from weather_forecast.engine.probabilities import (
     BucketProbabilities,
     fit_normal,
+    lead_time_floor,
     map_to_buckets,
     probability_for_bucket,
 )
@@ -87,6 +88,69 @@ class TestFitNormal:
         dist = fit_normal(ensemble)
 
         assert dist.cdf(25.0) == pytest.approx(0.5, abs=0.0001)
+
+
+class TestLeadTimeFloor:
+    """Sigma floor widens with forecast horizon."""
+
+    def test_zero_lead_returns_base(self):
+        assert lead_time_floor(1.5, 0, 0.45) == pytest.approx(1.5)
+
+    def test_zero_growth_keeps_floor_flat(self):
+        """growth_per_day=0.0 preserves the historical flat-floor behaviour."""
+        assert lead_time_floor(1.5, 7, 0.0) == pytest.approx(1.5)
+
+    def test_combines_in_quadrature(self):
+        # sqrt(3^2 + (1.0 * 4)^2) == 5
+        assert lead_time_floor(3.0, 4, 1.0) == pytest.approx(5.0)
+
+    def test_grows_monotonically_with_lead(self):
+        floors = [lead_time_floor(1.5, days, 0.45) for days in range(8)]
+        assert floors == sorted(floors)
+        assert floors[7] > floors[0]
+
+    def test_matches_measured_seven_day_error(self):
+        """The configured defaults reproduce the calibration report's 7d sigma."""
+        assert lead_time_floor(1.5, 7, 0.45) == pytest.approx(3.45, abs=0.05)
+
+    def test_negative_lead_treated_as_zero(self):
+        assert lead_time_floor(1.5, -3, 0.45) == pytest.approx(1.5)
+
+
+class TestFitNormalLeadTime:
+    """fit_normal applies the lead-time floor."""
+
+    @staticmethod
+    def _ensemble(std: float = 0.2) -> EnsembleResult:
+        return EnsembleResult(
+            mean=20.0,
+            std=std,
+            model_count=3,
+            model_names=["a", "b", "c"],
+            confidence="high",
+        )
+
+    def test_distant_target_widens_sigma(self):
+        near = fit_normal(self._ensemble(), min_std=1.5, lead_days=1, growth_per_day=0.45)
+        far = fit_normal(self._ensemble(), min_std=1.5, lead_days=7, growth_per_day=0.45)
+        assert far.std() > near.std()
+        assert far.std() == pytest.approx(3.45, abs=0.05)
+
+    def test_defaults_preserve_flat_floor(self):
+        """Callers that pass neither argument keep the old behaviour."""
+        dist = fit_normal(self._ensemble(), min_std=1.0)
+        assert dist.std() == pytest.approx(1.0, abs=0.001)
+
+    def test_wide_ensemble_disagreement_still_wins(self):
+        """The floor is a lower bound, never a cap."""
+        dist = fit_normal(self._ensemble(std=6.0), min_std=1.5, lead_days=7, growth_per_day=0.45)
+        assert dist.std() == pytest.approx(6.0, abs=0.001)
+
+    def test_wider_sigma_lowers_exact_bucket_probability(self):
+        """The whole point: a 7-day bucket must not price like a 1-day bucket."""
+        near = fit_normal(self._ensemble(), min_std=1.5, lead_days=1, growth_per_day=0.45)
+        far = fit_normal(self._ensemble(), min_std=1.5, lead_days=7, growth_per_day=0.45)
+        assert probability_for_bucket(far, 20.0) < probability_for_bucket(near, 20.0)
 
 
 class TestProbabilityForBucket:
