@@ -16,12 +16,44 @@ from enum import Enum
 
 from loguru import logger
 
+from weather_forecast.engine.fees import open_fee_drag
+
 
 class SignalDirection(str, Enum):
     """Trade signal directions produced by edge detection."""
 
     BUY_YES = "BUY_YES"
     BUY_NO = "BUY_NO"
+
+
+def has_net_edge(
+    side_prob: float,
+    side_price: float,
+    min_edge: float,
+    fee_rate: float = 0.0,
+) -> bool:
+    """True when model edge clears ``min_edge`` *after* open taker fees.
+
+    Compares the traded side's win probability to the price we would
+    actually pay (typically best ask)::
+
+        side_prob - side_price > min_edge + open_fee_drag(side_price, fee_rate)
+
+    Args:
+        side_prob: Model probability for the token we would buy.
+        side_price: Tradeable buy price for that token.
+        min_edge: Required surplus after fees.
+        fee_rate: Polymarket taker fee rate for the market category.
+
+    Returns:
+        ``True`` if the net edge exceeds the threshold.
+    """
+    if not (0.0 <= side_prob <= 1.0):
+        raise ValueError(f"side_prob must be in [0, 1], got {side_prob}")
+    if not (0.0 < side_price < 1.0):
+        raise ValueError(f"side_price must be in (0, 1), got {side_price}")
+    required = min_edge + open_fee_drag(side_price, fee_rate)
+    return (side_prob - side_price) > required
 
 
 def detect_edge(

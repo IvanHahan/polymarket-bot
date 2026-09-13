@@ -128,6 +128,30 @@ def compute_taker_fee(size: float, price: float, fee_rate: float) -> float:
     return size * fee_rate * price * (1.0 - price)
 
 
+def open_fee_drag(price: float, fee_rate: float) -> float:
+    """Taker fee as a fraction of USDC spent when buying at ``price``.
+
+    With cost ``C * p`` and fee ``C * feeRate * p * (1 - p)``::
+
+        fee / cost = feeRate * (1 - p)
+
+    This is the minimum probability edge that fees alone consume on
+    the open leg (before any exit / resolution). Used by the strategy
+    so ``min_edge`` is applied on top of fee drag, not instead of it.
+
+    Args:
+        price: Share price in ``(0, 1)``.
+        fee_rate: Category taker fee rate (e.g. ``0.05`` for weather).
+
+    Returns:
+        Drag in probability units (same scale as ``min_edge``). ``0.0``
+        when price/fee_rate are non-positive or price is out of range.
+    """
+    if fee_rate <= 0 or not (0.0 < price < 1.0):
+        return 0.0
+    return fee_rate * (1.0 - price)
+
+
 def resolve_fee_rate(category: str | None, fees_config: FeesConfig) -> float:
     """Look up the taker fee rate for a market category.
 
@@ -154,5 +178,6 @@ def resolve_fee_rate(category: str | None, fees_config: FeesConfig) -> float:
 __all__ = [
     "FeesConfig",
     "compute_taker_fee",
+    "open_fee_drag",
     "resolve_fee_rate",
 ]

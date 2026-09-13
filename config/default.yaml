@@ -5,7 +5,7 @@
 # Settings only exposes the typed wrapper.
 trading:
   min_edge: 0.10
-  kelly_fraction: 1.0
+  kelly_fraction: 0.25
   position_budget: 50.0
   max_open_positions: 5
   min_liquidity: 500
@@ -44,10 +44,10 @@ weather_strategy:
   schedule:
     frequency_hours: 1
     delay_minutes: 15
-  # 0.15 left live book with zero BUY_NO signals (near-miss ~0.12);
-  # min_edge lowered to 0.10; both sides enabled Aug 2026.
+  # Required surplus after open taker fee drag (see has_net_edge).
   min_edge: 0.10
-  kelly_fraction: 1.0
+  # Kelly used for opportunity ranking only; size is fixed_position_ratio.
+  kelly_fraction: 0.25
   min_liquidity: 500.0
   # Forecast model weights for ensemble. Higher weight = more trust.
   # These must be models the fetcher actually supports (best_match,
@@ -67,22 +67,22 @@ weather_strategy:
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.
   require_bias: true
-  # Floor on the token we buy. Mid-priced BUY_NO dried up; 0.10 catches
-  # 5–15¢ YES edges while still skipping most sub-1¢ longshots.
-  min_side_price: 0.10
+  # Floor on the token we buy (best ask). Raise to skip cheap tickets
+  # that settle $0 and wipe the whole stake.
+  min_side_price: 0.20
+  # Weather taker fee — open_fee_drag = rate * (1 - ask).
+  taker_fee_rate: 0.05
+  # Spend the full position_budget on each open (flat sizing).
+  fixed_position_ratio: 1.0
   # Do not BUY_NO when YES is already this expensive (stop fading
   # near-certain exact-degree favorites).
   max_yes_price_for_no: 0.90
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
-  # 2 was too strict for mid-priced BUY_NO; 1 still protects the #1 peak.
   exact_no_fade_top_k: 1
-  # Live book analysis (Aug 2026): deny poorly calibrated cities.
-  # London + low-temp re-enabled so EU markets can trade when high-temp
-  # °C books are thin.
+  # Pause BUY_NO until settled win rate beats entry after fees.
   allowed_sides:
     - BUY_YES
-    - BUY_NO
   city_denylist:
     - ankara
     - seoul

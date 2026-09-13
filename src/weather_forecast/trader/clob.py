@@ -21,7 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from weather_forecast.engine.fees import compute_taker_fee
 from weather_forecast.models.trade import OrderResult, TradeSignal
-from weather_forecast.engine.pricing import mark_from_book_side_levels
+from weather_forecast.engine.pricing import best_ask_from_book_side_levels, mark_from_book_side_levels
 
 # CLOB REST endpoints (read-only, no auth required)
 _CLOB_HOST = "https://clob.polymarket.com"
@@ -246,6 +246,38 @@ class ClobClientWrapper:
             mark,
         )
         return mark
+
+    def get_best_ask(self, token_id: str) -> float | None:
+        """Fetch the best (lowest) ask for a token from the live book.
+
+        Used by the strategy to size edge against the price a FOK BUY
+        would actually pay, not the midpoint.
+
+        Args:
+            token_id: Polymarket token ID.
+
+        Returns:
+            Best ask in ``(0, 1)``, or ``None`` when the book has no
+            usable ask.
+
+        Raises:
+            httpx.HTTPStatusError: On non-2xx response.
+            httpx.RequestError: On network failure.
+        """
+        self._enforce_rate_limit()
+        params = {"token_id": token_id}
+
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(_ORDER_BOOK_URL, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+        ask = best_ask_from_book_side_levels(data.get("asks", []))
+        if ask is None:
+            logger.debug("Best ask unavailable: token_id={}...", token_id[:8])
+            return None
+        logger.debug("Best ask fetched: token_id={}... price={:.4f}", token_id[:8], ask)
+        return ask
 
     def get_order_book_depth(self, token_id: str) -> float:
         """Check available liquidity on the order book for a token.

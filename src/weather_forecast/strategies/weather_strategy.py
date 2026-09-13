@@ -2,7 +2,8 @@
 
 Owns the full opportunity-discovery pipeline:
   market discovery -> settlement gate -> fetch forecasts -> bias correction ->
-  ensemble -> probabilities -> edge detection -> Kelly sizing -> emit signals
+  ensemble -> probabilities -> fee-aware edge (best ask) -> rank -> emit
+  fixed-budget signals
 
 Designed as a :class:`Job` subclass so it can be registered directly
 with the :class:`GlobalScheduler` and run on a cron schedule.
@@ -22,8 +23,9 @@ from pydantic import BaseModel, Field, field_validator
 
 from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
-from weather_forecast.engine.edge import detect_edge
+from weather_forecast.engine.edge import detect_edge, has_net_edge
 from weather_forecast.engine.ensemble import compute_ensemble
+from weather_forecast.engine.fees import open_fee_drag
 from weather_forecast.engine.probabilities import (
     FrozenDistribution,
     fit_normal,
@@ -170,8 +172,13 @@ class WeatherStrategyConfig(BaseModel):
             bias factors for that market's temperature metric (high/low).
             Defaults to ``True`` so uncorrected grid forecasts cannot
             trade against Wunderground settlement.
-        min_side_price: Minimum midpoint of the token we would buy.
-            Skips penny longshots (e.g. 1¢ NO on a 99¢ YES favorite).
+        min_side_price: Minimum tradeable buy price (best ask) of the
+            token we would buy. Skips penny longshots.
+        taker_fee_rate: Polymarket category fee rate used to require
+            edge after open-leg fee drag (weather default ``0.05``).
+        fixed_position_ratio: Fraction of ``position_budget`` spent per
+            open. ``1.0`` = spend the full budget (flat sizing). Kelly
+            is still computed for ranking only.
         max_yes_price_for_no: When considering ``BUY_NO``, skip if the
             YES midpoint is at or above this level — do not fade
             near-certain favorites.
@@ -207,6 +214,8 @@ class WeatherStrategyConfig(BaseModel):
     max_signals_per_run: int = Field(default=5, gt=0)
     require_bias: bool = True
     min_side_price: float = Field(default=0.05, ge=0.0, le=1.0)
+    taker_fee_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+    fixed_position_ratio: float = Field(default=1.0, gt=0.0, le=1.0)
     max_yes_price_for_no: float = Field(default=0.90, ge=0.0, le=1.0)
     exact_no_fade_top_k: int = Field(default=2, ge=0)
     allowed_sides: list[Literal["BUY_YES", "BUY_NO"]] = Field(
@@ -773,24 +782,8 @@ class WeatherStrategy(Strategy):
             return None
         no_token_id = market.token_ids.get("No")
 
-        try:
-            yes_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, yes_token_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "[{}] Failed to get YES price for {}: {}",
-                run_id,
-                market.condition_id[:8],
-                exc,
-            )
-            return None
-
-        if not (0.0 < yes_price < 1.0):
-            logger.info(
-                "[{}] Skipping {}: degenerate YES midpoint {:.4f}",
-                run_id,
-                market.condition_id[:8],
-                yes_price,
-            )
+        yes_price = await self._tradeable_buy_price(clob_wrapper, yes_token_id, run_id)
+        if yes_price is None:
             return None
 
         signal = detect_edge(forecast_prob, yes_price, cfg.min_edge)
@@ -820,7 +813,7 @@ class WeatherStrategy(Strategy):
         if side == "BUY_YES":
             side_price = yes_price
             side_prob = forecast_prob
-            target_price = min(yes_price + 0.01, 0.99)
+            target_price = min(yes_price, 0.99)
             token_id = yes_token_id
         else:
             if (
@@ -840,7 +833,7 @@ class WeatherStrategy(Strategy):
                 return None
             if yes_price >= cfg.max_yes_price_for_no:
                 logger.info(
-                    "[{}] Skipping {}: BUY_NO blocked — YES mid {:.4f} >= "
+                    "[{}] Skipping {}: BUY_NO blocked — YES ask {:.4f} >= "
                     "max_yes_price_for_no {:.4f} (favorite fade)",
                     run_id,
                     market.condition_id[:8],
@@ -851,27 +844,12 @@ class WeatherStrategy(Strategy):
             if not no_token_id:
                 logger.debug("[{}] No NO token for market {}", run_id, market.condition_id[:8])
                 return None
-            try:
-                no_price = await asyncio.to_thread(clob_wrapper.get_midpoint_price, no_token_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "[{}] Failed to get NO price for {}: {}",
-                    run_id,
-                    market.condition_id[:8],
-                    exc,
-                )
-                return None
-            if not (0.0 < no_price < 1.0):
-                logger.info(
-                    "[{}] Skipping {}: degenerate NO midpoint {:.4f}",
-                    run_id,
-                    market.condition_id[:8],
-                    no_price,
-                )
+            no_price = await self._tradeable_buy_price(clob_wrapper, no_token_id, run_id)
+            if no_price is None:
                 return None
             side_price = no_price
             side_prob = 1.0 - forecast_prob
-            target_price = min(no_price + 0.01, 0.99)
+            target_price = min(no_price, 0.99)
             token_id = no_token_id
 
         if side_price < cfg.min_side_price:
@@ -882,6 +860,19 @@ class WeatherStrategy(Strategy):
                 side,
                 side_price,
                 cfg.min_side_price,
+            )
+            return None
+
+        if not has_net_edge(side_prob, side_price, cfg.min_edge, cfg.taker_fee_rate):
+            logger.info(
+                "[{}] Skipping {}: net edge after fee drag too small "
+                "(prob={:.4f} ask={:.4f} min_edge={:.4f} fee_drag={:.4f})",
+                run_id,
+                market.condition_id[:8],
+                side_prob,
+                side_price,
+                cfg.min_edge,
+                open_fee_drag(side_price, cfg.taker_fee_rate),
             )
             return None
 
@@ -924,6 +915,46 @@ class WeatherStrategy(Strategy):
             signal=signal,
         )
 
+    async def _tradeable_buy_price(
+        self,
+        clob_wrapper: ClobClientWrapper,
+        token_id: str,
+        run_id: str,
+    ) -> float | None:
+        """Best ask for a FOK BUY, falling back to midpoint if the book is empty."""
+        try:
+            ask = await asyncio.to_thread(clob_wrapper.get_best_ask, token_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[{}] Failed to get best ask for {}: {}",
+                run_id,
+                token_id[:8],
+                exc,
+            )
+            ask = None
+        if isinstance(ask, (int, float)) and not isinstance(ask, bool) and 0.0 < float(ask) < 1.0:
+            return float(ask)
+
+        try:
+            mid = await asyncio.to_thread(clob_wrapper.get_midpoint_price, token_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[{}] Failed to get midpoint for {}: {}",
+                run_id,
+                token_id[:8],
+                exc,
+            )
+            return None
+        if not (isinstance(mid, (int, float)) and not isinstance(mid, bool) and 0.0 < float(mid) < 1.0):
+            logger.info(
+                "[{}] Skipping {}: degenerate buy price {!r}",
+                run_id,
+                token_id[:8],
+                mid,
+            )
+            return None
+        return float(mid)
+
     async def _emit_opportunity(self, opportunity: ScoredOpportunity, run_id: str) -> None:
         """Publish a ranked trade signal to the event bus."""
         await get_bus().publish(
@@ -936,17 +967,20 @@ class WeatherStrategy(Strategy):
                         "token_id": opportunity.token_id,
                         "side": opportunity.side,
                         "price": opportunity.target_price,
-                        "ratio": opportunity.kelly,
+                        # Flat sizing: spend fixed_position_ratio of position_budget.
+                        # Kelly remains on the opportunity for ranking only.
+                        "ratio": self._config.fixed_position_ratio,
                         "forecast_prob": opportunity.side_prob,
                         "market_price": opportunity.side_price,
                         "market_question": opportunity.market.question,
                     }
                 ],
-                "category": None,
+                "category": "weather",
             },
         )
         logger.info(
-            "[{}] Signal emitted for {}: {} score={:.4f} prob={:.4f} price={:.4f} kelly={:.4f}",
+            "[{}] Signal emitted for {}: {} score={:.4f} "
+            "prob={:.4f} ask={:.4f} kelly={:.4f} ratio={:.4f}",
             run_id,
             opportunity.market.condition_id[:8],
             opportunity.signal,
@@ -954,6 +988,7 @@ class WeatherStrategy(Strategy):
             opportunity.side_prob,
             opportunity.side_price,
             opportunity.kelly,
+            self._config.fixed_position_ratio,
         )
 
     async def _evaluate_market(

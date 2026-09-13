@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from weather_forecast.engine.pricing import (
+    best_ask_from_book_side_levels,
     is_plausible_mark_for_entry,
     mark_from_book_side_levels,
     mark_from_top_of_book,
@@ -50,3 +51,15 @@ class TestIsPlausibleMarkForEntry:
 
     def test_accepts_normal_entries_without_extra_guard(self) -> None:
         assert is_plausible_mark_for_entry(0.50, 0.75) is True
+
+
+class TestBestAskFromBook:
+    def test_lowest_ask(self) -> None:
+        assert best_ask_from_book_side_levels([[0.40, 10], [0.35, 5]]) == 0.35
+
+    def test_dict_levels(self) -> None:
+        assert best_ask_from_book_side_levels([{"price": "0.22", "size": "1"}]) == 0.22
+
+    def test_empty_or_placeholder(self) -> None:
+        assert best_ask_from_book_side_levels([]) is None
+        assert best_ask_from_book_side_levels([[1.0, 1]]) is None

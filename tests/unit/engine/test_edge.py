@@ -13,6 +13,7 @@ from weather_forecast.engine.edge import (
     SignalDirection,
     detect_edge,
     detect_edges_for_buckets,
+    has_net_edge,
 )
 
 
@@ -169,3 +170,19 @@ class TestDetectEdgesForBuckets:
         results = detect_edges_for_buckets({}, {}, min_edge=0.08)
 
         assert results == {}
+
+
+class TestHasNetEdge:
+    """Fee-aware edge must clear min_edge after open fee drag."""
+
+    def test_passes_when_surplus_covers_fee(self) -> None:
+        # raw edge 0.20, fee drag at 0.30 = 0.05*0.7=0.035, need > 0.08+0.035
+        assert has_net_edge(0.50, 0.30, min_edge=0.08, fee_rate=0.05) is True
+
+    def test_fails_when_fee_eats_edge(self) -> None:
+        # raw edge 0.10, fee drag at 0.20 = 0.04 → need > 0.12
+        assert has_net_edge(0.30, 0.20, min_edge=0.08, fee_rate=0.05) is False
+
+    def test_zero_fee_matches_raw_threshold(self) -> None:
+        assert has_net_edge(0.30, 0.20, min_edge=0.08, fee_rate=0.0) is True
+        assert has_net_edge(0.27, 0.20, min_edge=0.08, fee_rate=0.0) is False

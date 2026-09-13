@@ -47,6 +47,25 @@ def _level_price(level: Any) -> float | None:
         return None
 
 
+def best_ask_from_book_side_levels(asks: list[Any]) -> float | None:
+    """Return the lowest ask price from REST/WS ask levels, if tradeable.
+
+    Args:
+        asks: Ask levels as dicts with ``price`` or ``[price, size]`` rows.
+
+    Returns:
+        Best ask in ``(0, 1)``, or ``None`` when the book has no usable ask
+        (empty, unparseable, or placeholder ``>= 1.0``).
+    """
+    ask_prices = [p for p in (_level_price(a) for a in asks) if p is not None]
+    if not ask_prices:
+        return None
+    best_ask = min(ask_prices)
+    if best_ask <= 0 or best_ask >= 1.0:
+        return None
+    return best_ask
+
+
 def mark_from_book_side_levels(
     bids: list[Any],
     asks: list[Any],
@@ -93,6 +112,7 @@ def is_plausible_mark_for_entry(entry_price: float, mark: float) -> bool:
 
 
 __all__ = [
+    "best_ask_from_book_side_levels",
     "is_plausible_mark_for_entry",
     "mark_from_book_side_levels",
     "mark_from_top_of_book",

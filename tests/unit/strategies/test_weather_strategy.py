@@ -157,6 +157,8 @@ class TestWeatherStrategyConfig:
         assert cfg.model_weights == {}
         assert cfg.ensemble_min_std == 1.0
         assert cfg.min_side_price == 0.05
+        assert cfg.taker_fee_rate == 0.05
+        assert cfg.fixed_position_ratio == 1.0
         assert cfg.max_yes_price_for_no == 0.90
         assert cfg.exact_no_fade_top_k == 2
         assert cfg.forecast_days == 7
@@ -1033,10 +1035,11 @@ class TestEvaluateMarket:
         assert len(legs) == 1
         leg = legs[0]
         assert leg["side"] == "BUY_YES"
-        assert leg["ratio"] == 0.10
-        assert leg["price"] == pytest.approx(0.21)
+        assert leg["ratio"] == 1.0  # fixed_position_ratio (flat sizing)
+        assert leg["price"] == pytest.approx(0.20)  # ask / mid, no +0.01 cushion
         assert leg["forecast_prob"] == pytest.approx(0.70)
         assert leg["market_price"] == pytest.approx(0.20)
+        assert payload["category"] == "weather"
 
     @pytest.mark.asyncio
     async def test_emits_buy_no_signal(
@@ -1046,7 +1049,8 @@ class TestEvaluateMarket:
         mock_market: SimpleNamespace,
     ) -> None:
         clob = MagicMock()
-        clob.get_midpoint_price.return_value = 0.80
+        # YES ask/mid first, then NO (cheap) for the BUY_NO leg.
+        clob.get_midpoint_price.side_effect = [0.80, 0.30]
 
         from weather_forecast.engine.edge import SignalDirection
         from weather_forecast.engine.ensemble import EnsembleResult
@@ -1094,10 +1098,9 @@ class TestEvaluateMarket:
         assert len(legs) == 1
         leg = legs[0]
         assert leg["side"] == "BUY_NO"
-        # BUY_NO trades the NO token; target price = NO mid + 0.01.
-        assert leg["price"] == pytest.approx(0.81)
-        assert leg["ratio"] == 0.15
-
+        assert leg["price"] == pytest.approx(0.30)
+        assert leg["ratio"] == 1.0
+        assert leg["market_price"] == pytest.approx(0.30)
     @pytest.mark.asyncio
     async def test_buy_no_skipped_on_exact_peak_degree(
         self,

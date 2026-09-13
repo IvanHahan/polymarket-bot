@@ -15,7 +15,12 @@ import pytest
 
 os.environ["_WEATHER_BOT_SKIP_IMPORT_VALIDATION"] = "1"
 
-from weather_forecast.engine.fees import FeesConfig, compute_taker_fee, resolve_fee_rate
+from weather_forecast.engine.fees import (
+    FeesConfig,
+    compute_taker_fee,
+    open_fee_drag,
+    resolve_fee_rate,
+)
 
 # ---------------------------------------------------------------------------
 # compute_taker_fee
@@ -126,3 +131,20 @@ class TestResolveFeeRate:
         # Other schedule categories are gone in this custom config;
         # unknown keys fall back to ``default``.
         assert resolve_fee_rate("crypto", cfg) == 0.01
+
+
+class TestOpenFeeDrag:
+    """``open_fee_drag`` is fee/cost when buying at ``price``."""
+
+    def test_weather_mid_price(self) -> None:
+        # fee/cost = 0.05 * (1 - 0.5) = 0.025
+        assert open_fee_drag(0.5, 0.05) == pytest.approx(0.025)
+
+    def test_cheap_ticket_drag_is_larger(self) -> None:
+        # At 10¢, drag is 0.05 * 0.9 = 0.045 of stake.
+        assert open_fee_drag(0.10, 0.05) == pytest.approx(0.045)
+
+    def test_zero_rate_or_bad_price(self) -> None:
+        assert open_fee_drag(0.5, 0.0) == 0.0
+        assert open_fee_drag(0.0, 0.05) == 0.0
+        assert open_fee_drag(1.0, 0.05) == 0.0
