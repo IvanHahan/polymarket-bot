@@ -6,7 +6,8 @@
 trading:
   min_edge: 0.10
   kelly_fraction: 0.25
-  position_budget: 50.0
+  # Smaller stake while proving BUY_NO / high-edge filters.
+  position_budget: 20.0
   max_open_positions: 5
   min_liquidity: 500
   target_delta: 0.20
@@ -67,9 +68,9 @@ weather_strategy:
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.
   require_bias: true
-  # Floor on the token we buy (best ask). Raise to skip cheap tickets
-  # that settle $0 and wipe the whole stake.
-  min_side_price: 0.20
+  # Floor on the token we buy (best ask). Live book: YES @ 0.20–0.25
+  # on lows was 0/19; keep NO off penny tickets too.
+  min_side_price: 0.35
   # Weather taker fee — open_fee_drag = rate * (1 - ask).
   taker_fee_rate: 0.05
   # Spend the full position_budget on each open (flat sizing).
@@ -80,14 +81,18 @@ weather_strategy:
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 1
-  # Pause BUY_NO until settled win rate beats entry after fees.
+  # Live resolutions: BUY_YES on lows was 0/20 (−$372); BUY_NO on lows
+  # was 6/8 (+$112). Trade NO only until YES is re-validated.
   allowed_sides:
-    - BUY_YES
+    - BUY_NO
   city_denylist:
     - ankara
     - seoul
     - dallas
     - atlanta
+  # Keep lows enabled: the only proven profitable book so far is
+  # BUY_NO on lowest-temperature markets. trade_high_temp_only would
+  # block that edge.
   trade_high_temp_only: false
   # US °F mid-buckets dominate live Gamma liquidity; keeping this true
   # yields zero signals when EU °C books are thin (Aug 2026).
