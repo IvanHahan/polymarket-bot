@@ -38,6 +38,10 @@ def parse_resolution_source(url: str) -> str | None:
     * NOAA WRH timeseries URLs with ``?site=eglc`` (Polymarket's
       current default as of Aug 2026)
 
+    Path-segment guesses are restricted to known settlement hosts so
+    generic URLs like ``nyc.gov/site/...`` do not yield a fake ``SITE``
+    ICAO.
+
     Args:
         url: Full resolution source URL from Gamma.
 
@@ -56,6 +60,10 @@ def parse_resolution_source(url: str) -> str | None:
     site_vals = parse_qs(parsed.query).get("site") or []
     if site_vals and re.fullmatch(r"[A-Za-z0-9]{4}", site_vals[0]):
         return site_vals[0].upper()
+
+    host = (parsed.netloc or "").lower()
+    if not any(token in host for token in ("wunderground.", "weather.gov", "wunderground.com")):
+        return None
 
     path_match = _ICAO_FROM_PATH.search(decoded.upper())
     if path_match is None:
@@ -112,6 +120,38 @@ def parse_city_from_title(title: str) -> str | None:
     return raw.title()
 
 
+# Cities whose Gamma events omit ICAO URLs (e.g. Hong Kong Observatory).
+# Values: (icao, station_name, synthetic resolution_source).
+_CITY_SETTLEMENT_FALLBACKS: dict[str, tuple[str, str, str]] = {
+    "hong kong": (
+        "VHHH",
+        "Hong Kong International Airport",
+        "https://www.hko.gov.hk/",
+    ),
+    "tel aviv": (
+        "LLBG",
+        "Tel Aviv Ben Gurion",
+        "https://www.weather.gov/wrh/timeseries?site=llbg",
+    ),
+}
+
+
+def _fallback_settlement(city: str | None) -> SettlementInfo | None:
+    """Return a curated settlement when Gamma has no ICAO URL."""
+    if not city:
+        return None
+    key = fold_ascii(city).lower().strip()
+    entry = _CITY_SETTLEMENT_FALLBACKS.get(key)
+    if entry is None:
+        return None
+    icao, station_name, resolution_source = entry
+    return SettlementInfo(
+        icao=icao,
+        station_name=station_name,
+        resolution_source=resolution_source,
+    )
+
+
 def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
     """Build :class:`SettlementInfo` from a raw Gamma event dict.
 
@@ -119,6 +159,11 @@ def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
     back to the first sub-market carrying those fields. When the
     description has no station phrase but the URL yields an ICAO that
     is in the local station seed map, the seed station name is used.
+
+    For high-liquidity cities that settle via a non-NOAA source (Hong
+    Kong Observatory) and ship no ``resolutionSource`` URL, a curated
+    city-name fallback supplies the ICAO so discovery can still register
+    them.
 
     Args:
         event: Raw event JSON from the Gamma ``/events`` endpoint.
@@ -128,6 +173,7 @@ def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
     """
     resolution_source = str(event.get("resolutionSource") or "")
     description = str(event.get("description") or "")
+    title = str(event.get("title") or "")
 
     if not resolution_source or not description:
         for market in event.get("markets") or []:
@@ -160,7 +206,7 @@ def extract_settlement(event: dict[str, Any]) -> SettlementInfo | None:
             station_name = mapped[0].name
 
     if icao is None or station_name is None or not resolution_source:
-        return None
+        return _fallback_settlement(parse_city_from_title(title))
 
     return SettlementInfo(
         icao=icao,

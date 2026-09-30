@@ -98,3 +98,15 @@ class TestLookupIcao:
         assert "KSFO" in known_icaos()
         assert "KBKF" in known_icaos()
         assert "KAUS" in known_icaos()
+        assert "VHHH" in known_icaos()
+        assert "LLBG" in known_icaos()
+        assert "ZBAA" in known_icaos()
+
+    def test_hong_kong_vhhh(self) -> None:
+        mapped = lookup_icao("VHHH")
+        assert mapped is not None
+        station, lat, lon = mapped
+        assert station.icao == "VHHH"
+        assert station.id == "45007099999"
+        assert lat == 22.3089
+        assert lon == 113.9144

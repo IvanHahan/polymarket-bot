@@ -35,6 +35,11 @@ class TestParseResolutionSource:
     def test_returns_none_for_malformed(self) -> None:
         assert parse_resolution_source("https://example.com/no-code") is None
 
+    def test_ignores_nyc_gov_site_path_false_positive(self) -> None:
+        """``/site/`` on nyc.gov must not parse as ICAO ``SITE``."""
+        url = "https://www.nyc.gov/site/doh/health/health-topics/west-nile.page"
+        assert parse_resolution_source(url) is None
+
 
 class TestParseStationName:
     def test_extracts_station_from_description(self) -> None:
@@ -119,6 +124,22 @@ class TestExtractSettlement:
         info = extract_settlement(raw)
         assert info is not None
         assert info.icao == "RJTT"
+
+    def test_hong_kong_city_fallback(self) -> None:
+        raw = {
+            "title": "Lowest temperature in Hong Kong on September 30?",
+            "description": (
+                "This market will resolve to the temperature range that contains "
+                "the lowest temperature recorded by the Hong Kong Observatory "
+                "in degrees Celsius on 30 Sep '26."
+            ),
+            "resolutionSource": "",
+            "markets": [],
+        }
+        info = extract_settlement(raw)
+        assert info is not None
+        assert info.icao == "VHHH"
+        assert "Hong Kong" in info.station_name
 
 
 class TestCityKeyFromName:

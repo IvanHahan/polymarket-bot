@@ -224,7 +224,7 @@ class WeatherStrategyConfig(BaseModel):
     city_denylist: list[str] = Field(default_factory=list)
     trade_high_temp_only: bool = False
     skip_fahrenheit_range: bool = False
-    gamma_fetch_limit: int = Field(default=200, gt=0, le=500)
+    gamma_fetch_limit: int = Field(default=500, gt=0, le=1000)
     forecast_days: int = Field(default=7, ge=1, le=16)
     schedule: JobScheduleConfig = Field(
         default_factory=lambda: JobScheduleConfig(frequency_hours=1, delay_minutes=15)
@@ -753,7 +753,7 @@ class WeatherStrategy(Strategy):
 
         if ensemble_result.confidence == "low":
             logger.info(
-                "[%s] Skipping %s: low confidence (std=%.2f)",
+                "[{}] Skipping {}: low confidence (std={:.2f})",
                 run_id,
                 city_cfg.name,
                 ensemble_result.std,

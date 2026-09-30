@@ -98,7 +98,8 @@ weather_strategy:
   # yields zero signals when EU °C books are thin (Aug 2026).
   skip_fahrenheit_range: false
   # Must reach past ultra-liquid HK/NY events or EU books never score.
-  gamma_fetch_limit: 200
+  # Gamma caps ~100 events/page; the client paginates up to this limit.
+  gamma_fetch_limit: 500
   # Horizon must cover Gamma multi-day weather books (was hardcoded 2 →
   # thousands of "no matching forecast date" skips per day).
   forecast_days: 7

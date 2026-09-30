@@ -504,14 +504,16 @@ class NoaaClient:
         min_valid_days: int = 30,
         max_lag_days: int = 750,
         probe_days: int = 7,
+        seasonal_lookback_years: int = 3,
     ) -> tuple[date, date]:
         """Find a ``[start, end]`` window with enough NOAA observations.
 
-        Tries ``[as_of - historical_days, as_of]`` first. When the NCEI
-        ingest lags (empty recent months), probes backward in ~monthly
-        chunks until a span with observations is found, then returns a
-        full ``historical_days`` window ending on the latest observed day
-        in that probe.
+        Tries, in order:
+
+        1. ``[as_of - historical_days, as_of]``
+        2. The same calendar window 1..N years earlier (seasonal match —
+           preferred when NCEI ingest has multi-month gaps)
+        3. Coarse backward probes until any observations appear
 
         Args:
             station_id: NOAA ISD station identifier.
@@ -522,6 +524,8 @@ class NoaaClient:
             max_lag_days: How far before ``as_of`` to search for data.
             probe_days: Minimum probe width; actual probes use at least
                 30 days to limit NCEI round-trips under long ingest lag.
+            seasonal_lookback_years: Prior years to try before free-form
+                lag probing.
 
         Returns:
             Inclusive ``(start_date, end_date)`` suitable for bias jobs.
@@ -535,29 +539,50 @@ class NoaaClient:
         if as_of is None:
             as_of = date.today()
 
-        candidate_end = as_of
-        candidate_start = candidate_end - timedelta(days=historical_days)
-        station = await self.fetch_station_data_async(
-            station_id=station_id,
-            station_name=station_name,
-            start=candidate_start,
-            end=candidate_end,
-            metric=TempMetric.HIGH,
-        )
-        valid = count_valid_observation_days(station)
-        if valid >= min_valid_days:
-            return candidate_start, candidate_end
+        async def _try_window(end: date) -> tuple[date, date] | None:
+            start = end - timedelta(days=historical_days)
+            station = await self.fetch_station_data_async(
+                station_id=station_id,
+                station_name=station_name,
+                start=start,
+                end=end,
+                metric=TempMetric.HIGH,
+            )
+            if count_valid_observation_days(station) >= min_valid_days:
+                return start, end
+            return None
+
+        resolved = await _try_window(as_of)
+        if resolved is not None:
+            return resolved
 
         logger.warning(
-            "NOAA window {}..{} for {} has only {} valid day(s) "
-            "(need {}); searching backward up to {} day(s)",
-            candidate_start.isoformat(),
-            candidate_end.isoformat(),
+            "NOAA window ending {} for {} lacks {} valid day(s); "
+            "trying seasonal prior-year windows then lag probe (max {}d)",
+            as_of.isoformat(),
             station_id,
-            valid,
             min_valid_days,
             max_lag_days,
         )
+
+        for years_back in range(1, max(0, seasonal_lookback_years) + 1):
+            try:
+                seasonal_end = as_of.replace(year=as_of.year - years_back)
+            except ValueError:
+                # Feb 29 on non-leap prior year → Feb 28.
+                seasonal_end = as_of.replace(month=2, day=28, year=as_of.year - years_back)
+            seasonal = await _try_window(seasonal_end)
+            if seasonal is not None:
+                logger.info(
+                    "Using seasonal NOAA calibration window {}..{} for {} "
+                    "({} year(s) before as_of={})",
+                    seasonal[0].isoformat(),
+                    seasonal[1].isoformat(),
+                    station_id,
+                    years_back,
+                    as_of.isoformat(),
+                )
+                return seasonal
 
         earliest = as_of - timedelta(days=max_lag_days)
         # Coarse monthly probes — weekly stepping was too chatty against NCEI

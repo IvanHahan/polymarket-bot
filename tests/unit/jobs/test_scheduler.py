@@ -209,7 +209,7 @@ class TestStartScheduler:
         assert weather_job.schedule.trigger_times == [
             (h, 15) for h in range(0, 24, 1)
         ]
-        assert weather_job._config.allowed_sides == ["BUY_YES", "BUY_NO"]
+        assert weather_job._config.allowed_sides == ["BUY_NO"]
         assert weather_job._config.city_denylist == [
             "ankara",
             "seoul",
@@ -217,7 +217,7 @@ class TestStartScheduler:
             "atlanta",
         ]
         assert weather_job._config.min_edge == 0.10
-        assert weather_job._config.min_side_price == 0.10
+        assert weather_job._config.min_side_price == 0.35
         assert weather_job._config.trade_high_temp_only is False
         assert weather_job._config.skip_fahrenheit_range is False
         scheduler.shutdown(wait=False)

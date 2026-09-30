@@ -14,6 +14,7 @@ from weather_forecast.fetcher.gamma import (
     GAMMA_API_BASE,
     GammaAPIError,
     GammaClient,
+    _GAMMA_PAGE_SIZE,
 )
 from weather_forecast.models.market import Market, MarketList, parse_question
 from weather_forecast.models.resolution import MarketResolution
@@ -536,7 +537,8 @@ class TestGammaClientFetch:
         assert request.url.params["tag_slug"] == "weather"
         assert request.url.params["active"] == "true"
         assert request.url.params["closed"] == "false"
-        assert request.url.params["limit"] == str(DEFAULT_LIMIT)
+        assert request.url.params["limit"] == str(_GAMMA_PAGE_SIZE)
+        assert request.url.params["offset"] == "0"
 
         assert isinstance(result, MarketList)
         assert len(result) == 2  # m3 has liquidity 200 < 500
@@ -563,6 +565,30 @@ class TestGammaClientFetch:
 
         assert route.called
         assert route.calls.last.request.url.params["limit"] == "50"
+
+    @respx.mock
+    def test_fetch_paginates_past_gamma_page_cap(
+        self, gamma_client: GammaClient, sample_market_json: dict[str, Any]
+    ) -> None:
+        """Gamma returns at most ~100 rows; client walks offset until limit."""
+        page1 = [{"markets": [{**sample_market_json, "conditionId": f"c-{i}"}]} for i in range(100)]
+        page2 = [{"markets": [{**sample_market_json, "conditionId": "c-100"}]}]
+
+        def _respond(request: httpx.Request) -> httpx.Response:
+            offset = int(request.url.params.get("offset", "0"))
+            if offset == 0:
+                return httpx.Response(200, json=page1)
+            if offset == 100:
+                return httpx.Response(200, json=page2)
+            return httpx.Response(200, json=[])
+
+        route = respx.get(f"{GAMMA_API_BASE}/events").mock(side_effect=_respond)
+        result = gamma_client.fetch_weather_markets(limit=150, use_cache=False)
+        assert route.call_count == 2
+        assert route.calls[0].request.url.params["offset"] == "0"
+        assert route.calls[1].request.url.params["offset"] == "100"
+        # Liquidity filter keeps London markets (>=500).
+        assert len(result) == 101
 
     @respx.mock
     def test_fetch_api_error(self, gamma_client: GammaClient) -> None:

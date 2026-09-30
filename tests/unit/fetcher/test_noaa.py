@@ -784,6 +784,50 @@ class TestResolveCalibrationWindow:
         assert start == probe_end - timedelta(days=historical_days)
 
     @pytest.mark.asyncio
+    async def test_prefers_seasonal_prior_year_window(
+        self, client: NoaaClient, station_id: str, station_name: str
+    ) -> None:
+        as_of = date(2026, 9, 30)
+        historical_days = 60
+        seasonal_end = date(2025, 9, 30)
+        seasonal_start = seasonal_end - timedelta(days=historical_days)
+        seasonal_days = [
+            seasonal_start + timedelta(days=i) for i in range(historical_days + 1)
+        ]
+        seasonal = self._station(
+            station_id, station_name, seasonal_days, [15.0] * len(seasonal_days)
+        )
+
+        async def fake_fetch(
+            station_id: str,
+            station_name: str,
+            start: date,
+            end: date,
+            metric: TempMetric = TempMetric.HIGH,
+        ) -> StationData:
+            if end == seasonal_end:
+                return seasonal
+            span = (end - start).days + 1
+            return self._station(
+                station_id,
+                station_name,
+                [start + timedelta(days=i) for i in range(span)],
+                [None] * span,
+            )
+
+        with patch.object(client, "fetch_station_data_async", new=fake_fetch):
+            start, end = await client.resolve_calibration_window(
+                station_id,
+                station_name,
+                historical_days=historical_days,
+                as_of=as_of,
+                min_valid_days=30,
+                max_lag_days=400,
+            )
+
+        assert (start, end) == (seasonal_start, seasonal_end)
+
+    @pytest.mark.asyncio
     async def test_raises_when_no_observations(
         self, client: NoaaClient, station_id: str, station_name: str
     ) -> None:
