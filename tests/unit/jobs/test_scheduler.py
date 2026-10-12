@@ -216,8 +216,10 @@ class TestStartScheduler:
             "dallas",
             "atlanta",
         ]
-        assert weather_job._config.min_edge == 0.10
-        assert weather_job._config.min_side_price == 0.35
+        assert weather_job._config.min_edge == 0.08
+        assert weather_job._config.min_side_price == 0.55
+        assert weather_job._config.max_signals_per_run == 5
+        assert weather_job._config.forecast_days == 14
         assert weather_job._config.trade_high_temp_only is False
         assert weather_job._config.skip_fahrenheit_range is False
         scheduler.shutdown(wait=False)

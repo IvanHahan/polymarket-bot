@@ -110,3 +110,13 @@ class TestLookupIcao:
         assert station.id == "45007099999"
         assert lat == 22.3089
         assert lon == 113.9144
+
+    def test_miami_and_taipei_songshan(self) -> None:
+        miami = lookup_icao("KMIA")
+        assert miami is not None
+        assert miami[0].id == "72202012839"
+        taipei = lookup_icao("RCSS")
+        assert taipei is not None
+        assert taipei[0].icao == "RCSS"
+        assert "ZGGG" in known_icaos()
+        assert "NZWN" in known_icaos()

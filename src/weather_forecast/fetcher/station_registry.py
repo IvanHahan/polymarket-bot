@@ -67,6 +67,12 @@ _SEED_STATIONS: tuple[_SeedStation, ...] = (
     _SeedStation("ZBAA", "Beijing Capital Intl", "54511099999", 40.08, 116.585),
     _SeedStation("ZUCK", "Chongqing Jiangbei Intl", "57516099999", 29.7192, 106.6417),
     _SeedStation("VILK", "Lucknow Chaudhary Charan Singh", "42369099999", 26.7606, 80.8893),
+    # Liquid books skipped as unmapped (Oct 2026 Gamma).
+    _SeedStation("KMIA", "Miami Intl Airport", "72202012839", 25.7959, -80.2870),
+    _SeedStation("ZGGG", "Guangzhou Baiyun International Airport", "59287099999", 23.3924, 113.2988),
+    _SeedStation("NZWN", "Wellington Intl Airport", "93436099999", -41.3272, 174.8053),
+    # Polymarket Taipei settles on Songshan (RCSS), not Taoyuan (RCTP).
+    _SeedStation("RCSS", "Taipei Songshan Airport", "46690099999", 25.0694, 121.5519),
 )
 
 _BY_ICAO: dict[str, _SeedStation] = {s.icao: s for s in _SEED_STATIONS}

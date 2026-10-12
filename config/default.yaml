@@ -46,7 +46,8 @@ weather_strategy:
     frequency_hours: 1
     delay_minutes: 15
   # Required surplus after open taker fee drag (see has_net_edge).
-  min_edge: 0.10
+  # 0.08 opens more of the 0.60–0.70 NO band that is winning in paper.
+  min_edge: 0.08
   # Kelly used for opportunity ranking only; size is fixed_position_ratio.
   kelly_fraction: 0.25
   min_liquidity: 500.0
@@ -64,13 +65,14 @@ weather_strategy:
   # Minimum sigma floor for the fitted distribution (avoids degenerate
   # spikes on single-model / near-perfect-agreement ensembles).
   ensemble_min_std: 1.0
-  max_signals_per_run: 3
+  # When several NO fades clear the bar, take more than 3/hour.
+  max_signals_per_run: 5
   # Skip cities/metrics with no stored bias factors — uncorrected grid
   # forecasts systematically mis-side heat markets vs Wunderground.
   require_bias: true
-  # Floor on the token we buy (best ask). Live book: YES @ 0.20–0.25
-  # on lows was 0/19; keep NO off penny tickets too.
-  min_side_price: 0.35
+  # Floor on the token we buy (best ask). Paper winners cluster at
+  # 0.60–0.70; raise above the old 0.35 lottery zone.
+  min_side_price: 0.55
   # Weather taker fee — open_fee_drag = rate * (1 - ask).
   taker_fee_rate: 0.05
   # Spend the full position_budget on each open (flat sizing).
@@ -100,16 +102,17 @@ weather_strategy:
   # Must reach past ultra-liquid HK/NY events or EU books never score.
   # Gamma caps ~100 events/page; the client paginates up to this limit.
   gamma_fetch_limit: 500
-  # Horizon must cover Gamma multi-day weather books (was hardcoded 2 →
-  # thousands of "no matching forecast date" skips per day).
-  forecast_days: 7
+  # Horizon must cover Gamma multi-day weather books. 24h logs showed
+  # ~1.6k "no matching forecast date" skips at 7d — Open-Meteo allows 16.
+  forecast_days: 14
 
 # City discovery (ADR-015): Gamma-driven settlement-gated registry.
 city_discovery:
   schedule:
     frequency_hours: 1
     delay_minutes: 0
-  max_cities: 20
+  # Top-20 was dropping liquid US/Asia books mid-rank (Miami, Manila…).
+  max_cities: 30
   min_event_liquidity: 0
   historical_days: 60
   # Fetch deep into Gamma so US/EU temp books beyond HK/NY headline liquidity
