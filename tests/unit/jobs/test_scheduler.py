@@ -209,14 +209,14 @@ class TestStartScheduler:
         assert weather_job.schedule.trigger_times == [
             (h, 15) for h in range(0, 24, 1)
         ]
-        assert weather_job._config.allowed_sides == ["BUY_NO"]
+        assert weather_job._config.allowed_sides == ["BUY_NO", "BUY_YES"]
         assert weather_job._config.city_denylist == [
             "ankara",
             "seoul",
             "dallas",
             "atlanta",
         ]
-        assert weather_job._config.min_edge == 0.08
+        assert weather_job._config.min_edge == 0.05
         assert weather_job._config.min_side_price == 0.55
         assert weather_job._config.max_signals_per_run == 5
         assert weather_job._config.forecast_days == 14

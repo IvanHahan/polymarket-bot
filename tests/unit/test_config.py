@@ -231,10 +231,10 @@ class TestDefaultYamlIntegration:
         assert settings.trading.position_budget == 20.0
         assert settings.trading.fees.default == 0.05
         assert settings.trading.fees.by_category["weather"] == 0.05
-        assert settings.weather_strategy.min_edge == 0.08
+        assert settings.weather_strategy.min_edge == 0.05
         assert settings.weather_strategy.min_side_price == 0.55
         assert settings.weather_strategy.max_signals_per_run == 5
-        assert settings.weather_strategy.allowed_sides == ["BUY_NO"]
+        assert settings.weather_strategy.allowed_sides == ["BUY_NO", "BUY_YES"]
         assert settings.weather_strategy.city_denylist == [
             "ankara",
             "seoul",

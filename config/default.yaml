@@ -46,8 +46,9 @@ weather_strategy:
     frequency_hours: 1
     delay_minutes: 15
   # Required surplus after open taker fee drag (see has_net_edge).
-  # 0.08 opens more of the 0.60–0.70 NO band that is winning in paper.
-  min_edge: 0.08
+  # 0.05 admits the near-misses that 0.08 skipped once entries are
+  # priced off real asks. Dry-run only until that band is validated.
+  min_edge: 0.05
   # Kelly used for opportunity ranking only; size is fixed_position_ratio.
   kelly_fraction: 0.25
   min_liquidity: 500.0
@@ -83,10 +84,11 @@ weather_strategy:
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 1
-  # Live resolutions: BUY_YES on lows was 0/20 (−$372); BUY_NO on lows
-  # was 6/8 (+$112). Trade NO only until YES is re-validated.
+  # Both sides, dry-run. The old 0/20 YES record was priced off
+  # midpoint placeholders; re-collect YES at fillable asks.
   allowed_sides:
     - BUY_NO
+    - BUY_YES
   city_denylist:
     - ankara
     - seoul
