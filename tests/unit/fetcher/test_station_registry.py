@@ -130,6 +130,8 @@ class TestLookupIcao:
             ("RKPK", "47153099999"),
             ("OPKC", "41780099999"),
             ("UUWW", "27518599999"),
+            ("NZWN", "93436000488"),
+            ("RCSS", "46696099999"),
         ],
     )
     def test_oct_2026_expansion_seeds(self, icao: str, station_id: str) -> None:
