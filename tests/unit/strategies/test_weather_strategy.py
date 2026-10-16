@@ -1101,6 +1101,73 @@ class TestEvaluateMarket:
         assert leg["price"] == pytest.approx(0.30)
         assert leg["ratio"] == 1.0
         assert leg["market_price"] == pytest.approx(0.30)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fill_price", [None, 0.32])
+    async def test_buy_no_prices_from_fillable_asks(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+        fill_price: float | None,
+    ) -> None:
+        """With ``min_fill_usdc`` set, BUY_NO uses the ask VWAP and never the midpoint.
+
+        A bids-only NO book reports ``/midpoint = (bid + 1) / 2`` (e.g. 0.30 here);
+        that must not become the entry price.
+        """
+        strategy._config = strategy._config.model_copy(update={"min_fill_usdc": 20.0})
+        clob = MagicMock()
+        clob.get_midpoint_price.side_effect = [0.80, 0.30]
+        clob.get_buy_fill_price.return_value = fill_price
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.20,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_NO,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_kelly_fraction",
+                return_value=0.15,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        clob.get_buy_fill_price.assert_called_once_with(mock_market.token_ids["No"], 20.0)
+        if fill_price is None:
+            assert result is None or result is False
+            bus.publish.assert_not_called()
+        else:
+            assert result is True
+            assert bus.publish.call_args[0][1]["legs"][0]["price"] == pytest.approx(0.32)
+
     @pytest.mark.asyncio
     async def test_buy_no_skipped_on_exact_peak_degree(
         self,

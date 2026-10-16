@@ -47,6 +47,55 @@ def _level_price(level: Any) -> float | None:
         return None
 
 
+def _level_size(level: Any) -> float | None:
+    """Parse a size from a WS book level dict or REST ``[price, size]`` row."""
+    if isinstance(level, dict):
+        raw = level.get("size")
+    elif isinstance(level, (list, tuple)) and len(level) > 1:
+        raw = level[1]
+    else:
+        return None
+    try:
+        return float(raw)
+    except (ValueError, TypeError):
+        return None
+
+
+def buy_vwap_for_usdc(asks: list[Any], usdc: float) -> float | None:
+    """Return the average price paid to BUY ``usdc`` worth by walking the asks.
+
+    Placeholder asks at ``>= 1.0`` are ignored. A one-sided book (bids
+    only) has no fillable price — its ``/midpoint`` is
+    ``(best_bid + 1.0) / 2`` and must not be treated as tradeable.
+
+    Args:
+        asks: Ask levels as dicts with ``price``/``size`` or ``[price, size]`` rows.
+        usdc: Amount of USDC to spend. Must be > 0.
+
+    Returns:
+        Volume-weighted fill price in ``(0, 1)``, or ``None`` when the
+        visible asks cannot absorb ``usdc``.
+    """
+    if usdc <= 0:
+        return None
+    levels: list[tuple[float, float]] = []
+    for level in asks:
+        price = _level_price(level)
+        size = _level_size(level)
+        if price is None or size is None or not (0.0 < price < 1.0) or size <= 0:
+            continue
+        levels.append((price, size))
+    remaining = usdc
+    shares = 0.0
+    for price, size in sorted(levels):
+        take = min(remaining, price * size)
+        shares += take / price
+        remaining -= take
+        if remaining <= 1e-9:
+            return usdc / shares
+    return None
+
+
 def best_ask_from_book_side_levels(asks: list[Any]) -> float | None:
     """Return the lowest ask price from REST/WS ask levels, if tradeable.
 
@@ -113,6 +162,7 @@ def is_plausible_mark_for_entry(entry_price: float, mark: float) -> bool:
 
 __all__ = [
     "best_ask_from_book_side_levels",
+    "buy_vwap_for_usdc",
     "is_plausible_mark_for_entry",
     "mark_from_book_side_levels",
     "mark_from_top_of_book",

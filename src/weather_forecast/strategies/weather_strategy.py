@@ -179,6 +179,12 @@ class WeatherStrategyConfig(BaseModel):
         fixed_position_ratio: Fraction of ``position_budget`` spent per
             open. ``1.0`` = spend the full budget (flat sizing). Kelly
             is still computed for ranking only.
+        min_fill_usdc: USDC the bought side's asks must be able to fill.
+            When ``> 0`` the traded price is the VWAP of walking real
+            asks for this amount (no midpoint fallback) and markets that
+            cannot fill it are skipped. The scheduler sets it to
+            ``trading.position_budget * fixed_position_ratio``; ``0``
+            disables the check.
         max_yes_price_for_no: When considering ``BUY_NO``, skip if the
             YES midpoint is at or above this level — do not fade
             near-certain favorites.
@@ -216,6 +222,7 @@ class WeatherStrategyConfig(BaseModel):
     min_side_price: float = Field(default=0.05, ge=0.0, le=1.0)
     taker_fee_rate: float = Field(default=0.05, ge=0.0, le=1.0)
     fixed_position_ratio: float = Field(default=1.0, gt=0.0, le=1.0)
+    min_fill_usdc: float = Field(default=0.0, ge=0.0)
     max_yes_price_for_no: float = Field(default=0.90, ge=0.0, le=1.0)
     exact_no_fade_top_k: int = Field(default=2, ge=0)
     allowed_sides: list[Literal["BUY_YES", "BUY_NO"]] = Field(
@@ -811,6 +818,11 @@ class WeatherStrategy(Strategy):
             return None
 
         if side == "BUY_YES":
+            if cfg.min_fill_usdc > 0:
+                fill = await self._fillable_buy_price(clob_wrapper, yes_token_id, run_id)
+                if fill is None:
+                    return None
+                yes_price = fill
             side_price = yes_price
             side_prob = forecast_prob
             target_price = min(yes_price, 0.99)
@@ -844,7 +856,10 @@ class WeatherStrategy(Strategy):
             if not no_token_id:
                 logger.debug("[{}] No NO token for market {}", run_id, market.condition_id[:8])
                 return None
-            no_price = await self._tradeable_buy_price(clob_wrapper, no_token_id, run_id)
+            if cfg.min_fill_usdc > 0:
+                no_price = await self._fillable_buy_price(clob_wrapper, no_token_id, run_id)
+            else:
+                no_price = await self._tradeable_buy_price(clob_wrapper, no_token_id, run_id)
             if no_price is None:
                 return None
             side_price = no_price
@@ -954,6 +969,36 @@ class WeatherStrategy(Strategy):
             )
             return None
         return float(mid)
+
+    async def _fillable_buy_price(
+        self,
+        clob_wrapper: ClobClientWrapper,
+        token_id: str,
+        run_id: str,
+    ) -> float | None:
+        """VWAP for buying ``min_fill_usdc`` from real asks, or ``None`` if unfillable."""
+        usdc = self._config.min_fill_usdc
+        try:
+            price = await asyncio.to_thread(clob_wrapper.get_buy_fill_price, token_id, usdc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[{}] Failed to get fill price for {}: {}",
+                run_id,
+                token_id[:8],
+                exc,
+            )
+            return None
+        if not (isinstance(price, (int, float)) and not isinstance(price, bool)):
+            price = None
+        if price is None or not 0.0 < float(price) < 1.0:
+            logger.info(
+                "[{}] Skipping {}: asks cannot fill ${:.2f} (no real sellers)",
+                run_id,
+                token_id[:8],
+                usdc,
+            )
+            return None
+        return float(price)
 
     async def _emit_opportunity(self, opportunity: ScoredOpportunity, run_id: str) -> None:
         """Publish a ranked trade signal to the event bus."""

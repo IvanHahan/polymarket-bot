@@ -134,6 +134,11 @@ class PositionResolverState(StrEnum):
     MONITORING_POSITIONS = "monitoring_positions"
 
 
+def _is_paper_leg(leg: PositionLeg) -> bool:
+    """Return whether *leg* was opened in DRY_RUN (no exchange order id)."""
+    return not leg.order_id
+
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -611,12 +616,13 @@ class PositionResolverService(Service):
                 else:
                     outcome = "lost"
                     payout = 0.0
-                # Winning legs' simulated flag is updated by the redeem
-                # pass below (we don't know it until the redeem returns).
-                # Losing legs are never redeemed → simulated=False (real
-                # DB row; no on-chain action occurred because there's
-                # nothing to redeem).
-                await self._write_leg_resolution(leg.id, outcome, payout, simulated=False)
+                # A leg without an exchange order id was opened in
+                # DRY_RUN, so it is simulated whatever its outcome. The
+                # redeem pass may additionally mark a live winner
+                # simulated when its on-chain transfer was mocked.
+                await self._write_leg_resolution(
+                    leg.id, outcome, payout, simulated=_is_paper_leg(leg)
+                )
                 total_payout += payout
                 any_leg_resolved = True
 
@@ -800,7 +806,7 @@ class PositionResolverService(Service):
                 continue
             # Success: update the leg's simulated flag and stop.
             try:
-                await self._update_leg_simulated(leg.id, result.simulated)
+                await self._update_leg_simulated(leg.id, result.simulated or _is_paper_leg(leg))
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "PositionResolver: failed to update simulated flag for leg {} "

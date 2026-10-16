@@ -6,6 +6,7 @@ import pytest
 
 from weather_forecast.engine.pricing import (
     best_ask_from_book_side_levels,
+    buy_vwap_for_usdc,
     is_plausible_mark_for_entry,
     mark_from_book_side_levels,
     mark_from_top_of_book,
@@ -63,3 +64,23 @@ class TestBestAskFromBook:
     def test_empty_or_placeholder(self) -> None:
         assert best_ask_from_book_side_levels([]) is None
         assert best_ask_from_book_side_levels([[1.0, 1]]) is None
+
+
+class TestBuyVwapForUsdc:
+    def test_fills_within_best_level(self) -> None:
+        asks = [{"price": "0.70", "size": "100"}, {"price": "0.60", "size": "100"}]
+        assert buy_vwap_for_usdc(asks, 20.0) == pytest.approx(0.60)
+
+    def test_walks_multiple_levels(self) -> None:
+        # $6 at 0.60 buys 10 shares, remaining $14 at 0.70 buys 20 shares.
+        asks = [["0.70", "100"], ["0.60", "10"]]
+        assert buy_vwap_for_usdc(asks, 20.0) == pytest.approx(20.0 / 30.0)
+
+    def test_insufficient_depth_returns_none(self) -> None:
+        assert buy_vwap_for_usdc([["0.66", "5"]], 20.0) is None
+
+    def test_bid_only_book_is_unfillable(self) -> None:
+        assert buy_vwap_for_usdc([], 20.0) is None
+
+    def test_placeholder_asks_ignored(self) -> None:
+        assert buy_vwap_for_usdc([["1.0", "1000"]], 20.0) is None

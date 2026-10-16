@@ -403,8 +403,15 @@ def start_scheduler() -> GlobalScheduler:
     open_meteo = OpenMeteoClient(settings.open_meteo)
     # Strategy knobs live on ``settings.weather_strategy`` (YAML section).
     # Always inject the process-wide CLOB config so dry-run / keys stay
-    # consistent with TradingService.
-    weather_config = settings.weather_strategy.model_copy(update={"clob": settings.clob})
+    # consistent with TradingService, and require the bought side's asks
+    # to fill the stake TradingService will actually spend.
+    weather_config = settings.weather_strategy.model_copy(
+        update={
+            "clob": settings.clob,
+            "min_fill_usdc": settings.trading.position_budget
+            * settings.weather_strategy.fixed_position_ratio,
+        }
+    )
     weather_job = WeatherStrategy(
         registry=registry,
         open_meteo=open_meteo,

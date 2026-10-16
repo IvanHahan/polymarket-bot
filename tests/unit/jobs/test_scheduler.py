@@ -222,6 +222,8 @@ class TestStartScheduler:
         assert weather_job._config.forecast_days == 14
         assert weather_job._config.trade_high_temp_only is False
         assert weather_job._config.skip_fahrenheit_range is False
+        # Bought side must be fillable for the full flat stake (20 USDC x 1.0).
+        assert weather_job._config.min_fill_usdc == 20.0
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 

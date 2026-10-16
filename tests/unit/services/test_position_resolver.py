@@ -1185,6 +1185,35 @@ class TestRedeemFlow:
             finally:
                 await svc.stop()
 
+    @pytest.mark.parametrize(("winning", "outcome"), [("NO", "lost"), ("YES", "won")])
+    async def test_paper_leg_is_simulated_regardless_of_outcome(
+        self, winning: str, outcome: str
+    ) -> None:
+        """A DRY_RUN leg (no exchange order id) resolves with ``simulated=True``."""
+        gamma = _FakeGamma()
+        gamma.set_responses({"cond-A": _resolution("cond-A", winning_outcome=winning)})
+        from weather_forecast.services.redeemer import MockRedeemer
+
+        leg = _leg(leg_id=16, direction="YES", condition_id="cond-A", shares=2.0)
+        pos = _position(
+            position_id=56,
+            run_id="r56",
+            legs=[leg.model_copy(update={"order_id": None})],
+        )
+        with _patched_db([pos]):
+            svc = PositionResolverService(
+                ResolverConfig(), gamma, redeemer=MockRedeemer(simulated=False)
+            )
+            await svc.start()
+            try:
+                await svc._check_position(pos, gamma.responses["cond-A"])
+                updated = await svc._reload_position(56)
+                assert updated is not None
+                assert updated.legs[0].resolution_outcome == outcome
+                assert updated.legs[0].simulated is True
+            finally:
+                await svc.stop()
+
 
 # ===========================================================================
 # Redis lock on resolve (cross-service deadlock prevention)
