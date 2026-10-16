@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from weather_forecast.fetcher.settlement import (
     city_key_from_name,
     extract_settlement,
@@ -140,6 +142,18 @@ class TestExtractSettlement:
         assert info is not None
         assert info.icao == "VHHH"
         assert "Hong Kong" in info.station_name
+
+    @pytest.mark.parametrize(("city", "icao"), [("Karachi", "OPKC"), ("Moscow", "UUWW")])
+    def test_name_only_settlement_city_fallback(self, city: str, icao: str) -> None:
+        raw = {
+            "title": f"Lowest temperature in {city} on October 16?",
+            "description": "Resolves to the lowest temperature recorded by NOAA.",
+            "resolutionSource": "",
+            "markets": [],
+        }
+        info = extract_settlement(raw)
+        assert info is not None
+        assert info.icao == icao
 
 
 class TestCityKeyFromName:

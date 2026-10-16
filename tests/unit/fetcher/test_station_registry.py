@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from weather_forecast.fetcher.station_registry import known_icaos, lookup_icao
 
 
@@ -120,3 +122,17 @@ class TestLookupIcao:
         assert taipei[0].icao == "RCSS"
         assert "ZGGG" in known_icaos()
         assert "NZWN" in known_icaos()
+
+    @pytest.mark.parametrize(
+        ("icao", "station_id"),
+        [
+            ("ZSQD", "54857099999"),
+            ("RKPK", "47153099999"),
+            ("OPKC", "41780099999"),
+            ("UUWW", "27518599999"),
+        ],
+    )
+    def test_oct_2026_expansion_seeds(self, icao: str, station_id: str) -> None:
+        mapped = lookup_icao(icao)
+        assert mapped is not None
+        assert mapped[0].id == station_id

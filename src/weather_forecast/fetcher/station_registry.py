@@ -73,6 +73,10 @@ _SEED_STATIONS: tuple[_SeedStation, ...] = (
     _SeedStation("NZWN", "Wellington Intl Airport", "93436099999", -41.3272, 174.8053),
     # Polymarket Taipei settles on Songshan (RCSS), not Taoyuan (RCTP).
     _SeedStation("RCSS", "Taipei Songshan Airport", "46690099999", 25.0694, 121.5519),
+    _SeedStation("ZSQD", "Qingdao Intl", "54857099999", 36.266, 120.374),
+    _SeedStation("RKPK", "Busan Gimhae Intl", "47153099999", 35.180, 128.938),
+    _SeedStation("OPKC", "Karachi Jinnah Intl", "41780099999", 24.907, 67.161),
+    _SeedStation("UUWW", "Moscow Vnukovo Intl", "27518599999", 55.592, 37.261),
 )
 
 _BY_ICAO: dict[str, _SeedStation] = {s.icao: s for s in _SEED_STATIONS}

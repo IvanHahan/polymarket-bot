@@ -245,7 +245,7 @@ class TestDefaultYamlIntegration:
         assert settings.weather_strategy.skip_fahrenheit_range is False
         assert settings.weather_strategy.gamma_fetch_limit == 500
         assert settings.weather_strategy.forecast_days == 14
-        assert settings.city_discovery.max_cities == 30
+        assert settings.city_discovery.max_cities == 50
         assert settings.city_discovery.gamma_fetch_limit == 500
         assert settings.weather_strategy.schedule.frequency_hours == 1
         assert settings.weather_strategy.schedule.delay_minutes == 15

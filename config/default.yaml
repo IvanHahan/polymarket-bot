@@ -111,8 +111,8 @@ city_discovery:
   schedule:
     frequency_hours: 1
     delay_minutes: 0
-  # Top-20 was dropping liquid US/Asia books mid-rank (Miami, Manila…).
-  max_cities: 30
+  # Gamma lists ~49 temp cities; 30 cut 15 liquid non-denylisted ones.
+  max_cities: 50
   min_event_liquidity: 0
   historical_days: 60
   # Fetch deep into Gamma so US/EU temp books beyond HK/NY headline liquidity

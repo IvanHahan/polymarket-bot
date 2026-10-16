@@ -133,6 +133,16 @@ _CITY_SETTLEMENT_FALLBACKS: dict[str, tuple[str, str, str]] = {
         "Tel Aviv Ben Gurion",
         "https://www.weather.gov/wrh/timeseries?site=llbg",
     ),
+    "karachi": (
+        "OPKC",
+        "Jinnah International Airport",
+        "https://www.weather.gov/wrh/timeseries?site=opkc",
+    ),
+    "moscow": (
+        "UUWW",
+        "Vnukovo International Airport",
+        "https://www.weather.gov/wrh/timeseries?site=uuww",
+    ),
 }
 
 
