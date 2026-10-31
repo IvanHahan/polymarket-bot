@@ -24,6 +24,7 @@ from weather_forecast.engine.pricing import (
     best_ask_from_book_side_levels,
     buy_vwap_for_usdc,
     mark_from_book_side_levels,
+    recent_buy_usdc,
 )
 from weather_forecast.models.trade import OrderResult, TradeSignal
 
@@ -31,6 +32,7 @@ from weather_forecast.models.trade import OrderResult, TradeSignal
 _CLOB_HOST = "https://clob.polymarket.com"
 _MIDPOINT_URL = f"{_CLOB_HOST}/midpoint"
 _ORDER_BOOK_URL = f"{_CLOB_HOST}/book"
+_DATA_TRADES_URL = "https://data-api.polymarket.com/trades"
 
 # Rate-limiting: 60 requests / minute = 1 request / second average.
 # We keep a rolling window of the last 60 request timestamps.
@@ -314,6 +316,61 @@ class ClobClientWrapper:
             price,
         )
         return price
+
+    def get_recent_buy_usdc(
+        self,
+        condition_id: str,
+        outcome: str,
+        *,
+        near_price: float,
+        window_seconds: float,
+        price_band: float,
+    ) -> float:
+        """USDC recently bought on ``outcome`` near ``near_price``.
+
+        Uses the public data-API trade tape, not the resting book. A book
+        can show $20 of asks that nobody hits.
+
+        Args:
+            condition_id: Market condition id.
+            outcome: ``"YES"`` or ``"NO"``.
+            near_price: Price the bot would pay.
+            window_seconds: How far back a print still counts.
+            price_band: Maximum absolute distance from ``near_price``.
+
+        Returns:
+            USDC bought inside the window and band. ``0`` when the tape
+            has no such prints.
+
+        Raises:
+            httpx.HTTPStatusError: On non-2xx response.
+            httpx.RequestError: On network failure.
+        """
+        self._enforce_rate_limit()
+        params = {"market": condition_id, "limit": 500}
+
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(_DATA_TRADES_URL, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+        trades = data if isinstance(data, list) else []
+        bought = recent_buy_usdc(
+            trades,
+            outcome=outcome,
+            now_ts=time.time(),
+            window_seconds=window_seconds,
+            near_price=near_price,
+            price_band=price_band,
+        )
+        logger.debug(
+            "Recent buys: condition_id={}... outcome={} near={:.3f} usdc={:.2f}",
+            condition_id[:8],
+            outcome,
+            near_price,
+            bought,
+        )
+        return bought
 
     def get_order_book_depth(self, token_id: str) -> float:
         """Check available liquidity on the order book for a token.

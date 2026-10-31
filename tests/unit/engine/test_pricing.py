@@ -10,6 +10,7 @@ from weather_forecast.engine.pricing import (
     is_plausible_mark_for_entry,
     mark_from_book_side_levels,
     mark_from_top_of_book,
+    recent_buy_usdc,
 )
 
 
@@ -84,3 +85,55 @@ class TestBuyVwapForUsdc:
 
     def test_placeholder_asks_ignored(self) -> None:
         assert buy_vwap_for_usdc([["1.0", "1000"]], 20.0) is None
+
+
+class TestRecentBuyUsdc:
+    def test_sums_buys_near_the_ask(self) -> None:
+        now = 1_700_000_000.0
+        trades = [
+            {"side": "BUY", "outcome": "No", "price": "0.56", "size": "10", "timestamp": now - 60},
+            {"side": "BUY", "outcome": "No", "price": "0.90", "size": "100", "timestamp": now - 60},
+            {
+                "side": "SELL",
+                "outcome": "No",
+                "price": "0.56",
+                "size": "100",
+                "timestamp": now - 60,
+            },
+            {
+                "side": "BUY",
+                "outcome": "Yes",
+                "price": "0.56",
+                "size": "100",
+                "timestamp": now - 60,
+            },
+            {"side": "BUY", "outcome": "No", "price": "0.99", "size": "100", "timestamp": now - 60},
+            {
+                "side": "BUY",
+                "outcome": "No",
+                "price": "0.55",
+                "size": "10",
+                "timestamp": now - 7 * 3600,
+            },
+        ]
+        assert recent_buy_usdc(
+            trades,
+            outcome="NO",
+            now_ts=now,
+            window_seconds=6 * 3600,
+            near_price=0.56,
+            price_band=0.10,
+        ) == pytest.approx(5.6)
+
+    def test_empty_tape_is_zero(self) -> None:
+        assert (
+            recent_buy_usdc(
+                [],
+                outcome="NO",
+                now_ts=1.0,
+                window_seconds=3600,
+                near_price=0.56,
+                price_band=0.10,
+            )
+            == 0.0
+        )

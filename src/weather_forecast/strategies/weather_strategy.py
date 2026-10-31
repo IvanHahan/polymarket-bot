@@ -185,6 +185,13 @@ class WeatherStrategyConfig(BaseModel):
             cannot fill it are skipped. The scheduler sets it to
             ``trading.position_budget * fixed_position_ratio``; ``0``
             disables the check.
+        min_recent_trade_usdc: USDC that must have actually traded on the
+            bought side, near the ask, inside ``recent_trade_window_hours``.
+            A resting ask with no prints does not count. ``0`` disables
+            the check.
+        recent_trade_window_hours: How far back those prints may be.
+        recent_trade_price_band: Maximum absolute distance between a print
+            and the ask for the print to count.
         max_yes_price_for_no: When considering ``BUY_NO``, skip if the
             YES midpoint is at or above this level — do not fade
             near-certain favorites.
@@ -223,6 +230,9 @@ class WeatherStrategyConfig(BaseModel):
     taker_fee_rate: float = Field(default=0.05, ge=0.0, le=1.0)
     fixed_position_ratio: float = Field(default=1.0, gt=0.0, le=1.0)
     min_fill_usdc: float = Field(default=0.0, ge=0.0)
+    min_recent_trade_usdc: float = Field(default=0.0, ge=0.0)
+    recent_trade_window_hours: float = Field(default=6.0, gt=0.0, le=48.0)
+    recent_trade_price_band: float = Field(default=0.10, ge=0.0, le=1.0)
     max_yes_price_for_no: float = Field(default=0.90, ge=0.0, le=1.0)
     exact_no_fade_top_k: int = Field(default=2, ge=0)
     allowed_sides: list[Literal["BUY_YES", "BUY_NO"]] = Field(
@@ -906,6 +916,18 @@ class WeatherStrategy(Strategy):
             )
             return None
 
+        if cfg.min_recent_trade_usdc > 0:
+            outcome = "YES" if side == "BUY_YES" else "NO"
+            traded = await self._recent_buy_usdc(
+                clob_wrapper,
+                market.condition_id,
+                outcome,
+                side_price,
+                run_id,
+            )
+            if traded is None or traded < cfg.min_recent_trade_usdc:
+                return None
+
         edge = abs(forecast_prob - yes_price)
         score = compute_opportunity_score(
             edge,
@@ -960,7 +982,9 @@ class WeatherStrategy(Strategy):
                 exc,
             )
             return None
-        if not (isinstance(mid, (int, float)) and not isinstance(mid, bool) and 0.0 < float(mid) < 1.0):
+        if not (
+            isinstance(mid, (int, float)) and not isinstance(mid, bool) and 0.0 < float(mid) < 1.0
+        ):
             logger.info(
                 "[{}] Skipping {}: degenerate buy price {!r}",
                 run_id,
@@ -999,6 +1023,50 @@ class WeatherStrategy(Strategy):
             )
             return None
         return float(price)
+
+    async def _recent_buy_usdc(
+        self,
+        clob_wrapper: ClobClientWrapper,
+        condition_id: str,
+        outcome: str,
+        near_price: float,
+        run_id: str,
+    ) -> float | None:
+        """USDC bought recently near ``near_price``, or ``None`` if the tape cannot be read."""
+        cfg = self._config
+        try:
+            bought = await asyncio.to_thread(
+                clob_wrapper.get_recent_buy_usdc,
+                condition_id,
+                outcome,
+                near_price=near_price,
+                window_seconds=cfg.recent_trade_window_hours * 3600,
+                price_band=cfg.recent_trade_price_band,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[{}] Failed to read recent trades for {}: {}",
+                run_id,
+                condition_id[:8],
+                exc,
+            )
+            return None
+        if not isinstance(bought, (int, float)) or isinstance(bought, bool):
+            bought = 0.0
+        if float(bought) < cfg.min_recent_trade_usdc:
+            logger.info(
+                "[{}] Skipping {}: only ${:.2f} of {} bought near {:.3f} in the last {:.0f}h "
+                "(need ${:.2f})",
+                run_id,
+                condition_id[:8],
+                float(bought),
+                outcome,
+                near_price,
+                cfg.recent_trade_window_hours,
+                cfg.min_recent_trade_usdc,
+            )
+            return float(bought)
+        return float(bought)
 
     async def _emit_opportunity(self, opportunity: ScoredOpportunity, run_id: str) -> None:
         """Publish a ranked trade signal to the event bus."""

@@ -202,13 +202,9 @@ class TestStartScheduler:
         assert "weather_strategy" in scheduler._jobs
         assert "city_discovery" in scheduler._jobs
         discovery_job = scheduler._jobs["city_discovery"]
-        assert discovery_job.schedule.trigger_times == [
-            (h, 0) for h in range(0, 24, 1)
-        ]
+        assert discovery_job.schedule.trigger_times == [(h, 0) for h in range(0, 24, 1)]
         weather_job = scheduler._jobs["weather_strategy"]
-        assert weather_job.schedule.trigger_times == [
-            (h, 15) for h in range(0, 24, 1)
-        ]
+        assert weather_job.schedule.trigger_times == [(h, 15) for h in range(0, 24, 1)]
         assert weather_job._config.allowed_sides == ["BUY_NO", "BUY_YES"]
         assert weather_job._config.city_denylist == [
             "ankara",
@@ -224,6 +220,7 @@ class TestStartScheduler:
         assert weather_job._config.skip_fahrenheit_range is False
         # Bought side must be fillable for the full flat stake (20 USDC x 1.0).
         assert weather_job._config.min_fill_usdc == 20.0
+        assert weather_job._config.min_recent_trade_usdc == 5.0
         scheduler.shutdown(wait=False)
         reset_global_scheduler()
 

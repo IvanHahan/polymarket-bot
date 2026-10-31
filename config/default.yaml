@@ -84,6 +84,13 @@ weather_strategy:
   # Never fade the model's peak degree(s): skip BUY_NO on EXACT markets
   # whose degree ranks in the top N by exact-bucket probability. 0 disables.
   exact_no_fade_top_k: 1
+  # A resting ask is not a trade. Require a few dollars of real buys
+  # on the side we would buy, near that ask, in the last few hours.
+  # Dead books (Guangzhou, two Moscow days) recorded full losses with
+  # no prints. 0 disables the check.
+  min_recent_trade_usdc: 5.0
+  recent_trade_window_hours: 6
+  recent_trade_price_band: 0.10
   # Both sides, dry-run. The old 0/20 YES record was priced off
   # midpoint placeholders; re-collect YES at fillable asks.
   allowed_sides:

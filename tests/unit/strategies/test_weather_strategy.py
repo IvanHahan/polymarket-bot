@@ -1169,6 +1169,67 @@ class TestEvaluateMarket:
             assert bus.publish.call_args[0][1]["legs"][0]["price"] == pytest.approx(0.32)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("bought", [0.0, 6.0])
+    async def test_buy_no_requires_recent_prints(
+        self,
+        strategy: WeatherStrategy,
+        mock_ensemble: SimpleNamespace,
+        mock_market: SimpleNamespace,
+        bought: float,
+    ) -> None:
+        """A resting ask is not enough: someone must have bought NO near that price."""
+        strategy._config = strategy._config.model_copy(update={"min_recent_trade_usdc": 5.0})
+        clob = MagicMock()
+        clob.get_midpoint_price.side_effect = [0.20, 0.56]
+        clob.get_recent_buy_usdc.return_value = bought
+
+        from weather_forecast.engine.edge import SignalDirection
+        from weather_forecast.engine.ensemble import EnsembleResult
+
+        ensemble_result = EnsembleResult(
+            mean=21.0,
+            std=0.5,
+            model_count=2,
+            model_names=["ecmwf", "gfs"],
+            confidence="high",
+        )
+        bus = MagicMock()
+        bus.publish = AsyncMock()
+        with (
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_ensemble",
+                return_value=ensemble_result,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.fit_normal"),
+            patch(
+                "weather_forecast.strategies.weather_strategy.probability_for_bucket",
+                return_value=0.20,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.detect_edge",
+                return_value=SignalDirection.BUY_NO,
+            ),
+            patch(
+                "weather_forecast.strategies.weather_strategy.compute_kelly_fraction",
+                return_value=0.15,
+            ),
+            patch("weather_forecast.strategies.weather_strategy.get_bus", return_value=bus),
+        ):
+            result = await strategy._evaluate_market(
+                mock_market,
+                mock_ensemble,
+                SimpleNamespace(name="London"),
+                "r1",
+                clob,
+            )
+        clob.get_recent_buy_usdc.assert_called_once()
+        if bought < 5.0:
+            assert result is None or result is False
+            bus.publish.assert_not_called()
+        else:
+            assert result is True
+
+    @pytest.mark.asyncio
     async def test_buy_no_skipped_on_exact_peak_degree(
         self,
         strategy: WeatherStrategy,

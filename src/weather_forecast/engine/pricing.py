@@ -96,6 +96,59 @@ def buy_vwap_for_usdc(asks: list[Any], usdc: float) -> float | None:
     return None
 
 
+def recent_buy_usdc(
+    trades: list[Any],
+    *,
+    outcome: str,
+    now_ts: float,
+    window_seconds: float,
+    near_price: float,
+    price_band: float,
+) -> float:
+    """Sum USDC of recent BUY prints for ``outcome`` near ``near_price``.
+
+    Resolution prints at ``>= 0.97`` are ignored. A resting ask with no
+    prints returns ``0``.
+
+    Args:
+        trades: Data-API trade rows (``price``, ``size``, ``side``, ``outcome``, ``timestamp``).
+        outcome: ``"YES"`` or ``"NO"``.
+        now_ts: Current time, unix seconds.
+        window_seconds: How far back a print still counts.
+        near_price: Price the bot would pay.
+        price_band: Maximum absolute distance from ``near_price``.
+
+    Returns:
+        USDC bought (``price * size``) inside the window and band.
+    """
+    if window_seconds <= 0 or price_band < 0:
+        return 0.0
+    wanted = outcome.upper()
+    total = 0.0
+    for trade in trades:
+        if not isinstance(trade, dict):
+            continue
+        if str(trade.get("side", "")).upper() != "BUY":
+            continue
+        if str(trade.get("outcome", "")).upper() != wanted:
+            continue
+        try:
+            price = float(trade["price"])
+            size = float(trade["size"])
+            ts = float(trade["timestamp"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ts > 10**12:
+            ts /= 1000.0
+        if price >= 0.97 or size <= 0:
+            continue
+        if abs(price - near_price) > price_band:
+            continue
+        if now_ts - window_seconds <= ts <= now_ts + 60:
+            total += price * size
+    return total
+
+
 def best_ask_from_book_side_levels(asks: list[Any]) -> float | None:
     """Return the lowest ask price from REST/WS ask levels, if tradeable.
 
@@ -163,6 +216,7 @@ def is_plausible_mark_for_entry(entry_price: float, mark: float) -> bool:
 __all__ = [
     "best_ask_from_book_side_levels",
     "buy_vwap_for_usdc",
+    "recent_buy_usdc",
     "is_plausible_mark_for_entry",
     "mark_from_book_side_levels",
     "mark_from_top_of_book",
