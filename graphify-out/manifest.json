@@ -582,10 +582,10 @@
     "semantic_hash": "2658163380c36309d6bee52cf96bfda6"
   },
   "src/weather_forecast/strategies/weather_strategy.py": {
-    "mtime": 1795176867.4193392,
-    "seen": 1795177502.601655,
-    "ast_hash": "48e0ffe4521328add9cc855e38cf8575",
-    "semantic_hash": "48e0ffe4521328add9cc855e38cf8575"
+    "mtime": 1795186853.4696286,
+    "seen": 1795194302.495035,
+    "ast_hash": "ae653340c2309ef53a9e255cb97ac029",
+    "semantic_hash": ""
   },
   "src/weather_forecast/trader/__init__.py": {
     "mtime": 1795176867.4194703,
@@ -1170,9 +1170,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1795180759.8540535,
-    "seen": 1795183559.041773,
-    "ast_hash": "8353e67fd164fa80a6f9b8b189cfd007",
+    "mtime": 1795186853.4698565,
+    "seen": 1795194302.495098,
+    "ast_hash": "80eeb1d52bc7c3101e5b12344428f9de",
     "semantic_hash": ""
   },
   "docs/DESIGN.md": {
@@ -1266,21 +1266,21 @@
     "semantic_hash": "6a48077e0dd918247cf79caedd9b6ecc"
   },
   "src/weather_forecast/fetcher/historical_markets.py": {
-    "mtime": 1795180702.2828138,
-    "seen": 1795183559.041667,
-    "ast_hash": "5237e07ad20c6d7d4087fe88586211cb",
+    "mtime": 1795187026.56193,
+    "seen": 1795194302.494997,
+    "ast_hash": "96e212c5171cfd0842323a7bb944314a",
     "semantic_hash": ""
   },
   "src/weather_forecast/historical_backtest.py": {
-    "mtime": 1795180828.507109,
-    "seen": 1795183559.0416708,
-    "ast_hash": "30ab5b6802b8e3698cf333e0bfb2fd68",
+    "mtime": 1795186827.365384,
+    "seen": 1795194302.495001,
+    "ast_hash": "1abda89ac4cd910626b8866d7b659346",
     "semantic_hash": ""
   },
   "tests/unit/scripts/test_historical_backtest.py": {
-    "mtime": 1795180784.377252,
-    "seen": 1795183559.041743,
-    "ast_hash": "fac37914adb2444a314c49421f381f98",
+    "mtime": 1795187044.28878,
+    "seen": 1795194302.49507,
+    "ast_hash": "1811b1623088f90a7247982cb4e55ec8",
     "semantic_hash": ""
   }
 }
