@@ -22,7 +22,16 @@ Python 3.12, async HTTP and WebSockets, Pydantic, SQLite and PostgreSQL.
 
 ## Jira
 
-Not used. Track tasks in [docs/TRACKER.md](docs/TRACKER.md).
+Not used.
+
+## GitHub Issues
+
+- Backlog — `is:issue is:open`
+
+## Branching
+
+- Integration branch — `main`
+- Release branch — `main`
 
 ## Docs
 
