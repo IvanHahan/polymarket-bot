@@ -31,14 +31,11 @@ env/
 .env.local
 .env.*.local
 
-# Database
-data/*.db
-data/*.db-journal
+# Local data and backtest reports
+/data/
 
-# Cache
-data/forecasts/*.json
-data/historical/*.csv
-data/historical/*.json
+# Local Graphify cache
+/graphify-out/cache/
 
 # IDE
 .vscode/
