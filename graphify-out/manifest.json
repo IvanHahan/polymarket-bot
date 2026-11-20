@@ -24,10 +24,10 @@
     "semantic_hash": "a2d3c6acdf3322973afa2c5a8b205e5d"
   },
   "scripts/backtest.py": {
-    "mtime": 1795176867.4102316,
-    "seen": 1795177502.60161,
-    "ast_hash": "7c8ab35fea0199b3f9bc12ffbf4d331b",
-    "semantic_hash": "7c8ab35fea0199b3f9bc12ffbf4d331b"
+    "mtime": 1795180759.8530424,
+    "seen": 1795183559.04164,
+    "ast_hash": "faa304deccaec262da9dec76833814a2",
+    "semantic_hash": ""
   },
   "scripts/deploy.sh": {
     "mtime": 1795176867.4102983,
@@ -1164,16 +1164,16 @@
     "semantic_hash": "24fb25c3901676381eda75ec07c2fe08"
   },
   "AGENTS.md": {
-    "mtime": 1795177318.244164,
-    "seen": 1795177502.6017,
-    "ast_hash": "98c4f44eb351aeab0f6d40c6cd3fa757",
-    "semantic_hash": "98c4f44eb351aeab0f6d40c6cd3fa757"
+    "mtime": 1795180511.7781167,
+    "seen": 1795180516.4915159,
+    "ast_hash": "907fdff4e6252b4cf86449c22eef00a5",
+    "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1795176867.4080815,
-    "seen": 1795177502.601701,
-    "ast_hash": "65378945d58a787503cdb7ef2857904b",
-    "semantic_hash": "65378945d58a787503cdb7ef2857904b"
+    "mtime": 1795180759.8540535,
+    "seen": 1795183559.041773,
+    "ast_hash": "8353e67fd164fa80a6f9b8b189cfd007",
+    "semantic_hash": ""
   },
   "docs/DESIGN.md": {
     "mtime": 1795176867.4085317,
@@ -1264,5 +1264,23 @@
     "seen": 1795177502.601708,
     "ast_hash": "6a48077e0dd918247cf79caedd9b6ecc",
     "semantic_hash": "6a48077e0dd918247cf79caedd9b6ecc"
+  },
+  "src/weather_forecast/fetcher/historical_markets.py": {
+    "mtime": 1795180702.2828138,
+    "seen": 1795183559.041667,
+    "ast_hash": "5237e07ad20c6d7d4087fe88586211cb",
+    "semantic_hash": ""
+  },
+  "src/weather_forecast/historical_backtest.py": {
+    "mtime": 1795180828.507109,
+    "seen": 1795183559.0416708,
+    "ast_hash": "30ab5b6802b8e3698cf333e0bfb2fd68",
+    "semantic_hash": ""
+  },
+  "tests/unit/scripts/test_historical_backtest.py": {
+    "mtime": 1795180784.377252,
+    "seen": 1795183559.041743,
+    "ast_hash": "fac37914adb2444a314c49421f381f98",
+    "semantic_hash": ""
   }
 }
