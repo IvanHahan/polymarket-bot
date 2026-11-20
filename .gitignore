@@ -31,14 +31,8 @@ env/
 .env.local
 .env.*.local
 
-# Database
-data/*.db
-data/*.db-journal
-
-# Cache
-data/forecasts/*.json
-data/historical/*.csv
-data/historical/*.json
+# Local data and backtest reports
+/data/
 
 # IDE
 .vscode/

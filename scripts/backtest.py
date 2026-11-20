@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Backtest script for the Weather Forecast Trading Bot.
 
-Fetches historical forecasts from the Open-Meteo Historical Forecast API
-(archive from 2021), runs edge detection and position sizing, compares
-predictions to known outcomes from NOAA station data, and computes
-performance metrics: Sharpe ratio, win rate, max drawdown.
-
-Supports parameter sweeps to find optimal ``min_edge`` and ``kelly_fraction``.
+The historical subcommand uses archived forecast runs and public Polymarket
+trades. The original standalone mode uses a synthetic forecast and prices for
+strategy experiments.
 
 Usage:
+    python scripts/backtest.py historical --help
     python scripts/backtest.py --start 2025-01-01 --end 2025-06-01 --city london
     python scripts/backtest.py --sweep --output report.json
 """
@@ -442,7 +440,14 @@ def _export_json_report(
 
 def main() -> int:
     """CLI entry-point for the backtest script."""
-    parser = argparse.ArgumentParser(description="Backtest the weather forecast trading strategy")
+    if sys.argv[1:2] == ["historical"]:
+        from weather_forecast.historical_backtest import main as historical_main
+
+        return historical_main(sys.argv[2:])
+
+    parser = argparse.ArgumentParser(
+        description="Synthetic backtest. Use backtest.py historical --help for archived market replay"
+    )
     parser.add_argument(
         "--city",
         type=str,

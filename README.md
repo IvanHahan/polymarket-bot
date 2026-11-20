@@ -29,6 +29,27 @@ python scripts/health.py
 python -m weather_forecast
 ```
 
+## Historical weather backtest
+
+Replay resolved Celsius temperature markets with public Polymarket trades and archived
+Open-Meteo forecasts. The city argument is the city portion of the Gamma event slug.
+Use the settlement station's coordinates and IANA time zone.
+
+```bash
+python scripts/backtest.py historical --city london --start 2026-11-18 --end 2026-11-18 \
+  --latitude 51.5053 --longitude 0.0553 --timezone Europe/London --fee-rate 0.05 \
+  --output data/historical-backtest.json
+```
+
+Each market is evaluated once on the previous local day. The simulation uses one
+share per selected market, a configurable forecast publication lag, and the most
+recent trade per token within the staleness limit. Set the fee rate to the assumed
+rate for your sample period. The price penalty accounts for adverse execution in
+the estimate. Historical trades do not show available order-book depth.
+
+Use `python scripts/backtest.py historical --help` for thresholds and timing.
+The original backtest command without `historical` uses synthetic inputs.
+
 ## Project Structure
 
 ```
