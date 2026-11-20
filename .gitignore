@@ -34,6 +34,9 @@ env/
 # Local data and backtest reports
 /data/
 
+# Local Graphify cache
+/graphify-out/cache/
+
 # IDE
 .vscode/
 .idea/
