@@ -46,6 +46,13 @@ share per selected market, a configurable forecast publication lag, and the most
 recent trade per token within the staleness limit. Set the fee rate to the assumed
 rate for your sample period. The price penalty accounts for adverse execution in
 the estimate. Historical trades do not show available order-book depth.
+Markets whose rules explicitly round to the nearest whole degree use centered
+Celsius buckets. Other markets use the existing half-open degree boundaries.
+
+Add `--production-scoring` to retrieve the configured ECMWF, GFS, and Best Match
+archive runs and use the live strategy's market scorer and ranking. The report
+lists archive coverage and execution assumptions, including proxy trade prices,
+unavailable point-in-time bias corrections, and the per-city replay cap.
 
 Use `python scripts/backtest.py historical --help` for thresholds and timing.
 The original backtest command without `historical` uses synthetic inputs.

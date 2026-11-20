@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, Json, TypeAdapter
 from weather_forecast.fetcher.gamma import GAMMA_API_BASE
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from zoneinfo import ZoneInfo
 
     import httpx
@@ -24,6 +25,7 @@ class HistoricalMarket(BaseModel):
 
     condition_id: str = Field(alias="conditionId")
     question: str
+    description: str | None = None
     end_date: datetime = Field(alias="endDate")
     accepting_orders_at: datetime | None = Field(alias="acceptingOrdersTimestamp", default=None)
     closed: bool = False
@@ -63,6 +65,9 @@ class TradePrint(BaseModel):
     token_id: str
     price: Price
     timestamp: int
+    size: float = Field(default=0.0, ge=0)
+    side: str = ""
+    outcome: str = ""
 
 
 class TradePagination(BaseModel):
@@ -99,16 +104,15 @@ def get_event(client: httpx.Client, slug: str) -> HistoricalEvent | None:
     return next((event for event in events if event.slug == slug), None)
 
 
-def get_recent_trades(
+def iter_trade_history(
     client: httpx.Client,
     condition_id: str,
     decision: datetime,
     max_age: timedelta,
-) -> dict[str, TradePrint]:
-    """Find each token's latest usable trade at or before the decision."""
+) -> Iterator[TradePrint]:
+    """Yield recent pre-decision prints in descending timestamp order."""
     cutoff = (decision - max_age).timestamp()
     cursor: str | None = None
-    latest: dict[str, TradePrint] = {}
     while True:
         params = {"condition_id": condition_id, "limit": "200"}
         if cursor:
@@ -118,17 +122,30 @@ def get_recent_trades(
         page = TradePage.model_validate_json(response.content)
         for trade in page.data:
             if trade.timestamp < cutoff:
-                return latest
+                return
             if trade.timestamp <= decision.timestamp():
-                latest.setdefault(trade.token_id, trade)
-                if len(latest) == 2:
-                    return latest
+                yield trade
         next_cursor = page.pagination.next_cursor
         if not next_cursor:
-            return latest
+            return
         if next_cursor == cursor:
             raise ValueError("Public trade feed returned a repeated cursor")
         cursor = next_cursor
+
+
+def get_recent_trades(
+    client: httpx.Client,
+    condition_id: str,
+    decision: datetime,
+    max_age: timedelta,
+) -> dict[str, TradePrint]:
+    """Find each token's latest usable trade at or before the decision."""
+    latest: dict[str, TradePrint] = {}
+    for trade in iter_trade_history(client, condition_id, decision, max_age):
+        latest.setdefault(trade.token_id, trade)
+        if len(latest) == 2:
+            break
+    return latest
 
 
 def get_archived_temperatures(
@@ -154,6 +171,8 @@ def get_archived_temperatures(
         },
     )
     if response.status_code == 404:
+        return []
+    if response.status_code == 400 and "requested model run is not available" in response.text:
         return []
     response.raise_for_status()
     hourly = ArchivedRun.model_validate_json(response.content).hourly

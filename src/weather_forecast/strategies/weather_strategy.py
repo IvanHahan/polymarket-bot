@@ -14,14 +14,12 @@ from __future__ import annotations
 import asyncio
 import math
 import uuid
-from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
-from weather_forecast.city_registry import CityRegistry
 from weather_forecast.engine.bias import apply_bias, load_bias_factors_for_city
 from weather_forecast.engine.edge import detect_edge, has_net_edge
 from weather_forecast.engine.ensemble import compute_ensemble
@@ -33,7 +31,6 @@ from weather_forecast.engine.probabilities import (
 )
 from weather_forecast.events import EventType, get_bus
 from weather_forecast.fetcher.gamma import GammaClient
-from weather_forecast.fetcher.open_meteo import OpenMeteoClient
 from weather_forecast.jobs.job import JobContext, JobResult, JobScheduleConfig
 from weather_forecast.models.forecast import EnsembleForecast, Forecast
 from weather_forecast.models.market import BucketKind, TempMetric, is_fahrenheit_range_market
@@ -48,10 +45,33 @@ from weather_forecast.trader.clob import ClobClientConfig, ClobClientWrapper
 from weather_forecast.trader.sizing import compute_kelly_fraction
 
 if TYPE_CHECKING:
-    from weather_forecast.city_registry import CityRecord
+    from collections.abc import Awaitable, Callable
+
+    from weather_forecast.city_registry import CityRecord, CityRegistry
+    from weather_forecast.fetcher.open_meteo import OpenMeteoClient
     from weather_forecast.models.market import Market
 
 from loguru import logger
+
+
+class MarketPricing(Protocol):
+    """Read-only prices and trade activity required by market scoring."""
+
+    def get_best_ask(self, token_id: str) -> float | None: ...
+
+    def get_midpoint_price(self, token_id: str) -> float | None: ...
+
+    def get_buy_fill_price(self, token_id: str, usdc: float) -> float | None: ...
+
+    def get_recent_buy_usdc(
+        self,
+        condition_id: str,
+        outcome: str,
+        *,
+        near_price: float,
+        window_seconds: float,
+        price_band: float,
+    ) -> float: ...
 
 
 def _residual_std_for_ensemble(
@@ -82,6 +102,8 @@ def _top_degrees(
     distribution: FrozenDistribution,
     top_k: int,
     span: float = 4.0,
+    *,
+    bucket_offset: float = 0.0,
 ) -> list[int]:
     """Rank integer degrees by exact-bucket probability.
 
@@ -105,7 +127,7 @@ def _top_degrees(
     hi = math.ceil(distribution.mean() + span * distribution.std())
     ranked = sorted(
         (
-            (degree, probability_for_bucket(distribution, degree, BucketKind.EXACT))
+            (degree, probability_for_bucket(distribution, degree + bucket_offset, BucketKind.EXACT))
             for degree in range(lo, hi + 1)
         ),
         key=lambda item: item[1],
@@ -122,7 +144,7 @@ def _city_on_denylist(city_key: str, city_name: str, denylist: set[str]) -> bool
     name = fold_ascii(city_name).lower()
     for entry in denylist:
         needle = entry.lower()
-        if needle == key or needle == name or needle in key or needle in name:
+        if needle in key or needle in name:
             return True
     return False
 
@@ -707,7 +729,10 @@ class WeatherStrategy(Strategy):
         city_key: str,
         city_cfg: CityRecord,
         run_id: str,
-        clob_wrapper: ClobClientWrapper,
+        clob_wrapper: MarketPricing,
+        *,
+        residual_std_loader: Callable[[str, list[str], TempMetric], float | None] | None = None,
+        bucket_offset: float = 0.0,
     ) -> ScoredOpportunity | None:
         cfg = self._config
 
@@ -777,10 +802,10 @@ class WeatherStrategy(Strategy):
             )
             return None
 
-        residual_std = _residual_std_for_ensemble(
+        residual_std = (residual_std_loader or _residual_std_for_ensemble)(
             city_cfg.name,
             ensemble_result.model_names,
-            metric=market.metric,
+            market.metric,
         )
         distribution = fit_normal(
             ensemble_result,
@@ -789,7 +814,7 @@ class WeatherStrategy(Strategy):
         )
         forecast_prob = probability_for_bucket(
             distribution,
-            market.bucket_temp,
+            market.bucket_temp + bucket_offset,
             market.bucket_kind,
         )
 
@@ -842,7 +867,8 @@ class WeatherStrategy(Strategy):
                 cfg.exact_no_fade_top_k > 0
                 and market.bucket_kind is BucketKind.EXACT
                 and market.bucket_temp is not None
-                and market.bucket_temp in _top_degrees(distribution, cfg.exact_no_fade_top_k)
+                and market.bucket_temp
+                in _top_degrees(distribution, cfg.exact_no_fade_top_k, bucket_offset=bucket_offset)
             ):
                 logger.info(
                     "[{}] Skipping {}: BUY_NO blocked — {}°C is a top-{} "
@@ -954,7 +980,7 @@ class WeatherStrategy(Strategy):
 
     async def _tradeable_buy_price(
         self,
-        clob_wrapper: ClobClientWrapper,
+        clob_wrapper: MarketPricing,
         token_id: str,
         run_id: str,
     ) -> float | None:
@@ -996,7 +1022,7 @@ class WeatherStrategy(Strategy):
 
     async def _fillable_buy_price(
         self,
-        clob_wrapper: ClobClientWrapper,
+        clob_wrapper: MarketPricing,
         token_id: str,
         run_id: str,
     ) -> float | None:
@@ -1026,7 +1052,7 @@ class WeatherStrategy(Strategy):
 
     async def _recent_buy_usdc(
         self,
-        clob_wrapper: ClobClientWrapper,
+        clob_wrapper: MarketPricing,
         condition_id: str,
         outcome: str,
         near_price: float,

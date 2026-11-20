@@ -4,9 +4,11 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+from scipy.stats import norm
 
 from weather_forecast.fetcher.historical_markets import HistoricalMarket, get_recent_trades
-from weather_forecast.historical_backtest import simulate_trade
+from weather_forecast.historical_backtest import settlement_bucket_probability, simulate_trade
+from weather_forecast.models.market import BucketKind
 
 
 def test_trade_cutoff_and_cursor() -> None:
@@ -115,3 +117,153 @@ def test_archived_run_covers_complete_dst_day() -> None:
         )
 
     assert result == list(range(23))
+
+
+@pytest.mark.parametrize(
+    ("kind", "rounded", "lower", "upper"),
+    [
+        (BucketKind.EXACT, True, 13.5, 14.5),
+        (BucketKind.AT_MOST, True, float("-inf"), 14.5),
+        (BucketKind.AT_LEAST, True, 13.5, float("inf")),
+        (BucketKind.BELOW, True, float("-inf"), 13.5),
+        (BucketKind.ABOVE, True, 14.5, float("inf")),
+        (BucketKind.EXACT, False, 14.0, 15.0),
+    ],
+)
+def test_settlement_bucket_boundaries(
+    kind: BucketKind, rounded: bool, lower: float, upper: float
+) -> None:
+    """Use the rule's continuous boundaries for exact buckets and tails."""
+    distribution = norm(loc=14.0, scale=1.0)
+    expected = round(float(distribution.cdf(upper) - distribution.cdf(lower)), 4)
+    assert settlement_bucket_probability(
+        distribution, 14.0, kind, rounds_to_nearest=rounded
+    ) == pytest.approx(expected)
+
+
+def test_production_replay_fetches_configured_models_and_uses_shared_scorer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Feed all three archives and recent executions to the live market scorer."""
+    from argparse import Namespace
+    from datetime import date, time
+    from zoneinfo import ZoneInfo
+
+    from weather_forecast import historical_backtest
+    from weather_forecast.fetcher.historical_markets import HistoricalEvent, TradePrint
+
+    target = date(2026, 11, 18)
+    decision = datetime(2026, 11, 17, 18, tzinfo=UTC)
+    event = HistoricalEvent.model_validate(
+        {
+            "slug": "highest-temperature-in-london-on-november-18-2026",
+            "markets": [
+                {
+                    "conditionId": "condition",
+                    "question": "Will the highest temperature in London be 18°C on November 18?",
+                    "description": "The value is rounded to the nearest whole degree.",
+                    "endDate": "2026-11-18T12:00:00Z",
+                    "acceptingOrdersTimestamp": "2026-11-16T00:00:00Z",
+                    "closed": True,
+                    "umaResolutionStatus": "resolved",
+                    "outcomes": ["Yes", "No"],
+                    "outcomePrices": [0, 1],
+                    "clobTokenIds": ["yes", "no"],
+                }
+            ],
+        }
+    )
+    models = set()
+
+    def archive(
+        _client: httpx.Client,
+        *,
+        lat: float,
+        lon: float,
+        model: str,
+        run: datetime,
+        target: date,
+        timezone: ZoneInfo,
+    ) -> list[float]:
+        assert decision - run >= timedelta(hours=8)
+        models.add(model)
+        return [14.0] * 24
+
+    timestamp = int((decision - timedelta(minutes=15)).timestamp())
+    monkeypatch.setattr(historical_backtest, "get_event", lambda *_: event)
+    monkeypatch.setattr(historical_backtest, "get_archived_temperatures", archive)
+    monkeypatch.setattr(
+        historical_backtest,
+        "iter_trade_history",
+        lambda *_: iter(
+            [
+                TradePrint(
+                    token_id="yes",
+                    timestamp=timestamp,
+                    price=0.35,
+                    size=50,
+                    side="BUY",
+                    outcome="Yes",
+                ),
+                TradePrint(
+                    token_id="no",
+                    timestamp=timestamp,
+                    price=0.65,
+                    size=50,
+                    side="BUY",
+                    outcome="No",
+                ),
+            ]
+        ),
+    )
+    args = Namespace(
+        city="london",
+        start=target,
+        end=target,
+        latitude=51.5053,
+        longitude=0.0553,
+        fee_rate=0.05,
+        min_edge=0.05,
+        min_std=1.0,
+        decision_time=time(18),
+        publication_lag=8,
+        metric="high",
+        max_trade_age=120,
+        price_penalty=0.02,
+    )
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(500))) as client:
+        result = historical_backtest.replay_production_scoring(
+            client, args, ZoneInfo("Europe/London")
+        )
+
+    assert models == {"ecmwf_ifs", "gfs_seamless", "best_match"}
+    assert result.coverage["complete_ensembles"] == 1
+    assert [trade.side for trade in result.trades] == ["No"]
+    assert result.trades[0].entry_price == pytest.approx(0.67)
+
+
+def test_archive_counts_unavailable_model_run_as_missing() -> None:
+    """Treat Open-Meteo's specific missing-run response as an archive gap."""
+    from zoneinfo import ZoneInfo
+
+    from weather_forecast.fetcher.historical_markets import get_archived_temperatures
+
+    run = datetime(2026, 9, 19, tzinfo=UTC)
+    response_body = {
+        "error": True,
+        "reason": "The requested model run is not available. Model: dwd_icon_d2_native",
+    }
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: httpx.Response(400, json=response_body))
+    ) as client:
+        result = get_archived_temperatures(
+            client,
+            lat=40.494,
+            lon=-3.567,
+            model="best_match",
+            run=run,
+            target=(run + timedelta(days=1)).date(),
+            timezone=ZoneInfo("Europe/Madrid"),
+        )
+
+    assert result == []
